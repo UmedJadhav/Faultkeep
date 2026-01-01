@@ -1,0 +1,9 @@
+/target/
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/lab/.vagrant/
+/lab/.state/
+/docs/
+*.swp
+.DS_Store
