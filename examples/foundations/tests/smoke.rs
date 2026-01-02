@@ -28,3 +28,13 @@ fn bounded_channel_reports_wait() -> io::Result<()> {
     assert!(output.contains("received=[1, 2]"));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn child_outcomes_are_distinct() -> io::Result<()> {
+    let output = run(env!("CARGO_BIN_EXE_child_outcomes"), &[])?;
+    assert!(output.contains("outcome=normal success=true"));
+    assert!(output.contains("outcome=panic success=false"));
+    assert!(output.contains("outcome=signal success=false"));
+    Ok(())
+}
