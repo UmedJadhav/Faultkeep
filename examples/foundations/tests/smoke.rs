@@ -1,0 +1,22 @@
+//! Black-box smoke tests for foundation binaries that run on the current host.
+
+use std::{io, process::Command};
+
+fn run(binary: &str, arguments: &[&str]) -> io::Result<String> {
+    let output = Command::new(binary).args(arguments).output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "{} failed: {}",
+            binary,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    String::from_utf8(output.stdout).map_err(io::Error::other)
+}
+
+#[test]
+fn ownership_moves_into_worker() -> io::Result<()> {
+    let output = run(env!("CARGO_BIN_EXE_ownership_transfer"), &[])?;
+    assert!(output.contains("sum=28"));
+    Ok(())
+}

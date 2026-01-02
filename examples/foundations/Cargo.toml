@@ -1,0 +1,10 @@
+[package]
+name = "faultkeep-foundations"
+description = "Linux systems observation labs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
