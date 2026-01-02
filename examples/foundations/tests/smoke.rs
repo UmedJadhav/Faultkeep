@@ -20,3 +20,11 @@ fn ownership_moves_into_worker() -> io::Result<()> {
     assert!(output.contains("sum=28"));
     Ok(())
 }
+
+#[test]
+fn bounded_channel_reports_wait() -> io::Result<()> {
+    let output = run(env!("CARGO_BIN_EXE_bounded_backpressure"), &[])?;
+    assert!(output.contains("capacity=1"));
+    assert!(output.contains("received=[1, 2]"));
+    Ok(())
+}
