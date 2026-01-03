@@ -38,3 +38,11 @@ fn child_outcomes_are_distinct() -> io::Result<()> {
     assert!(output.contains("outcome=signal success=false"));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_socket_round_trips() -> io::Result<()> {
+    let output = run(env!("CARGO_BIN_EXE_unix_socket_echo"), &["--hold-ms", "0"])?;
+    assert!(output.contains("echo=ping"));
+    Ok(())
+}
