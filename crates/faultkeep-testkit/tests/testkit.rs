@@ -2,12 +2,14 @@
 
 use faultkeep_testkit::{
     clock::{Clock, Deadline, ManualClock},
+    journal::{EventJournal, EventKind, JournalNotice, OverflowPolicy},
     sequence::SequenceAllocator,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     io,
+    num::NonZeroUsize,
     sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime},
@@ -41,6 +43,45 @@ fn concurrent_sequences_are_unique_and_monotonic() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
+fn concurrent_event_producers_receive_unique_sequences() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ManualClock::new(Instant::now(), SystemTime::UNIX_EPOCH));
+    let capacity =
+        NonZeroUsize::new(8_000).ok_or_else(|| io::Error::other("invalid journal capacity"))?;
+    let journal = Arc::new(EventJournal::new(
+        capacity,
+        OverflowPolicy::DropNewest,
+        clock,
+    ));
+    let mut workers = Vec::new();
+    for _ in 0..8 {
+        let journal = Arc::clone(&journal);
+        workers.push(thread::spawn(move || {
+            (0..1_000)
+                .map(|_| {
+                    let notice = journal.record(EventKind::new("concurrent")?, BTreeMap::new())?;
+                    match notice {
+                        JournalNotice::Recorded(record) => Ok(record.sequence.get()),
+                        _ => Err(io::Error::other("event was not retained").into()),
+                    }
+                })
+                .collect::<Result<Vec<_>, Box<dyn Error + Send + Sync>>>()
+        }));
+    }
+
+    let mut sequences = BTreeSet::new();
+    for worker in workers {
+        let allocated = worker
+            .join()
+            .map_err(|_| io::Error::other("journal producer panicked"))?
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        sequences.extend(allocated);
+    }
+    assert_eq!(sequences.len(), 8_000);
+    assert_eq!(journal.stats()?.retained, 8_000);
+    Ok(())
+}
+
+#[test]
 fn wall_clock_changes_do_not_change_deadlines() -> Result<(), Box<dyn Error>> {
     let monotonic = Instant::now();
     let clock = ManualClock::new(monotonic, SystemTime::UNIX_EPOCH);
@@ -52,5 +93,39 @@ fn wall_clock_changes_do_not_change_deadlines() -> Result<(), Box<dyn Error>> {
 
     clock.advance(Duration::from_secs(10))?;
     assert!(deadline.is_elapsed(&clock));
+    Ok(())
+}
+
+#[test]
+fn bounded_journal_reports_drop_and_coalesce() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ManualClock::new(Instant::now(), SystemTime::UNIX_EPOCH));
+    let capacity = NonZeroUsize::new(1).ok_or_else(|| io::Error::other("invalid capacity"))?;
+    let dropping = EventJournal::new(capacity, OverflowPolicy::DropNewest, Arc::clone(&clock));
+    dropping.record(EventKind::new("ready")?, BTreeMap::new())?;
+    assert_eq!(
+        dropping.record(EventKind::new("busy")?, BTreeMap::new())?,
+        JournalNotice::Dropped { total: 1 }
+    );
+
+    let coalescing = EventJournal::new(
+        capacity,
+        OverflowPolicy::CoalesceSameKind,
+        Arc::clone(&clock),
+    );
+    let first = coalescing.record(EventKind::new("progress")?, BTreeMap::new())?;
+    clock.advance(Duration::from_secs(1))?;
+    let second = coalescing.record(EventKind::new("progress")?, BTreeMap::new())?;
+
+    let first_sequence = match first {
+        JournalNotice::Recorded(record) => record.sequence,
+        _ => return Err(io::Error::other("first event was not recorded").into()),
+    };
+    let replacement = match second {
+        JournalNotice::Coalesced { record, total: 1 } => record,
+        _ => return Err(io::Error::other("second event was not coalesced").into()),
+    };
+    assert!(replacement.sequence > first_sequence);
+    assert_eq!(coalescing.stats()?.coalesced, 1);
+    assert_eq!(coalescing.snapshot()?.len(), 1);
     Ok(())
 }
