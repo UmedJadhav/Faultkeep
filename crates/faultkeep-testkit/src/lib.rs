@@ -6,3 +6,4 @@ pub mod filesystem;
 pub mod journal;
 pub mod process;
 pub mod sequence;
+pub mod trace;

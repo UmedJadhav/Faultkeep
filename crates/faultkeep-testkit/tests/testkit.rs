@@ -7,6 +7,7 @@ use faultkeep_testkit::{
     journal::{EventJournal, EventKind, JournalNotice, OverflowPolicy},
     process::{ChildAction, ScriptedChild},
     sequence::SequenceAllocator,
+    trace::{Redacted, TraceCapture},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -157,6 +158,23 @@ fn eventual_wait_reacts_to_journal_notification() -> Result<(), Box<dyn Error>> 
     worker
         .join()
         .map_err(|_| io::Error::other("journal worker panicked"))??;
+    Ok(())
+}
+
+#[test]
+fn secrets_and_configuration_are_redacted_from_traces() -> Result<(), Box<dyn Error>> {
+    let capture = TraceCapture::new();
+    let secret = Redacted::new("token-value");
+    let configuration = Redacted::new("database-password");
+    capture.with_default(|| {
+        tracing::info!(secret = %secret, configuration = ?configuration, visible = "ready");
+    });
+
+    let rendered = format!("{:?}", capture.events()?);
+    assert!(!rendered.contains(secret.expose()));
+    assert!(!rendered.contains(configuration.expose()));
+    assert!(rendered.contains("[REDACTED]"));
+    assert!(rendered.contains("ready"));
     Ok(())
 }
 
