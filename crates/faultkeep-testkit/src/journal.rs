@@ -9,7 +9,7 @@ use std::{
     error::Error,
     fmt,
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -94,6 +94,7 @@ pub struct JournalStats {
 #[derive(Debug)]
 struct JournalState {
     records: VecDeque<EventRecord>,
+    subscribers: Vec<mpsc::Sender<JournalNotice>>,
     dropped: u64,
     coalesced: u64,
 }
@@ -135,6 +136,7 @@ impl EventJournal {
             sequences: SequenceAllocator::new(),
             state: Mutex::new(JournalState {
                 records: VecDeque::with_capacity(capacity.get()),
+                subscribers: Vec::new(),
                 dropped: 0,
                 coalesced: 0,
             }),
@@ -193,7 +195,25 @@ impl EventJournal {
             }
         };
 
+        state
+            .subscribers
+            .retain(|subscriber| subscriber.send(notice.clone()).is_ok());
         Ok(notice)
+    }
+
+    /// Subscribes to subsequent record and overload notices.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if journal state is poisoned.
+    pub fn subscribe(&self) -> Result<mpsc::Receiver<JournalNotice>, JournalError> {
+        let (sender, receiver) = mpsc::channel();
+        self.state
+            .lock()
+            .map_err(|_| JournalError::Poisoned)?
+            .subscribers
+            .push(sender);
+        Ok(receiver)
     }
 
     /// Returns a stable snapshot of retained records.

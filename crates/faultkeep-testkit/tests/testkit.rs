@@ -2,6 +2,7 @@
 
 use faultkeep_testkit::{
     clock::{Clock, Deadline, ManualClock},
+    eventually::wait_for,
     journal::{EventJournal, EventKind, JournalNotice, OverflowPolicy},
     sequence::SequenceAllocator,
 };
@@ -127,5 +128,32 @@ fn bounded_journal_reports_drop_and_coalesce() -> Result<(), Box<dyn Error>> {
     assert!(replacement.sequence > first_sequence);
     assert_eq!(coalescing.stats()?.coalesced, 1);
     assert_eq!(coalescing.snapshot()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn eventual_wait_reacts_to_journal_notification() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ManualClock::new(Instant::now(), SystemTime::UNIX_EPOCH));
+    let capacity = NonZeroUsize::new(2).ok_or_else(|| io::Error::other("invalid capacity"))?;
+    let journal = Arc::new(EventJournal::new(
+        capacity,
+        OverflowPolicy::DropNewest,
+        clock,
+    ));
+    let receiver = journal.subscribe()?;
+    let producer = Arc::clone(&journal);
+    let worker =
+        thread::spawn(move || producer.record(EventKind::new("completed")?, BTreeMap::new()));
+
+    let notice = wait_for(&receiver, Duration::from_secs(1), |notice| {
+        matches!(
+            notice,
+            JournalNotice::Recorded(record) if record.kind.as_str() == "completed"
+        )
+    })?;
+    assert!(matches!(notice, JournalNotice::Recorded(_)));
+    worker
+        .join()
+        .map_err(|_| io::Error::other("journal worker panicked"))??;
     Ok(())
 }
