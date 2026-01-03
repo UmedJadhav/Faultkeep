@@ -6,5 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[dependencies]
+faultkeep-core = { version = "=0.0.0", path = "../faultkeep-core" }
+
 [lints]
 workspace = true
