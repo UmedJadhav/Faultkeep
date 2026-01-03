@@ -46,3 +46,12 @@ fn unix_socket_round_trips() -> io::Result<()> {
     assert!(output.contains("echo=ping"));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nonblocking_pipe_reaches_capacity() -> io::Result<()> {
+    let output = run(env!("CARGO_BIN_EXE_nonblocking_pipe"), &[])?;
+    assert!(output.contains("eagain=true"));
+    assert!(output.contains("first_partial="));
+    Ok(())
+}
