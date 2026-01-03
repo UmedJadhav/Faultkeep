@@ -5,12 +5,13 @@ use faultkeep_testkit::{
     eventually::wait_for,
     filesystem::TempLayout,
     journal::{EventJournal, EventKind, JournalNotice, OverflowPolicy},
+    process::{ChildAction, ScriptedChild},
     sequence::SequenceAllocator,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    io,
+    io::{self, Write},
     num::NonZeroUsize,
     sync::Arc,
     thread,
@@ -173,5 +174,27 @@ fn temporary_layout_is_created_and_removed() -> Result<(), Box<dyn Error>> {
         assert!(layout.write("../escape", b"rejected").is_err());
     }
     assert!(!root.exists());
+    Ok(())
+}
+
+#[test]
+fn scripted_child_controls_streams_and_exit() -> Result<(), Box<dyn Error>> {
+    let mut child = ScriptedChild::new(env!("CARGO_BIN_EXE_faultkeep_test_child"))
+        .action(ChildAction::Stdout(String::from("started")))
+        .action(ChildAction::ReadLine)
+        .action(ChildAction::Stderr(String::from("diagnostic")))
+        .action(ChildAction::Exit(7))
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("scripted child stdin was not piped"))?;
+    writeln!(stdin, "continue")?;
+    drop(stdin);
+
+    let output = child.wait_with_output()?;
+    assert_eq!(output.status.code(), Some(7));
+    assert!(String::from_utf8(output.stdout)?.contains("stdin:continue"));
+    assert!(String::from_utf8(output.stderr)?.contains("diagnostic"));
     Ok(())
 }
