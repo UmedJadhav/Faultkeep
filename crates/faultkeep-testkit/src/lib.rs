@@ -2,5 +2,6 @@
 
 pub mod clock;
 pub mod eventually;
+pub mod filesystem;
 pub mod journal;
 pub mod sequence;

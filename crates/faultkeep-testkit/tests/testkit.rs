@@ -3,6 +3,7 @@
 use faultkeep_testkit::{
     clock::{Clock, Deadline, ManualClock},
     eventually::wait_for,
+    filesystem::TempLayout,
     journal::{EventJournal, EventKind, JournalNotice, OverflowPolicy},
     sequence::SequenceAllocator,
 };
@@ -155,5 +156,22 @@ fn eventual_wait_reacts_to_journal_notification() -> Result<(), Box<dyn Error>> 
     worker
         .join()
         .map_err(|_| io::Error::other("journal worker panicked"))??;
+    Ok(())
+}
+
+#[test]
+fn temporary_layout_is_created_and_removed() -> Result<(), Box<dyn Error>> {
+    let root;
+    {
+        let layout = TempLayout::new("cleanup")?;
+        root = layout.root().to_path_buf();
+        let file = layout.write("state/nested/value", b"durable")?;
+        assert_eq!(std::fs::read(file)?, b"durable");
+        assert!(layout.config().is_dir());
+        assert!(layout.runtime().is_dir());
+        assert!(layout.releases().is_dir());
+        assert!(layout.write("../escape", b"rejected").is_err());
+    }
+    assert!(!root.exists());
     Ok(())
 }
