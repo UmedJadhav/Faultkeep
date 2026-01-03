@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/faultkeep-core",
     "crates/faultkeep-testkit",
+    "crates/faultkeep-runtime-kernel",
     "examples/foundations",
 ]
 

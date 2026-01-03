@@ -1,0 +1,10 @@
+[package]
+name = "faultkeep-runtime-kernel"
+description = "Bounded actor and execution primitives for Faultkeep"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
