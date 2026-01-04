@@ -207,6 +207,160 @@ pub fn parse_cpu_list(input: &str) -> Result<CpuSet, PlacementError> {
     CpuSet::new(cpus)
 }
 
+/// Workload placement contract.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PlacementPolicy {
+    /// Permit any process-visible CPU.
+    Any,
+    /// Prefer a node and permit observable fallback.
+    PreferNode(NumaNodeId),
+    /// Require a node or fail readiness.
+    RequireNode(NumaNodeId),
+    /// Prefer the submitting worker's node.
+    PreferLocal,
+    /// Require an explicit CPU subset.
+    CpuSet(CpuSet),
+}
+
+/// Distinguishes workload workers from runtime-critical threads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThreadRole {
+    /// Workload execution may follow placement requests.
+    Workload,
+    /// Runtime-critical threads retain portable placement.
+    Critical,
+}
+
+/// Validated placement and observable fallback.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlacementDecision {
+    /// Selected processors.
+    pub cpus: CpuSet,
+    /// Selected node when known.
+    pub node: Option<NumaNodeId>,
+    /// Reason a preference fell back to portable placement.
+    pub fallback_reason: Option<String>,
+}
+
+/// Resolves a placement request against process-visible topology.
+pub fn resolve_placement(
+    topology: &MachineTopology,
+    policy: &PlacementPolicy,
+    local_node: Option<NumaNodeId>,
+    role: ThreadRole,
+) -> Result<PlacementDecision, PlacementError> {
+    if role == ThreadRole::Critical && !matches!(policy, PlacementPolicy::Any) {
+        return Err(PlacementError::CriticalThreadPlacement);
+    }
+    let any = || PlacementDecision {
+        cpus: topology.allowed_cpus.clone(),
+        node: None,
+        fallback_reason: None,
+    };
+    match policy {
+        PlacementPolicy::Any => Ok(any()),
+        PlacementPolicy::CpuSet(cpus) => Ok(PlacementDecision {
+            cpus: cpus
+                .intersection(&topology.allowed_cpus)
+                .filter(|intersection| intersection == cpus)
+                .ok_or(PlacementError::CpuSetNotAllowed)?,
+            node: cpus
+                .iter()
+                .next()
+                .and_then(|cpu| topology.node_for_cpu(cpu)),
+            fallback_reason: None,
+        }),
+        PlacementPolicy::RequireNode(node) => {
+            node_decision(topology, *node).ok_or(PlacementError::NodeUnavailable(*node))
+        }
+        PlacementPolicy::PreferNode(node) => Ok(node_decision(topology, *node).unwrap_or_else(
+            || PlacementDecision {
+                fallback_reason: Some(format!("NUMA node {} is unavailable", node.get())),
+                ..any()
+            },
+        )),
+        PlacementPolicy::PreferLocal => match local_node {
+            Some(node) => {
+                resolve_placement(topology, &PlacementPolicy::PreferNode(node), None, role)
+            }
+            None => Ok(PlacementDecision {
+                fallback_reason: Some("submitting worker has no known NUMA node".into()),
+                ..any()
+            }),
+        },
+    }
+}
+
+fn node_decision(topology: &MachineTopology, node: NumaNodeId) -> Option<PlacementDecision> {
+    topology
+        .nodes
+        .iter()
+        .find(|candidate| candidate.id == node)
+        .map(|candidate| PlacementDecision {
+            cpus: candidate.cpus.clone(),
+            node: Some(node),
+            fallback_reason: None,
+        })
+}
+
+/// Produces local-node victims before remote victims after a fairness threshold.
+pub fn steal_order(
+    worker: usize,
+    worker_nodes: &[NumaNodeId],
+    failed_local_attempts: usize,
+    cross_node_after: usize,
+) -> Result<Vec<usize>, PlacementError> {
+    let Some(local_node) = worker_nodes.get(worker) else {
+        return Err(PlacementError::UnknownWorker);
+    };
+    let mut order: Vec<_> = worker_nodes
+        .iter()
+        .enumerate()
+        .filter(|(index, node)| *index != worker && *node == local_node)
+        .map(|(index, _)| index)
+        .collect();
+    if failed_local_attempts >= cross_node_after {
+        order.extend(
+            worker_nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| *node != local_node)
+                .map(|(index, _)| index),
+        );
+    }
+    Ok(order)
+}
+
+/// Allocates and initializes every element on the calling thread.
+///
+/// This is first-touch guidance only. Rust allocators and the kernel may move,
+/// share, or remap pages; physical NUMA residency is not guaranteed.
+pub fn first_touch_vec<T>(length: usize, mut initialize: impl FnMut(usize) -> T) -> Vec<T> {
+    let mut values = Vec::with_capacity(length);
+    values.extend((0..length).map(&mut initialize));
+    values
+}
+
+/// Node inventory used to reject incompatible service placement requests.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TopologyInventory {
+    /// NUMA nodes exposed by the service host.
+    pub nodes: BTreeSet<NumaNodeId>,
+    /// CPUs exposed by the service host.
+    pub cpus: CpuSet,
+}
+
+impl TopologyInventory {
+    /// Checks whether a strict placement request can run on this host.
+    pub fn supports(&self, policy: &PlacementPolicy) -> bool {
+        match policy {
+            PlacementPolicy::RequireNode(node) => self.nodes.contains(node),
+            PlacementPolicy::CpuSet(cpus) => cpus.iter().all(|cpu| self.cpus.contains(cpu)),
+            _ => true,
+        }
+    }
+}
+
 /// Topology discovery or placement failure.
 #[derive(Debug)]
 pub enum PlacementError {
