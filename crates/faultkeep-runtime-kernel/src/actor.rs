@@ -1,6 +1,13 @@
 //! A bounded synchronous actor with independently reserved control capacity.
 
-use std::{error::Error, fmt, time::Duration};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select_biased};
+use std::{
+    error::Error,
+    fmt,
+    sync::{Arc, Condvar, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
 
 /// Stable identity for one actor instance.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -162,6 +169,280 @@ impl fmt::Display for StopError {
 
 impl Error for StopError {}
 
+#[derive(Debug)]
+struct AdmissionState {
+    accepting: bool,
+    active_senders: usize,
+}
+
+#[derive(Debug)]
+struct Admission {
+    state: Mutex<AdmissionState>,
+    senders_finished: Condvar,
+}
+
+impl Admission {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(AdmissionState {
+                accepting: true,
+                active_senders: 0,
+            }),
+            senders_finished: Condvar::new(),
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> Result<AdmissionGuard, ()> {
+        let mut state = self.state.lock().map_err(|_| ())?;
+        if !state.accepting {
+            return Err(());
+        }
+        state.active_senders = state.active_senders.checked_add(1).ok_or(())?;
+        Ok(AdmissionGuard {
+            admission: Arc::clone(self),
+        })
+    }
+
+    fn begin_stop(&self) -> Result<(), StopError> {
+        let mut state = self.state.lock().map_err(|_| StopError::Poisoned)?;
+        if !state.accepting {
+            return Err(StopError::AlreadyStopping);
+        }
+        state.accepting = false;
+        Ok(())
+    }
+
+    fn wait_for_senders(&self) -> Result<(), StopError> {
+        let mut state = self.state.lock().map_err(|_| StopError::Poisoned)?;
+        while state.active_senders != 0 {
+            state = self
+                .senders_finished
+                .wait(state)
+                .map_err(|_| StopError::Poisoned)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct AdmissionGuard {
+    admission: Arc<Admission>,
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.admission.state.lock() {
+            state.active_senders = state.active_senders.saturating_sub(1);
+            if state.active_senders == 0 {
+                self.admission.senders_finished.notify_all();
+            }
+        }
+    }
+}
+
+/// Typed sending handle for one actor.
+#[derive(Debug)]
+pub struct ActorRef<M> {
+    id: ActorId,
+    user_sender: Sender<M>,
+    control_sender: Sender<StopMode>,
+    admission: Arc<Admission>,
+}
+
+impl<M> Clone for ActorRef<M> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            user_sender: self.user_sender.clone(),
+            control_sender: self.control_sender.clone(),
+            admission: Arc::clone(&self.admission),
+        }
+    }
+}
+
+impl<M> ActorRef<M> {
+    /// Returns the actor identity.
+    #[must_use]
+    pub const fn id(&self) -> ActorId {
+        self.id
+    }
+
+    /// Attempts immediate user-message admission.
+    pub fn try_send(&self, message: M) -> Result<SendReceipt, ActorSendError<M>> {
+        let started = Instant::now();
+        let _guard = match self.admission.enter() {
+            Ok(guard) => guard,
+            Err(()) => return Err(ActorSendError::Closed(message)),
+        };
+        match self.user_sender.try_send(message) {
+            Ok(()) => Ok(SendReceipt {
+                waited: started.elapsed(),
+                queue_depth: self.user_sender.len(),
+            }),
+            Err(TrySendError::Full(message)) => Err(ActorSendError::Full(message)),
+            Err(TrySendError::Disconnected(message)) => Err(ActorSendError::Closed(message)),
+        }
+    }
+
+    /// Requests an immediate stop without waiting for control capacity.
+    pub fn try_stop(&self, mode: StopMode) -> Result<(), StopError> {
+        self.admission.begin_stop()?;
+        match self.control_sender.try_send(mode) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(StopError::AlreadyStopping),
+            Err(TrySendError::Disconnected(_)) => Err(StopError::Closed),
+        }
+    }
+}
+
+/// Join capability for a synchronous actor thread.
+#[derive(Debug)]
+pub struct ActorJoinHandle<E> {
+    thread: thread::JoinHandle<ActorExit<E>>,
+}
+
+impl<E> ActorJoinHandle<E> {
+    /// Waits for actor termination.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only if the actor thread panicked outside the handler
+    /// result boundary.
+    pub fn join(self) -> Result<ActorExit<E>, ActorJoinError> {
+        self.thread
+            .join()
+            .map_err(|_| ActorJoinError::ThreadPanicked)
+    }
+}
+
+/// Actor thread join failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActorJoinError {
+    /// The actor thread panicked.
+    ThreadPanicked,
+}
+
+impl fmt::Display for ActorJoinError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("actor thread panicked")
+    }
+}
+
+impl Error for ActorJoinError {}
+
+/// Starts a synchronous actor and returns its typed reference and join handle.
+///
+/// # Errors
+///
+/// Returns an error for invalid configuration or if the operating system cannot
+/// start the actor thread.
+pub fn spawn_actor<M, H>(
+    id: ActorId,
+    config: MailboxConfig,
+    mut handler: H,
+) -> Result<(ActorRef<M>, ActorJoinHandle<H::Error>), ActorSpawnError>
+where
+    M: Send + 'static,
+    H: Handler<M>,
+{
+    if config.control_capacity == 0 {
+        return Err(ActorSpawnError::InvalidConfig(
+            ActorConfigError::ZeroControlCapacity,
+        ));
+    }
+    let (user_sender, user_receiver) = bounded(config.user_capacity);
+    let (control_sender, control_receiver) = bounded(config.control_capacity);
+    let admission = Arc::new(Admission::new());
+    let actor_admission = Arc::clone(&admission);
+    let name = format!("faultkeep-actor-{}", id.get());
+    let thread = thread::Builder::new()
+        .name(name)
+        .spawn(move || {
+            actor_loop(
+                &mut handler,
+                &user_receiver,
+                &control_receiver,
+                &actor_admission,
+            )
+        })
+        .map_err(ActorSpawnError::Thread)?;
+
+    Ok((
+        ActorRef {
+            id,
+            user_sender,
+            control_sender,
+            admission,
+        },
+        ActorJoinHandle { thread },
+    ))
+}
+
+fn actor_loop<M, H>(
+    handler: &mut H,
+    user_receiver: &Receiver<M>,
+    control_receiver: &Receiver<StopMode>,
+    admission: &Admission,
+) -> ActorExit<H::Error>
+where
+    H: Handler<M>,
+{
+    loop {
+        select_biased! {
+            recv(control_receiver) -> control => {
+                match control {
+                    Ok(mode) => return stop_actor(mode, handler, user_receiver, admission),
+                    Err(_) => return close_actor(handler, user_receiver),
+                }
+            }
+            recv(user_receiver) -> message => {
+                match message {
+                    Ok(message) => {
+                        if let Err(error) = handler.handle(message) {
+                            return ActorExit::Failed(error);
+                        }
+                    }
+                    Err(_) => return ActorExit::MailboxClosed,
+                }
+            }
+        }
+    }
+}
+
+fn stop_actor<M, H>(
+    mode: StopMode,
+    handler: &mut H,
+    user_receiver: &Receiver<M>,
+    admission: &Admission,
+) -> ActorExit<H::Error>
+where
+    H: Handler<M>,
+{
+    if admission.wait_for_senders().is_err() {
+        return ActorExit::Stopped(StopMode::Discard);
+    }
+    if mode == StopMode::Drain {
+        while let Ok(message) = user_receiver.try_recv() {
+            if let Err(error) = handler.handle(message) {
+                return ActorExit::Failed(error);
+            }
+        }
+    }
+    ActorExit::Stopped(mode)
+}
+
+fn close_actor<M, H>(handler: &mut H, user_receiver: &Receiver<M>) -> ActorExit<H::Error>
+where
+    H: Handler<M>,
+{
+    for message in user_receiver.try_iter() {
+        if let Err(error) = handler.handle(message) {
+            return ActorExit::Failed(error);
+        }
+    }
+    ActorExit::MailboxClosed
+}
+
 /// Invalid actor or mailbox configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActorConfigError {
@@ -183,3 +464,30 @@ impl fmt::Display for ActorConfigError {
 }
 
 impl Error for ActorConfigError {}
+
+/// Actor creation failure.
+#[derive(Debug)]
+pub enum ActorSpawnError {
+    /// Mailbox configuration was invalid.
+    InvalidConfig(ActorConfigError),
+    /// The actor thread could not be created.
+    Thread(std::io::Error),
+}
+
+impl fmt::Display for ActorSpawnError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(error) => write!(formatter, "invalid actor configuration: {error}"),
+            Self::Thread(error) => write!(formatter, "failed to spawn actor thread: {error}"),
+        }
+    }
+}
+
+impl Error for ActorSpawnError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidConfig(error) => Some(error),
+            Self::Thread(error) => Some(error),
+        }
+    }
+}
