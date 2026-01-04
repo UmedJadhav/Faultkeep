@@ -1,79 +1,125 @@
-//! Course boundary checks before the executor worker is introduced.
+//! Behavioral tests for the bounded future executor.
 
-use faultkeep_runtime_kernel::executor::{ExecutorConfig, TaskOutcome, yield_now};
+use faultkeep_runtime_kernel::executor::{Executor, ExecutorConfig, JoinError, yield_now};
 use std::future::Future;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
-use std::task::{Context, Poll, Wake, Waker};
+use std::pin::Pin;
+use std::sync::{Arc, Barrier, Mutex};
+use std::task::{Context, Poll, Waker};
 
-struct CountWakes(AtomicUsize);
-
-impl Wake for CountWakes {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+#[test]
+fn runs_many_cooperative_tasks_fairly() {
+    let executor = Executor::new(ExecutorConfig { max_tasks: 10_000 }).unwrap();
+    let counter = Arc::new(Mutex::new(0usize));
+    let mut handles = Vec::new();
+    for _ in 0..10_000 {
+        let counter = Arc::clone(&counter);
+        handles.push(
+            executor
+                .spawn(async move {
+                    yield_now().await;
+                    *counter.lock().unwrap() += 1;
+                })
+                .unwrap(),
+        );
     }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+    for handle in handles {
+        handle.join().unwrap();
     }
+    assert_eq!(*counter.lock().unwrap(), 10_000);
 }
 
-#[test]
-fn cooperative_yield_requests_one_repoll() {
-    let wakes = Arc::new(CountWakes(AtomicUsize::new(0)));
-    let waker = Waker::from(Arc::clone(&wakes));
-    let mut context = Context::from_waker(&waker);
-    let mut future = Box::pin(yield_now());
-    assert_eq!(future.as_mut().poll(&mut context), Poll::Pending);
-    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
-    assert_eq!(future.as_mut().poll(&mut context), Poll::Ready(()));
-    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+struct WakeState {
+    polls: usize,
+    waker: Option<Waker>,
 }
-
-#[test]
-fn executor_defaults_and_completion_are_explicit() {
-    assert_eq!(ExecutorConfig::default().max_tasks, 1_024);
-    assert_eq!(TaskOutcome::Completed(42), TaskOutcome::Completed(42));
-    assert_ne!(TaskOutcome::Completed(42), TaskOutcome::Cancelled);
+struct WakeDuringPoll {
+    state: Arc<Mutex<WakeState>>,
+    entered: Arc<Barrier>,
+    release: Arc<Barrier>,
 }
-
-#[test]
-fn manual_queue_bounds_admission_and_reuses_finished_slots() {
-    use faultkeep_runtime_kernel::executor::{SpawnError, TaskQueue};
-    let queue = TaskQueue::new(1).unwrap();
-    let first = queue.submit(yield_now()).unwrap();
-    assert!(matches!(queue.submit(async {}), Err(SpawnError::Full)));
-    assert!(queue.run_one());
-    assert!(queue.run_one());
-    assert!(!queue.run_one());
-    let next = queue.submit(async {}).unwrap();
-    assert_ne!(first.id(), next.id());
-    queue.close();
-    assert!(matches!(queue.submit(async {}), Err(SpawnError::Closed)));
-    assert!(queue.run_one());
-}
-
-#[test]
-fn manual_queue_coalesces_wakes_and_finishes_cancelled_work() {
-    use faultkeep_runtime_kernel::executor::TaskQueue;
-    let queue = TaskQueue::new(1).unwrap();
-    let polls = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&polls);
-    let _task = queue
-        .submit(std::future::poll_fn(move |cx| {
-            observed.fetch_add(1, Ordering::SeqCst);
-            for _ in 0..3 {
-                cx.waker().wake_by_ref();
-            }
+impl Future for WakeDuringPoll {
+    type Output = usize;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<usize> {
+        let mut state = self.state.lock().unwrap();
+        state.polls += 1;
+        if state.polls == 1 {
+            state.waker = Some(cx.waker().clone());
+            drop(state);
+            self.entered.wait();
+            self.release.wait();
             Poll::Pending
-        }))
+        } else {
+            Poll::Ready(state.polls)
+        }
+    }
+}
+
+#[test]
+fn coalesces_wakes_during_poll() {
+    let executor = Executor::new(ExecutorConfig { max_tasks: 2 }).unwrap();
+    let state = Arc::new(Mutex::new(WakeState {
+        polls: 0,
+        waker: None,
+    }));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let handle = executor
+        .spawn(WakeDuringPoll {
+            state: Arc::clone(&state),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        })
         .unwrap();
-    assert!(queue.run_one());
-    assert_eq!(polls.load(Ordering::SeqCst), 1);
-    queue.close();
-    assert!(queue.run_one());
-    assert!(!queue.run_one());
-    assert_eq!(polls.load(Ordering::SeqCst), 1);
+    entered.wait();
+    let waker = state.lock().unwrap().waker.clone().unwrap();
+    waker.wake_by_ref();
+    waker.wake_by_ref();
+    waker.wake_by_ref();
+    release.wait();
+    assert_eq!(handle.join().unwrap(), 2);
+}
+
+struct NeverReady;
+impl Future for NeverReady {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+}
+
+#[test]
+fn cancellation_and_detachment_are_explicit() {
+    let executor = Executor::new(ExecutorConfig { max_tasks: 3 }).unwrap();
+    let handle = executor.spawn(NeverReady).unwrap();
+    handle.cancel();
+    assert!(matches!(handle.join(), Err(JoinError::Cancelled)));
+    let completed = Arc::new(Mutex::new(false));
+    let marker = Arc::clone(&completed);
+    executor
+        .spawn(async move {
+            *marker.lock().unwrap() = true;
+        })
+        .unwrap()
+        .detach();
+    executor.spawn(async {}).unwrap().join().unwrap();
+    assert!(*completed.lock().unwrap());
+}
+
+#[test]
+fn task_panic_does_not_kill_worker() {
+    let executor = Executor::new(ExecutorConfig { max_tasks: 2 }).unwrap();
+    let panic_handle = executor
+        .spawn(async { panic!("expected test panic") })
+        .unwrap();
+    assert!(matches!(panic_handle.join(), Err(JoinError::Cancelled)));
+    assert_eq!(executor.spawn(async { 42 }).unwrap().join().unwrap(), 42);
+}
+
+#[test]
+fn capacity_is_bounded() {
+    let executor = Executor::new(ExecutorConfig { max_tasks: 1 }).unwrap();
+    let handle = executor.spawn(NeverReady).unwrap();
+    assert!(executor.spawn(async {}).is_err());
+    handle.cancel();
+    assert!(handle.join().is_err());
 }
