@@ -38,6 +38,10 @@ dependencies = [
 [[package]]
 name = "faultkeep-runtime-kernel"
 version = "0.1.0"
+dependencies = [
+ "faultkeep-core",
+ "faultkeep-testkit",
+]
 
 [[package]]
 name = "faultkeep-testkit"
