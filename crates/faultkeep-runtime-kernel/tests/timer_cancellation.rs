@@ -1,6 +1,7 @@
 //! Deterministic tests for timers and structured cancellation.
 
 use faultkeep_runtime_kernel::cancellation::{CancellationError, CancellationToken};
+use faultkeep_runtime_kernel::executor::{Executor, ExecutorConfig};
 use faultkeep_runtime_kernel::timer::{TimerDriver, TimerError};
 use faultkeep_testkit::clock::ManualClock;
 use std::future::Future;
@@ -71,4 +72,19 @@ fn cancellation_propagates_and_child_count_is_bounded() {
     assert!(child.is_cancelled());
     drop(child);
     assert!(root.child().unwrap().is_cancelled());
+}
+
+#[test]
+fn executor_shutdown_cancels_scoped_descendants() {
+    let executor = Executor::new(ExecutorConfig { max_tasks: 2 }).unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    executor
+        .spawn_scoped(move |token| async move {
+            token.cancelled().await;
+            tx.send(()).unwrap();
+        })
+        .unwrap()
+        .detach();
+    executor.shutdown().unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(()));
 }

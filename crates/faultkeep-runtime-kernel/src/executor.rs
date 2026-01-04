@@ -1,7 +1,7 @@
 //! A bounded, single-threaded future executor.
 
 use crate::cancellation::CancellationToken;
-use crate::timer::{TimerDriver, TimerError};
+use crate::timer::{TimerDriver, TimerError, TimerHandle};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select_biased};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -98,6 +98,28 @@ impl Executor {
             cancel_on_drop: false,
             cancellation: None,
         })
+    }
+
+    /// Spawns work with a child token tied to executor shutdown and handle cancellation.
+    pub fn spawn_scoped<F, Fut>(&self, build: F) -> Result<JoinHandle<Fut::Output>, SpawnError>
+    where
+        F: FnOnce(CancellationToken) -> Fut,
+        Fut: Future + Send + 'static,
+        Fut::Output: Send + 'static,
+    {
+        let token = self.cancellation.child().map_err(|_| SpawnError::Full)?;
+        let future = build(token.clone());
+        let mut handle = self.spawn(future)?;
+        handle.cancellation = Some(token);
+        Ok(handle)
+    }
+
+    /// Returns a timer handle owned by this executor.
+    pub fn timer(&self) -> Result<TimerHandle, TimerError> {
+        self.timer
+            .as_ref()
+            .map(TimerDriver::handle)
+            .ok_or(TimerError::Closed)
     }
 
     /// Runs a future to completion on this executor.
