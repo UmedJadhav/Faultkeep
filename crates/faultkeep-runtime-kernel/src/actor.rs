@@ -1,10 +1,13 @@
 //! A bounded synchronous actor with independently reserved control capacity.
 
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select_biased};
+use crossbeam_channel::{Receiver, SendTimeoutError, Sender, TrySendError, bounded, select_biased};
 use std::{
     error::Error,
     fmt,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -169,6 +172,33 @@ impl fmt::Display for StopError {
 
 impl Error for StopError {}
 
+/// Bounded-cardinality mailbox measurements for one actor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MailboxMetrics {
+    /// Actor identity associated with these measurements.
+    pub actor_id: ActorId,
+    /// Current queued user messages.
+    pub user_depth: usize,
+    /// Current queued control messages.
+    pub control_depth: usize,
+    /// Highest observed user queue depth.
+    pub max_user_depth: u64,
+    /// Successfully accepted user messages.
+    pub enqueued: u64,
+    /// Messages passed to the handler.
+    pub handled: u64,
+    /// Saturating cumulative enqueue wait time.
+    pub enqueue_wait: Duration,
+}
+
+#[derive(Debug, Default)]
+struct MetricCounters {
+    max_user_depth: AtomicU64,
+    enqueued: AtomicU64,
+    handled: AtomicU64,
+    enqueue_wait_nanos: AtomicU64,
+}
+
 #[derive(Debug)]
 struct AdmissionState {
     accepting: bool,
@@ -247,6 +277,7 @@ pub struct ActorRef<M> {
     user_sender: Sender<M>,
     control_sender: Sender<StopMode>,
     admission: Arc<Admission>,
+    metrics: Arc<MetricCounters>,
 }
 
 impl<M> Clone for ActorRef<M> {
@@ -256,6 +287,7 @@ impl<M> Clone for ActorRef<M> {
             user_sender: self.user_sender.clone(),
             control_sender: self.control_sender.clone(),
             admission: Arc::clone(&self.admission),
+            metrics: Arc::clone(&self.metrics),
         }
     }
 }
@@ -275,12 +307,30 @@ impl<M> ActorRef<M> {
             Err(()) => return Err(ActorSendError::Closed(message)),
         };
         match self.user_sender.try_send(message) {
-            Ok(()) => Ok(SendReceipt {
-                waited: started.elapsed(),
-                queue_depth: self.user_sender.len(),
-            }),
+            Ok(()) => Ok(self.record_enqueue(started.elapsed())),
             Err(TrySendError::Full(message)) => Err(ActorSendError::Full(message)),
             Err(TrySendError::Disconnected(message)) => Err(ActorSendError::Closed(message)),
+        }
+    }
+
+    /// Waits for user-message capacity until an absolute monotonic deadline.
+    pub fn send_deadline(
+        &self,
+        message: M,
+        deadline: Instant,
+    ) -> Result<SendReceipt, ActorSendError<M>> {
+        let started = Instant::now();
+        if started >= deadline {
+            return Err(ActorSendError::Expired(message));
+        }
+        let _guard = match self.admission.enter() {
+            Ok(guard) => guard,
+            Err(()) => return Err(ActorSendError::Closed(message)),
+        };
+        match self.user_sender.send_deadline(message, deadline) {
+            Ok(()) => Ok(self.record_enqueue(started.elapsed())),
+            Err(SendTimeoutError::Timeout(message)) => Err(ActorSendError::Expired(message)),
+            Err(SendTimeoutError::Disconnected(message)) => Err(ActorSendError::Closed(message)),
         }
     }
 
@@ -291,6 +341,52 @@ impl<M> ActorRef<M> {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(StopError::AlreadyStopping),
             Err(TrySendError::Disconnected(_)) => Err(StopError::Closed),
+        }
+    }
+
+    /// Requests a stop before an absolute monotonic deadline.
+    pub fn stop_deadline(&self, mode: StopMode, deadline: Instant) -> Result<(), StopError> {
+        if Instant::now() >= deadline {
+            return Err(StopError::Expired);
+        }
+        self.admission.begin_stop()?;
+        match self.control_sender.send_deadline(mode, deadline) {
+            Ok(()) => Ok(()),
+            Err(SendTimeoutError::Timeout(_)) => Err(StopError::Expired),
+            Err(SendTimeoutError::Disconnected(_)) => Err(StopError::Closed),
+        }
+    }
+
+    /// Returns a point-in-time metrics snapshot.
+    #[must_use]
+    pub fn metrics(&self) -> MailboxMetrics {
+        MailboxMetrics {
+            actor_id: self.id,
+            user_depth: self.user_sender.len(),
+            control_depth: self.control_sender.len(),
+            max_user_depth: self.metrics.max_user_depth.load(Ordering::Relaxed),
+            enqueued: self.metrics.enqueued.load(Ordering::Relaxed),
+            handled: self.metrics.handled.load(Ordering::Relaxed),
+            enqueue_wait: Duration::from_nanos(
+                self.metrics.enqueue_wait_nanos.load(Ordering::Relaxed),
+            ),
+        }
+    }
+
+    fn record_enqueue(&self, waited: Duration) -> SendReceipt {
+        let depth = self.user_sender.len();
+        saturating_increment(&self.metrics.enqueued, 1);
+        saturating_increment(
+            &self.metrics.enqueue_wait_nanos,
+            u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX),
+        );
+        update_max(
+            &self.metrics.max_user_depth,
+            u64::try_from(depth).unwrap_or(u64::MAX),
+        );
+        SendReceipt {
+            waited,
+            queue_depth: depth,
         }
     }
 }
@@ -353,7 +449,9 @@ where
     let (user_sender, user_receiver) = bounded(config.user_capacity);
     let (control_sender, control_receiver) = bounded(config.control_capacity);
     let admission = Arc::new(Admission::new());
+    let metrics = Arc::new(MetricCounters::default());
     let actor_admission = Arc::clone(&admission);
+    let actor_metrics = Arc::clone(&metrics);
     let name = format!("faultkeep-actor-{}", id.get());
     let thread = thread::Builder::new()
         .name(name)
@@ -363,6 +461,7 @@ where
                 &user_receiver,
                 &control_receiver,
                 &actor_admission,
+                &actor_metrics,
             )
         })
         .map_err(ActorSpawnError::Thread)?;
@@ -373,6 +472,7 @@ where
             user_sender,
             control_sender,
             admission,
+            metrics,
         },
         ActorJoinHandle { thread },
     ))
@@ -383,6 +483,7 @@ fn actor_loop<M, H>(
     user_receiver: &Receiver<M>,
     control_receiver: &Receiver<StopMode>,
     admission: &Admission,
+    metrics: &MetricCounters,
 ) -> ActorExit<H::Error>
 where
     H: Handler<M>,
@@ -391,13 +492,14 @@ where
         select_biased! {
             recv(control_receiver) -> control => {
                 match control {
-                    Ok(mode) => return stop_actor(mode, handler, user_receiver, admission),
-                    Err(_) => return close_actor(handler, user_receiver),
+                    Ok(mode) => return stop_actor(mode, handler, user_receiver, admission, metrics),
+                    Err(_) => return close_actor(handler, user_receiver, metrics),
                 }
             }
             recv(user_receiver) -> message => {
                 match message {
                     Ok(message) => {
+                        saturating_increment(&metrics.handled, 1);
                         if let Err(error) = handler.handle(message) {
                             return ActorExit::Failed(error);
                         }
@@ -414,6 +516,7 @@ fn stop_actor<M, H>(
     handler: &mut H,
     user_receiver: &Receiver<M>,
     admission: &Admission,
+    metrics: &MetricCounters,
 ) -> ActorExit<H::Error>
 where
     H: Handler<M>,
@@ -423,6 +526,7 @@ where
     }
     if mode == StopMode::Drain {
         while let Ok(message) = user_receiver.try_recv() {
+            saturating_increment(&metrics.handled, 1);
             if let Err(error) = handler.handle(message) {
                 return ActorExit::Failed(error);
             }
@@ -431,16 +535,31 @@ where
     ActorExit::Stopped(mode)
 }
 
-fn close_actor<M, H>(handler: &mut H, user_receiver: &Receiver<M>) -> ActorExit<H::Error>
+fn close_actor<M, H>(
+    handler: &mut H,
+    user_receiver: &Receiver<M>,
+    metrics: &MetricCounters,
+) -> ActorExit<H::Error>
 where
     H: Handler<M>,
 {
     for message in user_receiver.try_iter() {
+        saturating_increment(&metrics.handled, 1);
         if let Err(error) = handler.handle(message) {
             return ActorExit::Failed(error);
         }
     }
     ActorExit::MailboxClosed
+}
+
+fn saturating_increment(counter: &AtomicU64, amount: u64) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_add(amount))
+    });
+}
+
+fn update_max(counter: &AtomicU64, candidate: u64) {
+    let _ = counter.fetch_max(candidate, Ordering::Relaxed);
 }
 
 /// Invalid actor or mailbox configuration.
