@@ -3,4 +3,5 @@
 pub mod actor;
 pub mod cancellation;
 pub mod executor;
+pub mod placement;
 pub mod timer;
