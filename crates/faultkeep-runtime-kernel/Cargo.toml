@@ -11,6 +11,7 @@ crossbeam-channel.workspace = true
 faultkeep-core = { version = "=0.0.0", path = "../faultkeep-core" }
 
 [dev-dependencies]
+loom.workspace = true
 faultkeep-testkit = { version = "=0.0.0", path = "../faultkeep-testkit" }
 
 [lints]

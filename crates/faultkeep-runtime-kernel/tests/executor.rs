@@ -38,3 +38,42 @@ fn executor_defaults_and_completion_are_explicit() {
     assert_eq!(TaskOutcome::Completed(42), TaskOutcome::Completed(42));
     assert_ne!(TaskOutcome::Completed(42), TaskOutcome::Cancelled);
 }
+
+#[test]
+fn manual_queue_bounds_admission_and_reuses_finished_slots() {
+    use faultkeep_runtime_kernel::executor::{SpawnError, TaskQueue};
+    let queue = TaskQueue::new(1).unwrap();
+    let first = queue.submit(yield_now()).unwrap();
+    assert!(matches!(queue.submit(async {}), Err(SpawnError::Full)));
+    assert!(queue.run_one());
+    assert!(queue.run_one());
+    assert!(!queue.run_one());
+    let next = queue.submit(async {}).unwrap();
+    assert_ne!(first.id(), next.id());
+    queue.close();
+    assert!(matches!(queue.submit(async {}), Err(SpawnError::Closed)));
+    assert!(queue.run_one());
+}
+
+#[test]
+fn manual_queue_coalesces_wakes_and_finishes_cancelled_work() {
+    use faultkeep_runtime_kernel::executor::TaskQueue;
+    let queue = TaskQueue::new(1).unwrap();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&polls);
+    let _task = queue
+        .submit(std::future::poll_fn(move |cx| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            for _ in 0..3 {
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        }))
+        .unwrap();
+    assert!(queue.run_one());
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+    queue.close();
+    assert!(queue.run_one());
+    assert!(!queue.run_one());
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+}
