@@ -2,7 +2,7 @@
 
 use crate::placement::{CpuSet, NumaNodeId};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// Pop order for a worker's own deque.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,6 +183,123 @@ macro_rules! error_display {
 error_display!(StealingSpawnError);
 error_display!(StealingJoinError);
 error_display!(StealingShutdownError);
+
+struct Completion<T> {
+    outcome: Mutex<Option<Outcome<T>>>,
+    ready: Condvar,
+}
+
+impl<T> Completion<T> {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            ready: Condvar::new(),
+        }
+    }
+    fn finish(&self, outcome: Outcome<T>) {
+        let mut current = lock(&self.outcome);
+        if current.is_none() {
+            *current = Some(outcome);
+            self.ready.notify_all();
+        }
+    }
+}
+
+enum Outcome<T> {
+    Completed(T),
+    Cancelled,
+    Panicked,
+}
+
+/// Join capability for a work-stealing task.
+pub struct StealingJoinHandle<T> {
+    completion: Arc<Completion<T>>,
+}
+
+impl<T> StealingJoinHandle<T> {
+    /// Detaches the task, which is the default behavior when this handle drops.
+    pub fn detach(self) {}
+
+    /// Waits for the task's terminal outcome.
+    pub fn join(self) -> Result<T, StealingJoinError> {
+        let mut outcome = lock(&self.completion.outcome);
+        while outcome.is_none() {
+            outcome = self
+                .completion
+                .ready
+                .wait(outcome)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        match outcome.take().expect("checked above") {
+            Outcome::Completed(value) => Ok(value),
+            Outcome::Cancelled => Err(StealingJoinError::Cancelled),
+            Outcome::Panicked => Err(StealingJoinError::Panicked),
+        }
+    }
+}
+
+/// Manual producer for the course's terminal-outcome lesson.
+pub struct OutcomePublisher<T>(Arc<Completion<T>>);
+
+/// Creates a manual producer and blocking join capability without workers.
+pub fn completion_pair<T>() -> (OutcomePublisher<T>, StealingJoinHandle<T>) {
+    let completion = Arc::new(Completion::new());
+    (
+        OutcomePublisher(Arc::clone(&completion)),
+        StealingJoinHandle { completion },
+    )
+}
+
+impl<T> OutcomePublisher<T> {
+    /// Publishes a value unless a prior terminal outcome won.
+    pub fn complete(&self, value: T) {
+        self.0.finish(Outcome::Completed(value));
+    }
+    /// Publishes cancellation unless a prior terminal outcome won.
+    pub fn cancel(&self) {
+        self.0.finish(Outcome::Cancelled);
+    }
+    /// Publishes a contained panic unless a prior terminal outcome won.
+    pub fn panicked(&self) {
+        self.0.finish(Outcome::Panicked);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    #[test]
+    fn first_terminal_outcome_wins() {
+        let (publisher, join) = completion_pair();
+        publisher.complete(42);
+        publisher.cancel();
+        publisher.panicked();
+        assert_eq!(join.join(), Ok(42));
+        let (publisher, join) = completion_pair::<()>();
+        publisher.cancel();
+        publisher.complete(());
+        assert_eq!(join.join(), Err(StealingJoinError::Cancelled));
+        let (publisher, join) = completion_pair::<()>();
+        publisher.panicked();
+        publisher.cancel();
+        assert_eq!(join.join(), Err(StealingJoinError::Panicked));
+    }
+
+    #[test]
+    fn waiter_observes_cross_thread_publication() {
+        let (publisher, join) = completion_pair();
+        let waiter = std::thread::spawn(move || join.join());
+        publisher.complete(String::from("ready"));
+        assert_eq!(waiter.join().unwrap(), Ok(String::from("ready")));
+    }
+}
 
 #[cfg(test)]
 mod tests {
