@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Wake, Waker};
-use std::thread;
+use std::thread::{self, JoinHandle as ThreadHandle};
 
 /// Pop order for a worker's own deque.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -146,24 +146,39 @@ fn apply_worker_placement(
     }
 }
 
-/// Manually driven bounded task pool used before the worker-thread lesson.
+/// Bounded task pool with owned workers and a shared injector.
 pub struct WorkStealingExecutor {
     scheduler: Arc<Scheduler>,
+    workers: Vec<ThreadHandle<()>>,
 }
 
 impl WorkStealingExecutor {
-    /// Validates policy and creates a bounded admission registry.
+    /// Starts workers that drain a shared injector.
     pub fn new(config: WorkStealingConfig) -> Result<Self, StealingSpawnError> {
         let config = config.validate()?;
-        Ok(Self {
-            scheduler: Arc::new(Scheduler {
-                config,
-                injector: Injector::new(),
-                accepting: AtomicBool::new(true),
-                next_id: AtomicU64::new(1),
-                tasks: Mutex::new(HashMap::new()),
-            }),
-        })
+        let scheduler = Arc::new(Scheduler {
+            config,
+            injector: Injector::new(),
+            accepting: AtomicBool::new(true),
+            stopping: AtomicBool::new(false),
+            next_id: AtomicU64::new(1),
+            tasks: Mutex::new(HashMap::new()),
+            signal_epoch: Mutex::new(0),
+            signal: Condvar::new(),
+        });
+        let mut pool = Self {
+            scheduler,
+            workers: Vec::with_capacity(config.workers),
+        };
+        for worker_id in 0..config.workers {
+            let scheduler = Arc::clone(&pool.scheduler);
+            let worker = thread::Builder::new()
+                .name(format!("faultkeep-steal-{worker_id}"))
+                .spawn(move || worker_loop(scheduler))
+                .map_err(StealingSpawnError::Thread)?;
+            pool.workers.push(worker);
+        }
+        Ok(pool)
     }
 
     /// Injects a task or reports bounded admission failure.
@@ -200,27 +215,42 @@ impl WorkStealingExecutor {
         drop(tasks);
         let task_handle = Arc::downgrade(&task);
         self.scheduler.injector.push(task);
+        self.scheduler.notify_one();
         Ok(StealingJoinHandle {
             completion,
             task: task_handle,
         })
     }
 
-    /// Polls at most one injected task on the caller's thread.
-    pub fn tick(&self) -> bool {
-        let Some(task) = steal_injector(&self.scheduler) else {
-            return false;
-        };
-        poll_task(&self.scheduler, task);
-        true
+    /// Cancels all tasks and joins every worker.
+    pub fn shutdown(mut self) -> Result<(), StealingShutdownError> {
+        self.shutdown_inner()
     }
 
-    /// Closes admission and cancels all remaining tasks.
-    pub fn shutdown(self) {
+    fn shutdown_inner(&mut self) -> Result<(), StealingShutdownError> {
         self.scheduler.accepting.store(false, Ordering::Release);
+        self.scheduler.stopping.store(true, Ordering::Release);
         let tasks: Vec<_> = lock(&self.scheduler.tasks).values().cloned().collect();
         for task in tasks {
             task.cancel();
+        }
+        self.scheduler.signal.notify_all();
+        let mut panicked = false;
+        for worker in self.workers.drain(..) {
+            panicked |= worker.join().is_err();
+        }
+        if panicked {
+            Err(StealingShutdownError::WorkerPanicked)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for WorkStealingExecutor {
+    fn drop(&mut self) {
+        if !self.workers.is_empty() {
+            let _ = self.shutdown_inner();
         }
     }
 }
@@ -229,11 +259,21 @@ struct Scheduler {
     config: WorkStealingConfig,
     injector: Injector<Arc<Task>>,
     accepting: AtomicBool,
+    stopping: AtomicBool,
     next_id: AtomicU64,
     tasks: Mutex<HashMap<u64, Arc<Task>>>,
+    signal_epoch: Mutex<u64>,
+    signal: Condvar,
 }
 
 impl Scheduler {
+    fn notify_one(&self) {
+        let mut epoch = lock(&self.signal_epoch);
+        *epoch = epoch.wrapping_add(1);
+        drop(epoch);
+        self.signal.notify_one();
+    }
+
     fn complete(&self, id: u64) {
         lock(&self.tasks).remove(&id);
     }
@@ -256,6 +296,7 @@ impl Task {
             return;
         };
         scheduler.injector.push(Arc::clone(self));
+        scheduler.notify_one();
     }
 
     fn cancel(&self) {
@@ -274,6 +315,25 @@ impl Wake for Task {
     }
     fn wake_by_ref(self: &Arc<Self>) {
         self.schedule();
+    }
+}
+
+fn worker_loop(scheduler: Arc<Scheduler>) {
+    while !scheduler.stopping.load(Ordering::Acquire) {
+        if let Some(task) = steal_injector(&scheduler) {
+            poll_task(&scheduler, task);
+            continue;
+        }
+        let epoch = *lock(&scheduler.signal_epoch);
+        if scheduler.injector.is_empty() && !scheduler.stopping.load(Ordering::Acquire) {
+            let guard = lock(&scheduler.signal_epoch);
+            if *guard == epoch {
+                let _ = scheduler
+                    .signal
+                    .wait_timeout(guard, std::time::Duration::from_millis(10))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
     }
 }
 
@@ -513,13 +573,13 @@ mod tests {
 }
 
 #[cfg(test)]
-mod task_tests {
+mod worker_tests {
     use super::*;
 
     fn config() -> WorkStealingConfig {
         WorkStealingConfig {
-            workers: 1,
-            maximum_backlog: 1,
+            workers: 2,
+            maximum_backlog: 16,
             local_order: LocalOrder::Lifo,
             steal_batch_size: 1,
             fairness_budget: 1,
@@ -527,51 +587,42 @@ mod task_tests {
         }
     }
 
-    struct WakeTwice(bool);
-    impl Future for WakeTwice {
-        type Output = u32;
-        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
-            if self.0 {
-                return Poll::Ready(42);
-            }
-            self.0 = true;
-            cx.waker().wake_by_ref();
-            cx.waker().wake_by_ref();
-            Poll::Pending
+    #[test]
+    fn owned_workers_run_woken_tasks_and_contain_panics() {
+        let pool = WorkStealingExecutor::new(config()).unwrap();
+        let mut polls = 0;
+        let woken = pool
+            .spawn(std::future::poll_fn(move |cx| {
+                polls += 1;
+                if polls == 3 {
+                    Poll::Ready(polls)
+                } else {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }))
+            .unwrap();
+        assert_eq!(woken.join(), Ok(3));
+        let joins: Vec<_> = (0..16)
+            .map(|value| pool.spawn(async move { value * value }).unwrap())
+            .collect();
+        for (value, join) in joins.into_iter().enumerate() {
+            assert_eq!(join.join(), Ok(value * value));
         }
+        let failed = pool.spawn(async { panic!("contained") }).unwrap();
+        assert_eq!(failed.join(), Err(StealingJoinError::Panicked));
+        assert_eq!(pool.spawn(async { 42 }).unwrap().join(), Ok(42));
+        pool.shutdown().unwrap();
     }
 
     #[test]
-    fn manual_poll_coalesces_wakes_and_releases_admission() {
+    fn explicit_cancel_and_drop_both_finish_pending_joins() {
         let pool = WorkStealingExecutor::new(config()).unwrap();
-        let join = pool.spawn(WakeTwice(false)).unwrap();
-        assert!(matches!(
-            pool.spawn(async {}),
-            Err(StealingSpawnError::Full)
-        ));
-        assert!(pool.tick());
-        assert_eq!(pool.scheduler.injector.len(), 1);
-        assert!(pool.tick());
-        assert_eq!(join.join(), Ok(42));
-        assert!(!pool.tick());
-        let join = pool.spawn(async { 7 }).unwrap();
-        assert!(pool.tick());
-        assert_eq!(join.join(), Ok(7));
-        pool.shutdown();
-    }
-
-    #[test]
-    fn cancellation_and_panic_publish_terminal_outcomes() {
-        let pool = WorkStealingExecutor::new(config()).unwrap();
-        let join = pool.spawn(std::future::pending::<()>()).unwrap();
-        pool.tick();
-        join.cancel();
-        assert_eq!(join.join(), Err(StealingJoinError::Cancelled));
-        let join = pool.spawn(async { panic!("contained") }).unwrap();
-        pool.tick();
-        assert_eq!(join.join(), Err(StealingJoinError::Panicked));
-        let join = pool.spawn(std::future::pending::<()>()).unwrap();
-        pool.shutdown();
-        assert_eq!(join.join(), Err(StealingJoinError::Cancelled));
+        let cancelled = pool.spawn(std::future::pending::<()>()).unwrap();
+        cancelled.cancel();
+        assert_eq!(cancelled.join(), Err(StealingJoinError::Cancelled));
+        let pending = pool.spawn(std::future::pending::<()>()).unwrap();
+        drop(pool);
+        assert_eq!(pending.join(), Err(StealingJoinError::Cancelled));
     }
 }
