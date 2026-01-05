@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
 
 /// Logical processor identity reported by the operating system.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -185,6 +187,108 @@ impl TopologyProvider for PortableTopologyProvider {
             Err(PlacementError::CpuSetNotAllowed)
         }
     }
+}
+
+/// Linux provider backed by `sched_getaffinity` and sysfs node data.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub struct LinuxTopologyProvider {
+    node_root: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for LinuxTopologyProvider {
+    fn default() -> Self {
+        Self {
+            node_root: PathBuf::from("/sys/devices/system/node"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxTopologyProvider {
+    /// Overrides the sysfs root for deterministic discovery tests.
+    pub fn with_node_root(path: impl Into<PathBuf>) -> Self {
+        Self {
+            node_root: path.into(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl TopologyProvider for LinuxTopologyProvider {
+    fn discover(&self) -> Result<MachineTopology, PlacementError> {
+        let native = rustix::thread::sched_getaffinity(None).map_err(rustix_error)?;
+        let allowed = CpuSet::new(
+            (0..rustix::thread::CpuSet::MAX_CPU)
+                .filter(|cpu| native.is_set(*cpu))
+                .map(|cpu| CpuId::new(u32::try_from(cpu).expect("CPU_SETSIZE fits in u32"))),
+        )?;
+        discover_linux_nodes(&self.node_root, allowed)?.validate()
+    }
+
+    fn bind_current(&self, cpus: &CpuSet) -> Result<(), PlacementError> {
+        let mut native = rustix::thread::CpuSet::new();
+        for cpu in cpus.iter() {
+            let cpu = usize::try_from(cpu.get()).map_err(|_| PlacementError::CpuOutOfRange)?;
+            if cpu >= rustix::thread::CpuSet::MAX_CPU {
+                return Err(PlacementError::CpuOutOfRange);
+            }
+            native.set(cpu);
+        }
+        rustix::thread::sched_setaffinity(None, &native).map_err(rustix_error)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn discover_linux_nodes(root: &Path, allowed: CpuSet) -> Result<MachineTopology, PlacementError> {
+    let mut nodes = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(PlacementError::Io)? {
+        let entry = entry.map_err(PlacementError::Io)?;
+        let name = entry.file_name();
+        let Some(raw_id) = name.to_str().and_then(|name| name.strip_prefix("node")) else {
+            continue;
+        };
+        let Ok(raw_id) = raw_id.parse::<u32>() else {
+            continue;
+        };
+        let node_cpus = parse_cpu_list(
+            &std::fs::read_to_string(entry.path().join("cpulist")).map_err(PlacementError::Io)?,
+        )?;
+        let Some(cpus) = node_cpus.intersection(&allowed) else {
+            continue;
+        };
+        let distances = std::fs::read_to_string(entry.path().join("distance"))
+            .map_err(PlacementError::Io)?
+            .split_whitespace()
+            .enumerate()
+            .map(|(index, value)| {
+                Ok((
+                    NumaNodeId::new(
+                        u32::try_from(index).map_err(|_| PlacementError::InvalidDistance)?,
+                    ),
+                    value.parse().map_err(|_| PlacementError::InvalidDistance)?,
+                ))
+            })
+            .collect::<Result<_, PlacementError>>()?;
+        nodes.push(NumaNode {
+            id: NumaNodeId::new(raw_id),
+            cpus,
+            distances,
+        });
+    }
+    if nodes.is_empty() {
+        nodes.push(NumaNode {
+            id: NumaNodeId::new(0),
+            cpus: allowed.clone(),
+            distances: BTreeMap::from([(NumaNodeId::new(0), 10)]),
+        });
+    }
+    nodes.sort_by_key(|node| node.id);
+    Ok(MachineTopology {
+        allowed_cpus: allowed,
+        nodes,
+    })
 }
 
 /// Parses Linux CPU-list syntax such as `0-3,8,10-11`.
@@ -407,4 +511,9 @@ impl std::error::Error for PlacementError {
             _ => None,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn rustix_error(error: rustix::io::Errno) -> PlacementError {
+    PlacementError::Io(io::Error::from_raw_os_error(error.raw_os_error()))
 }

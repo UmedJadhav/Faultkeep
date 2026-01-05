@@ -1,4 +1,4 @@
-//! Frozen parser and portable topology checks before placement planning.
+//! Topology discovery and placement policy checks before worker-pool binding.
 
 use faultkeep_runtime_kernel::placement::{
     CpuId, CpuSet, MachineTopology, NumaNode, NumaNodeId, PlacementError, PlacementPolicy,
@@ -130,4 +130,21 @@ fn service_inventory_rejects_incompatible_strict_requests() {
 #[test]
 fn first_touch_initializes_each_slot_on_the_calling_thread() {
     assert_eq!(first_touch_vec(4, |index| index * 2), [0, 2, 4, 6]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_provider_applies_and_observes_current_thread_affinity() {
+    let provider = faultkeep_runtime_kernel::placement::LinuxTopologyProvider::default();
+    let topology = provider.discover().unwrap();
+    let original = topology.allowed_cpus.clone();
+    let selected = CpuSet::new(original.iter().take(1)).unwrap();
+    provider.bind_current(&selected).unwrap();
+    let observed = rustix::thread::sched_getaffinity(None).unwrap();
+    assert!(
+        selected
+            .iter()
+            .all(|cpu| observed.is_set(usize::try_from(cpu.get()).unwrap()))
+    );
+    provider.bind_current(&original).unwrap();
 }
