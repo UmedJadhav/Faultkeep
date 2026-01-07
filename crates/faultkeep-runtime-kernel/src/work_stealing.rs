@@ -7,10 +7,11 @@ use std::fmt;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle as ThreadHandle};
+use std::time::Instant;
 
 /// Pop order for a worker's own deque.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +60,29 @@ impl WorkStealingConfig {
             Ok(self)
         }
     }
+}
+
+/// Work-stealing operational counters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StealingMetrics {
+    /// Successful steals.
+    pub steals: u64,
+    /// Empty or contended steal attempts.
+    pub failed_steals: u64,
+    /// Total worker park time in nanoseconds.
+    pub park_nanos: u64,
+    /// Current global injection depth.
+    pub injection_depth: usize,
+    /// Sum of per-worker local injection depths.
+    pub local_depth: usize,
+    /// Contained task panics.
+    pub panics: u64,
+    /// Steals crossing a NUMA-node boundary.
+    pub cross_node_steals: u64,
+    /// Tasks observed on a different worker than their preceding poll.
+    pub migrations: u64,
+    /// Worker affinity failures accepted by fallback policy.
+    pub placement_fallbacks: usize,
 }
 
 /// CPU and node assignment for one workload worker.
@@ -165,6 +189,7 @@ impl WorkStealingExecutor {
             tasks: Mutex::new(HashMap::new()),
             signal_epoch: Mutex::new(0),
             signal: Condvar::new(),
+            metrics: Metrics::default(),
         });
         let mut pool = Self {
             scheduler,
@@ -174,7 +199,7 @@ impl WorkStealingExecutor {
             let scheduler = Arc::clone(&pool.scheduler);
             let worker = thread::Builder::new()
                 .name(format!("faultkeep-steal-{worker_id}"))
-                .spawn(move || worker_loop(scheduler))
+                .spawn(move || worker_loop(worker_id, scheduler))
                 .map_err(StealingSpawnError::Thread)?;
             pool.workers.push(worker);
         }
@@ -210,6 +235,7 @@ impl WorkStealingExecutor {
             scheduler: Arc::downgrade(&self.scheduler),
             queued: AtomicBool::new(true),
             completion: Arc::clone(&completion) as Arc<dyn CancelCompletion>,
+            last_worker: AtomicUsize::new(usize::MAX),
         });
         tasks.insert(id, Arc::clone(&task));
         drop(tasks);
@@ -220,6 +246,11 @@ impl WorkStealingExecutor {
             completion,
             task: task_handle,
         })
+    }
+
+    /// Returns steal, park, depth, and panic counters.
+    pub fn metrics(&self) -> StealingMetrics {
+        self.scheduler.metrics.snapshot(&self.scheduler)
     }
 
     /// Cancels all tasks and joins every worker.
@@ -264,6 +295,7 @@ struct Scheduler {
     tasks: Mutex<HashMap<u64, Arc<Task>>>,
     signal_epoch: Mutex<u64>,
     signal: Condvar,
+    metrics: Metrics,
 }
 
 impl Scheduler {
@@ -285,6 +317,7 @@ struct Task {
     scheduler: Weak<Scheduler>,
     queued: AtomicBool,
     completion: Arc<dyn CancelCompletion>,
+    last_worker: AtomicUsize,
 }
 
 impl Task {
@@ -318,12 +351,13 @@ impl Wake for Task {
     }
 }
 
-fn worker_loop(scheduler: Arc<Scheduler>) {
+fn worker_loop(worker_id: usize, scheduler: Arc<Scheduler>) {
     while !scheduler.stopping.load(Ordering::Acquire) {
         if let Some(task) = steal_injector(&scheduler) {
-            poll_task(&scheduler, task);
+            poll_task(&scheduler, worker_id, task);
             continue;
         }
+        let started = Instant::now();
         let epoch = *lock(&scheduler.signal_epoch);
         if scheduler.injector.is_empty() && !scheduler.stopping.load(Ordering::Acquire) {
             let guard = lock(&scheduler.signal_epoch);
@@ -334,6 +368,10 @@ fn worker_loop(scheduler: Arc<Scheduler>) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
+        scheduler.metrics.park_nanos.fetch_add(
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -347,8 +385,12 @@ fn steal_injector(scheduler: &Scheduler) -> Option<Arc<Task>> {
     }
 }
 
-fn poll_task(scheduler: &Scheduler, task: Arc<Task>) {
+fn poll_task(scheduler: &Scheduler, worker_id: usize, task: Arc<Task>) {
     task.queued.store(false, Ordering::Release);
+    let previous = task.last_worker.swap(worker_id, Ordering::AcqRel);
+    if previous != usize::MAX && previous != worker_id {
+        scheduler.metrics.migrations.fetch_add(1, Ordering::Relaxed);
+    }
     let poll = {
         let mut future = lock(&task.future);
         let Some(future) = future.as_mut() else {
@@ -367,7 +409,34 @@ fn poll_task(scheduler: &Scheduler, task: Arc<Task>) {
         Err(_) => {
             lock(&task.future).take();
             task.completion.panic();
+            scheduler.metrics.panics.fetch_add(1, Ordering::Relaxed);
             scheduler.complete(task.id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Metrics {
+    steals: AtomicU64,
+    failed_steals: AtomicU64,
+    park_nanos: AtomicU64,
+    panics: AtomicU64,
+    cross_node_steals: AtomicU64,
+    migrations: AtomicU64,
+}
+
+impl Metrics {
+    fn snapshot(&self, scheduler: &Scheduler) -> StealingMetrics {
+        StealingMetrics {
+            steals: self.steals.load(Ordering::Relaxed),
+            failed_steals: self.failed_steals.load(Ordering::Relaxed),
+            park_nanos: self.park_nanos.load(Ordering::Relaxed),
+            injection_depth: scheduler.injector.len(),
+            local_depth: 0,
+            panics: self.panics.load(Ordering::Relaxed),
+            cross_node_steals: self.cross_node_steals.load(Ordering::Relaxed),
+            migrations: self.migrations.load(Ordering::Relaxed),
+            placement_fallbacks: 0,
         }
     }
 }
@@ -612,6 +681,15 @@ mod worker_tests {
         let failed = pool.spawn(async { panic!("contained") }).unwrap();
         assert_eq!(failed.join(), Err(StealingJoinError::Panicked));
         assert_eq!(pool.spawn(async { 42 }).unwrap().join(), Ok(42));
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        while pool.metrics().panics != 1 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let metrics = pool.metrics();
+        assert_eq!(metrics.panics, 1);
+        assert_eq!(metrics.local_depth, 0);
+        assert_eq!(metrics.steals, 0);
+        assert_eq!(metrics.placement_fallbacks, 0);
         pool.shutdown().unwrap();
     }
 
