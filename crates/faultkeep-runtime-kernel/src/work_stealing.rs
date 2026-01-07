@@ -1,7 +1,9 @@
 //! Work-stealing policy and explicit worker placement outcomes.
 
 use crate::placement::{CpuSet, NumaNodeId};
-use crossbeam_deque::{Injector, Steal};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_deque::{Injector, Steal, Worker};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -12,6 +14,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle as ThreadHandle};
 use std::time::Instant;
+
+thread_local! { static CURRENT_WORKER: Cell<Option<usize>> = const { Cell::new(None) }; }
 
 /// Pop order for a worker's own deque.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,12 +181,27 @@ pub struct WorkStealingExecutor {
 }
 
 impl WorkStealingExecutor {
-    /// Starts workers that drain a shared injector.
+    /// Starts worker-local queues and the global injector.
     pub fn new(config: WorkStealingConfig) -> Result<Self, StealingSpawnError> {
         let config = config.validate()?;
+        let mut locals = Vec::with_capacity(config.workers);
+        let mut local_txs = Vec::with_capacity(config.workers);
+        let mut local_rxs = Vec::with_capacity(config.workers);
+        for _ in 0..config.workers {
+            let local = match config.local_order {
+                LocalOrder::Lifo => Worker::new_lifo(),
+                LocalOrder::Fifo => Worker::new_fifo(),
+            };
+            locals.push(local);
+            let (tx, rx) = bounded(config.maximum_backlog);
+            local_txs.push(tx);
+            local_rxs.push(rx);
+        }
         let scheduler = Arc::new(Scheduler {
             config,
             injector: Injector::new(),
+            local_txs,
+            local_depths: (0..config.workers).map(|_| AtomicUsize::new(0)).collect(),
             accepting: AtomicBool::new(true),
             stopping: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
@@ -195,11 +214,11 @@ impl WorkStealingExecutor {
             scheduler,
             workers: Vec::with_capacity(config.workers),
         };
-        for worker_id in 0..config.workers {
+        for (worker_id, (local, local_rx)) in locals.into_iter().zip(local_rxs).enumerate() {
             let scheduler = Arc::clone(&pool.scheduler);
             let worker = thread::Builder::new()
                 .name(format!("faultkeep-steal-{worker_id}"))
-                .spawn(move || worker_loop(worker_id, scheduler))
+                .spawn(move || worker_loop(worker_id, local, local_rx, scheduler))
                 .map_err(StealingSpawnError::Thread)?;
             pool.workers.push(worker);
         }
@@ -289,6 +308,8 @@ impl Drop for WorkStealingExecutor {
 struct Scheduler {
     config: WorkStealingConfig,
     injector: Injector<Arc<Task>>,
+    local_txs: Vec<Sender<Arc<Task>>>,
+    local_depths: Vec<AtomicUsize>,
     accepting: AtomicBool,
     stopping: AtomicBool,
     next_id: AtomicU64,
@@ -328,7 +349,12 @@ impl Task {
         let Some(scheduler) = self.scheduler.upgrade() else {
             return;
         };
-        scheduler.injector.push(Arc::clone(self));
+        let local = CURRENT_WORKER
+            .get()
+            .and_then(|worker| scheduler.local_txs[worker].try_send(Arc::clone(self)).ok());
+        if local.is_none() {
+            scheduler.injector.push(Arc::clone(self));
+        }
         scheduler.notify_one();
     }
 
@@ -351,15 +377,44 @@ impl Wake for Task {
     }
 }
 
-fn worker_loop(worker_id: usize, scheduler: Arc<Scheduler>) {
+fn worker_loop(
+    worker_id: usize,
+    local: Worker<Arc<Task>>,
+    local_rx: Receiver<Arc<Task>>,
+    scheduler: Arc<Scheduler>,
+) {
+    CURRENT_WORKER.set(Some(worker_id));
+    let mut local_polls = 0;
     while !scheduler.stopping.load(Ordering::Acquire) {
-        if let Some(task) = steal_injector(&scheduler) {
+        while let Ok(task) = local_rx.try_recv() {
+            scheduler.local_depths[worker_id].fetch_add(1, Ordering::Relaxed);
+            local.push(task);
+        }
+        let force_external = local_polls >= scheduler.config.fairness_budget;
+        let task =
+            if force_external {
+                local_polls = 0;
+                steal_injector(&scheduler).or_else(|| pop_local(&scheduler, worker_id, &local))
+            } else {
+                match scheduler.config.injection_priority {
+                    InjectionPriority::ExternalFirst => steal_injector(&scheduler)
+                        .or_else(|| pop_local(&scheduler, worker_id, &local)),
+                    InjectionPriority::LocalFirst => pop_local(&scheduler, worker_id, &local)
+                        .or_else(|| steal_injector(&scheduler)),
+                }
+            };
+        if let Some(task) = task {
+            local_polls += 1;
             poll_task(&scheduler, worker_id, task);
             continue;
         }
         let started = Instant::now();
         let epoch = *lock(&scheduler.signal_epoch);
-        if scheduler.injector.is_empty() && !scheduler.stopping.load(Ordering::Acquire) {
+        if scheduler.injector.is_empty()
+            && local.is_empty()
+            && local_rx.is_empty()
+            && !scheduler.stopping.load(Ordering::Acquire)
+        {
             let guard = lock(&scheduler.signal_epoch);
             if *guard == epoch {
                 let _ = scheduler
@@ -373,6 +428,7 @@ fn worker_loop(worker_id: usize, scheduler: Arc<Scheduler>) {
             Ordering::Relaxed,
         );
     }
+    CURRENT_WORKER.set(None);
 }
 
 fn steal_injector(scheduler: &Scheduler) -> Option<Arc<Task>> {
@@ -383,6 +439,18 @@ fn steal_injector(scheduler: &Scheduler) -> Option<Arc<Task>> {
             Steal::Retry => thread::yield_now(),
         }
     }
+}
+
+fn pop_local(
+    scheduler: &Scheduler,
+    worker_id: usize,
+    local: &Worker<Arc<Task>>,
+) -> Option<Arc<Task>> {
+    let task = local.pop();
+    if task.is_some() {
+        scheduler.local_depths[worker_id].fetch_sub(1, Ordering::Relaxed);
+    }
+    task
 }
 
 fn poll_task(scheduler: &Scheduler, worker_id: usize, task: Arc<Task>) {
@@ -432,7 +500,12 @@ impl Metrics {
             failed_steals: self.failed_steals.load(Ordering::Relaxed),
             park_nanos: self.park_nanos.load(Ordering::Relaxed),
             injection_depth: scheduler.injector.len(),
-            local_depth: 0,
+            local_depth: scheduler
+                .local_depths
+                .iter()
+                .map(|depth| depth.load(Ordering::Relaxed))
+                .sum::<usize>()
+                + scheduler.local_txs.iter().map(Sender::len).sum::<usize>(),
             panics: self.panics.load(Ordering::Relaxed),
             cross_node_steals: self.cross_node_steals.load(Ordering::Relaxed),
             migrations: self.migrations.load(Ordering::Relaxed),
