@@ -1,8 +1,8 @@
 //! Work-stealing policy and explicit worker placement outcomes.
 
-use crate::placement::{CpuSet, NumaNodeId};
+use crate::placement::{CpuSet, NumaNodeId, steal_order};
 use crossbeam_channel::{Receiver, Sender, bounded};
-use crossbeam_deque::{Injector, Steal, Worker};
+use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
@@ -184,6 +184,7 @@ impl WorkStealingExecutor {
     /// Starts worker-local queues and the global injector.
     pub fn new(config: WorkStealingConfig) -> Result<Self, StealingSpawnError> {
         let config = config.validate()?;
+        let mut stealers = Vec::with_capacity(config.workers);
         let mut locals = Vec::with_capacity(config.workers);
         let mut local_txs = Vec::with_capacity(config.workers);
         let mut local_rxs = Vec::with_capacity(config.workers);
@@ -192,6 +193,7 @@ impl WorkStealingExecutor {
                 LocalOrder::Lifo => Worker::new_lifo(),
                 LocalOrder::Fifo => Worker::new_fifo(),
             };
+            stealers.push(local.stealer());
             locals.push(local);
             let (tx, rx) = bounded(config.maximum_backlog);
             local_txs.push(tx);
@@ -200,6 +202,9 @@ impl WorkStealingExecutor {
         let scheduler = Arc::new(Scheduler {
             config,
             injector: Injector::new(),
+            stealers,
+            worker_nodes: vec![NumaNodeId::new(0); config.workers],
+            cross_node_after: 1,
             local_txs,
             local_depths: (0..config.workers).map(|_| AtomicUsize::new(0)).collect(),
             accepting: AtomicBool::new(true),
@@ -308,6 +313,9 @@ impl Drop for WorkStealingExecutor {
 struct Scheduler {
     config: WorkStealingConfig,
     injector: Injector<Arc<Task>>,
+    stealers: Vec<Stealer<Arc<Task>>>,
+    worker_nodes: Vec<NumaNodeId>,
+    cross_node_after: usize,
     local_txs: Vec<Sender<Arc<Task>>>,
     local_depths: Vec<AtomicUsize>,
     accepting: AtomicBool,
@@ -385,6 +393,7 @@ fn worker_loop(
 ) {
     CURRENT_WORKER.set(Some(worker_id));
     let mut local_polls = 0;
+    let mut failed_local_steals = 0;
     while !scheduler.stopping.load(Ordering::Acquire) {
         while let Ok(task) = local_rx.try_recv() {
             scheduler.local_depths[worker_id].fetch_add(1, Ordering::Relaxed);
@@ -402,12 +411,15 @@ fn worker_loop(
                     InjectionPriority::LocalFirst => pop_local(&scheduler, worker_id, &local)
                         .or_else(|| steal_injector(&scheduler)),
                 }
-            };
+            }
+            .or_else(|| steal_peer(&scheduler, worker_id, &local, failed_local_steals));
         if let Some(task) = task {
+            failed_local_steals = 0;
             local_polls += 1;
             poll_task(&scheduler, worker_id, task);
             continue;
         }
+        failed_local_steals = failed_local_steals.saturating_add(1);
         let started = Instant::now();
         let epoch = *lock(&scheduler.signal_epoch);
         if scheduler.injector.is_empty()
@@ -451,6 +463,54 @@ fn pop_local(
         scheduler.local_depths[worker_id].fetch_sub(1, Ordering::Relaxed);
     }
     task
+}
+
+fn steal_peer(
+    scheduler: &Scheduler,
+    worker_id: usize,
+    local: &Worker<Arc<Task>>,
+    failed_local_steals: usize,
+) -> Option<Arc<Task>> {
+    let order = steal_order(
+        worker_id,
+        &scheduler.worker_nodes,
+        failed_local_steals,
+        scheduler.cross_node_after,
+    )
+    .unwrap_or_default();
+    for index in order {
+        match scheduler.stealers[index].steal() {
+            Steal::Success(task) => {
+                scheduler.metrics.steals.fetch_add(1, Ordering::Relaxed);
+                if scheduler.worker_nodes[index] != scheduler.worker_nodes[worker_id] {
+                    scheduler
+                        .metrics
+                        .cross_node_steals
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                scheduler.local_depths[index].fetch_sub(1, Ordering::Relaxed);
+                for _ in 1..scheduler.config.steal_batch_size {
+                    match scheduler.stealers[index].steal() {
+                        Steal::Success(extra) => {
+                            scheduler.metrics.steals.fetch_add(1, Ordering::Relaxed);
+                            scheduler.local_depths[index].fetch_sub(1, Ordering::Relaxed);
+                            scheduler.local_depths[worker_id].fetch_add(1, Ordering::Relaxed);
+                            local.push(extra);
+                        }
+                        Steal::Empty | Steal::Retry => break,
+                    }
+                }
+                return Some(task);
+            }
+            Steal::Empty | Steal::Retry => {
+                scheduler
+                    .metrics
+                    .failed_steals
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    None
 }
 
 fn poll_task(scheduler: &Scheduler, worker_id: usize, task: Arc<Task>) {
@@ -761,7 +821,6 @@ mod worker_tests {
         let metrics = pool.metrics();
         assert_eq!(metrics.panics, 1);
         assert_eq!(metrics.local_depth, 0);
-        assert_eq!(metrics.steals, 0);
         assert_eq!(metrics.placement_fallbacks, 0);
         pool.shutdown().unwrap();
     }
@@ -775,5 +834,61 @@ mod worker_tests {
         let pending = pool.spawn(std::future::pending::<()>()).unwrap();
         drop(pool);
         assert_eq!(pending.join(), Err(StealingJoinError::Cancelled));
+    }
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+
+    #[test]
+    fn remote_steal_waits_for_threshold_and_transfers_a_bounded_batch() {
+        let locals: Vec<Worker<Arc<Task>>> = (0..3).map(|_| Worker::new_fifo()).collect();
+        let scheduler = Arc::new(Scheduler {
+            config: WorkStealingConfig {
+                workers: 3,
+                maximum_backlog: 8,
+                local_order: LocalOrder::Fifo,
+                steal_batch_size: 2,
+                fairness_budget: 4,
+                injection_priority: InjectionPriority::LocalFirst,
+            },
+            injector: Injector::new(),
+            stealers: locals.iter().map(Worker::stealer).collect(),
+            worker_nodes: vec![NumaNodeId::new(0), NumaNodeId::new(0), NumaNodeId::new(1)],
+            cross_node_after: 2,
+            local_txs: Vec::new(),
+            local_depths: (0..3).map(|_| AtomicUsize::new(0)).collect(),
+            accepting: AtomicBool::new(true),
+            stopping: AtomicBool::new(false),
+            next_id: AtomicU64::new(1),
+            tasks: Mutex::new(HashMap::new()),
+            signal_epoch: Mutex::new(0),
+            signal: Condvar::new(),
+            metrics: Metrics::default(),
+        });
+        for id in 1..=3 {
+            locals[2].push(Arc::new(Task {
+                id,
+                future: Mutex::new(Some(Box::pin(std::future::pending()))),
+                scheduler: Arc::downgrade(&scheduler),
+                queued: AtomicBool::new(true),
+                completion: Arc::new(Completion::<()>::new()),
+                last_worker: AtomicUsize::new(usize::MAX),
+            }));
+        }
+        scheduler.local_depths[2].store(3, Ordering::Relaxed);
+        assert!(steal_peer(&scheduler, 0, &locals[0], 1).is_none());
+        assert_eq!(locals[2].len(), 3);
+        assert!(steal_peer(&scheduler, 0, &locals[0], 2).is_some());
+        assert_eq!(locals[2].len(), 1);
+        assert_eq!(locals[0].len(), 1);
+        let metrics = scheduler.metrics.snapshot(&scheduler);
+        assert_eq!(metrics.steals, 2);
+        assert_eq!(metrics.cross_node_steals, 1);
+        assert_eq!(metrics.local_depth, 2);
+        assert!(metrics.failed_steals >= 2);
+        assert!(pop_local(&scheduler, 0, &locals[0]).is_some());
+        assert_eq!(scheduler.local_depths[0].load(Ordering::Relaxed), 0);
     }
 }
