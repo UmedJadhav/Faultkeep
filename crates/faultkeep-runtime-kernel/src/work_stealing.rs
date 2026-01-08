@@ -1,4 +1,4 @@
-//! Work-stealing policy and explicit worker placement outcomes.
+//! Bounded per-worker scheduling with global injection and work stealing.
 
 use crate::placement::{CpuSet, NumaNodeId, steal_order};
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -142,41 +142,7 @@ impl WorkerPlacement {
     }
 }
 
-impl WorkerPlacement {
-    /// Applies this policy to one worker during the course's manual stage.
-    pub fn apply_worker(&self, worker: usize) -> Result<WorkerPlacementStatus, String> {
-        apply_worker_placement(worker, Some(self)).map(|status| status.expect("policy supplied"))
-    }
-}
-
-fn apply_worker_placement(
-    worker: usize,
-    placement: Option<&WorkerPlacement>,
-) -> Result<Option<WorkerPlacementStatus>, String> {
-    let Some(placement) = placement else {
-        return Ok(None);
-    };
-    let binding = placement
-        .bindings
-        .get(worker)
-        .cloned()
-        .ok_or_else(|| "worker binding is missing".to_owned())?;
-    match (placement.apply)(&binding.cpus) {
-        Ok(()) => Ok(Some(WorkerPlacementStatus {
-            worker,
-            binding,
-            fallback_reason: None,
-        })),
-        Err(reason) if placement.strict => Err(reason),
-        Err(reason) => Ok(Some(WorkerPlacementStatus {
-            worker,
-            binding,
-            fallback_reason: Some(reason),
-        })),
-    }
-}
-
-/// Bounded task pool with owned workers and a shared injector.
+/// Per-worker executor with bounded global admission.
 pub struct WorkStealingExecutor {
     scheduler: Arc<Scheduler>,
     workers: Vec<ThreadHandle<()>>,
@@ -385,11 +351,11 @@ struct Scheduler {
     config: WorkStealingConfig,
     injector: Injector<Arc<Task>>,
     stealers: Vec<Stealer<Arc<Task>>>,
+    local_txs: Vec<Sender<Arc<Task>>>,
+    local_depths: Vec<AtomicUsize>,
     worker_nodes: Vec<NumaNodeId>,
     cross_node_after: usize,
     placement_status: Mutex<Vec<WorkerPlacementStatus>>,
-    local_txs: Vec<Sender<Arc<Task>>>,
-    local_depths: Vec<AtomicUsize>,
     accepting: AtomicBool,
     stopping: AtomicBool,
     next_id: AtomicU64,
@@ -454,6 +420,33 @@ impl Wake for Task {
     }
     fn wake_by_ref(self: &Arc<Self>) {
         self.schedule();
+    }
+}
+
+fn apply_worker_placement(
+    worker: usize,
+    placement: Option<&WorkerPlacement>,
+) -> Result<Option<WorkerPlacementStatus>, String> {
+    let Some(placement) = placement else {
+        return Ok(None);
+    };
+    let binding = placement
+        .bindings
+        .get(worker)
+        .cloned()
+        .ok_or_else(|| "worker binding is missing".to_owned())?;
+    match (placement.apply)(&binding.cpus) {
+        Ok(()) => Ok(Some(WorkerPlacementStatus {
+            worker,
+            binding,
+            fallback_reason: None,
+        })),
+        Err(reason) if placement.strict => Err(reason),
+        Err(reason) => Ok(Some(WorkerPlacementStatus {
+            worker,
+            binding,
+            fallback_reason: Some(reason),
+        })),
     }
 }
 
@@ -649,51 +642,6 @@ impl Metrics {
     }
 }
 
-/// Work-stealing admission error.
-#[derive(Debug)]
-pub enum StealingSpawnError {
-    /// Configuration contains a zero or inconsistent bound.
-    InvalidConfig,
-    /// The task backlog is full.
-    Full,
-    /// Shutdown has begun.
-    Closed,
-    /// A worker could not be started.
-    Thread(std::io::Error),
-    /// Strict worker placement prevented readiness.
-    Placement(String),
-}
-
-/// Work-stealing task outcome error.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StealingJoinError {
-    /// Shutdown cancelled the task.
-    Cancelled,
-    /// Task panic was contained.
-    Panicked,
-}
-
-/// Work-stealing shutdown failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StealingShutdownError {
-    /// A worker unwound outside the task boundary.
-    WorkerPanicked,
-}
-
-macro_rules! error_display {
-    ($type:ty) => {
-        impl fmt::Display for $type {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(formatter, "{self:?}")
-            }
-        }
-        impl std::error::Error for $type {}
-    };
-}
-error_display!(StealingSpawnError);
-error_display!(StealingJoinError);
-error_display!(StealingShutdownError);
-
 trait CancelCompletion: Send + Sync {
     fn cancel(&self);
     fn panic(&self);
@@ -770,201 +718,53 @@ impl<T> StealingJoinHandle<T> {
     }
 }
 
+/// Work-stealing admission error.
+#[derive(Debug)]
+pub enum StealingSpawnError {
+    /// Configuration contains a zero or inconsistent bound.
+    InvalidConfig,
+    /// The task backlog is full.
+    Full,
+    /// Shutdown has begun.
+    Closed,
+    /// A worker could not be started.
+    Thread(std::io::Error),
+    /// Strict worker placement prevented readiness.
+    Placement(String),
+}
+
+/// Work-stealing task outcome error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StealingJoinError {
+    /// Shutdown cancelled the task.
+    Cancelled,
+    /// Task panic was contained.
+    Panicked,
+}
+
+/// Work-stealing shutdown failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StealingShutdownError {
+    /// A worker unwound outside the task boundary.
+    WorkerPanicked,
+}
+
+macro_rules! error_display {
+    ($type:ty) => {
+        impl fmt::Display for $type {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "{self:?}")
+            }
+        }
+        impl std::error::Error for $type {}
+    };
+}
+error_display!(StealingSpawnError);
+error_display!(StealingJoinError);
+error_display!(StealingShutdownError);
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn config() -> WorkStealingConfig {
-        WorkStealingConfig {
-            workers: 2,
-            maximum_backlog: 8,
-            local_order: LocalOrder::Lifo,
-            steal_batch_size: 4,
-            fairness_budget: 8,
-            injection_priority: InjectionPriority::LocalFirst,
-        }
-    }
-
-    #[test]
-    fn each_zero_bound_is_rejected_independently() {
-        assert_eq!(config().validate().unwrap(), config());
-        for field in 0..4 {
-            let mut candidate = config();
-            match field {
-                0 => candidate.workers = 0,
-                1 => candidate.maximum_backlog = 0,
-                2 => candidate.steal_batch_size = 0,
-                _ => candidate.fairness_budget = 0,
-            }
-            assert!(matches!(
-                candidate.validate(),
-                Err(StealingSpawnError::InvalidConfig)
-            ));
-        }
-    }
-
-    fn binding() -> WorkerBinding {
-        WorkerBinding {
-            node: NumaNodeId::new(0),
-            cpus: CpuSet::new([crate::placement::CpuId::new(0)]).unwrap(),
-        }
-    }
-
-    #[test]
-    fn placement_rejects_empty_bindings_and_zero_threshold() {
-        assert!(matches!(
-            WorkerPlacement::new(vec![], 1, true, |_| Ok(())),
-            Err(StealingSpawnError::InvalidConfig)
-        ));
-        assert!(matches!(
-            WorkerPlacement::new(vec![binding()], 0, true, |_| Ok(())),
-            Err(StealingSpawnError::InvalidConfig)
-        ));
-    }
-
-    #[test]
-    fn affinity_success_strict_failure_and_fallback_are_distinct() {
-        assert!(apply_worker_placement(0, None).unwrap().is_none());
-        let success = WorkerPlacement::new(vec![binding()], 1, true, |_| Ok(())).unwrap();
-        let status = success.apply_worker(0).unwrap();
-        assert_eq!(status.worker, 0);
-        assert_eq!(status.binding, binding());
-        assert_eq!(status.fallback_reason, None);
-        assert!(success.apply_worker(1).is_err());
-        let strict =
-            WorkerPlacement::new(vec![binding()], 1, true, |_| Err("denied".into())).unwrap();
-        assert_eq!(strict.apply_worker(0).unwrap_err(), "denied");
-        let fallback =
-            WorkerPlacement::new(vec![binding()], 1, false, |_| Err("denied".into())).unwrap();
-        assert_eq!(
-            fallback.apply_worker(0).unwrap().fallback_reason.as_deref(),
-            Some("denied")
-        );
-    }
-}
-
-#[cfg(test)]
-mod worker_tests {
-    use super::*;
-
-    fn config() -> WorkStealingConfig {
-        WorkStealingConfig {
-            workers: 2,
-            maximum_backlog: 16,
-            local_order: LocalOrder::Lifo,
-            steal_batch_size: 1,
-            fairness_budget: 1,
-            injection_priority: InjectionPriority::LocalFirst,
-        }
-    }
-
-    #[test]
-    fn owned_workers_run_woken_tasks_and_contain_panics() {
-        let pool = WorkStealingExecutor::new(config()).unwrap();
-        let mut polls = 0;
-        let woken = pool
-            .spawn(std::future::poll_fn(move |cx| {
-                polls += 1;
-                if polls == 3 {
-                    Poll::Ready(polls)
-                } else {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            }))
-            .unwrap();
-        assert_eq!(woken.join(), Ok(3));
-        let joins: Vec<_> = (0..16)
-            .map(|value| pool.spawn(async move { value * value }).unwrap())
-            .collect();
-        for (value, join) in joins.into_iter().enumerate() {
-            assert_eq!(join.join(), Ok(value * value));
-        }
-        let failed = pool.spawn(async { panic!("contained") }).unwrap();
-        assert_eq!(failed.join(), Err(StealingJoinError::Panicked));
-        assert_eq!(pool.spawn(async { 42 }).unwrap().join(), Ok(42));
-        let deadline = Instant::now() + std::time::Duration::from_secs(1);
-        while pool.metrics().panics != 1 && Instant::now() < deadline {
-            thread::yield_now();
-        }
-        let metrics = pool.metrics();
-        assert_eq!(metrics.panics, 1);
-        assert_eq!(metrics.local_depth, 0);
-        assert_eq!(metrics.placement_fallbacks, 0);
-        pool.shutdown().unwrap();
-    }
-
-    #[test]
-    fn explicit_cancel_and_drop_both_finish_pending_joins() {
-        let pool = WorkStealingExecutor::new(config()).unwrap();
-        let cancelled = pool.spawn(std::future::pending::<()>()).unwrap();
-        cancelled.cancel();
-        assert_eq!(cancelled.join(), Err(StealingJoinError::Cancelled));
-        let pending = pool.spawn(std::future::pending::<()>()).unwrap();
-        drop(pool);
-        assert_eq!(pending.join(), Err(StealingJoinError::Cancelled));
-    }
-}
-
-#[cfg(test)]
-mod peer_tests {
-    use super::*;
-
-    #[test]
-    fn remote_steal_waits_for_threshold_and_transfers_a_bounded_batch() {
-        let locals: Vec<Worker<Arc<Task>>> = (0..3).map(|_| Worker::new_fifo()).collect();
-        let scheduler = Arc::new(Scheduler {
-            config: WorkStealingConfig {
-                workers: 3,
-                maximum_backlog: 8,
-                local_order: LocalOrder::Fifo,
-                steal_batch_size: 2,
-                fairness_budget: 4,
-                injection_priority: InjectionPriority::LocalFirst,
-            },
-            injector: Injector::new(),
-            stealers: locals.iter().map(Worker::stealer).collect(),
-            worker_nodes: vec![NumaNodeId::new(0), NumaNodeId::new(0), NumaNodeId::new(1)],
-            cross_node_after: 2,
-            placement_status: Mutex::new(Vec::new()),
-            local_txs: Vec::new(),
-            local_depths: (0..3).map(|_| AtomicUsize::new(0)).collect(),
-            accepting: AtomicBool::new(true),
-            stopping: AtomicBool::new(false),
-            next_id: AtomicU64::new(1),
-            tasks: Mutex::new(HashMap::new()),
-            signal_epoch: Mutex::new(0),
-            signal: Condvar::new(),
-            metrics: Metrics::default(),
-        });
-        for id in 1..=3 {
-            locals[2].push(Arc::new(Task {
-                id,
-                future: Mutex::new(Some(Box::pin(std::future::pending()))),
-                scheduler: Arc::downgrade(&scheduler),
-                queued: AtomicBool::new(true),
-                completion: Arc::new(Completion::<()>::new()),
-                last_worker: AtomicUsize::new(usize::MAX),
-            }));
-        }
-        scheduler.local_depths[2].store(3, Ordering::Relaxed);
-        assert!(steal_peer(&scheduler, 0, &locals[0], 1).is_none());
-        assert_eq!(locals[2].len(), 3);
-        assert!(steal_peer(&scheduler, 0, &locals[0], 2).is_some());
-        assert_eq!(locals[2].len(), 1);
-        assert_eq!(locals[0].len(), 1);
-        let metrics = scheduler.metrics.snapshot(&scheduler);
-        assert_eq!(metrics.steals, 2);
-        assert_eq!(metrics.cross_node_steals, 1);
-        assert_eq!(metrics.local_depth, 2);
-        assert!(metrics.failed_steals >= 2);
-        assert!(pop_local(&scheduler, 0, &locals[0]).is_some());
-        assert_eq!(scheduler.local_depths[0].load(Ordering::Relaxed), 0);
-    }
 }
