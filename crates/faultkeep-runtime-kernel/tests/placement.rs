@@ -1,11 +1,16 @@
-//! Topology discovery and placement policy checks before worker-pool binding.
+//! Topology discovery, placement policy, and worker binding tests.
 
 use faultkeep_runtime_kernel::placement::{
     CpuId, CpuSet, MachineTopology, NumaNode, NumaNodeId, PlacementError, PlacementPolicy,
     PortableTopologyProvider, ThreadRole, TopologyInventory, TopologyProvider, first_touch_vec,
     parse_cpu_list, resolve_placement, steal_order,
 };
+use faultkeep_runtime_kernel::work_stealing::{
+    InjectionPriority, LocalOrder, StealingSpawnError, WorkStealingConfig, WorkStealingExecutor,
+    WorkerBinding, WorkerPlacement,
+};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 fn cpus(values: &[u32]) -> CpuSet {
     CpuSet::new(values.iter().copied().map(CpuId::new)).unwrap()
@@ -41,14 +46,6 @@ fn linux_cpu_list_parser_handles_ranges_and_rejects_reverse_ranges() {
         parse_cpu_list("4-2"),
         Err(PlacementError::InvalidCpuList)
     ));
-}
-
-#[test]
-fn portable_provider_is_deterministic_and_validates_bindings() {
-    let provider = PortableTopologyProvider::new(2).unwrap();
-    assert_eq!(provider.discover().unwrap().allowed_cpus, cpus(&[0, 1]));
-    provider.bind_current(&cpus(&[1])).unwrap();
-    assert!(provider.bind_current(&cpus(&[2])).is_err());
 }
 
 #[test]
@@ -130,6 +127,86 @@ fn service_inventory_rejects_incompatible_strict_requests() {
 #[test]
 fn first_touch_initializes_each_slot_on_the_calling_thread() {
     assert_eq!(first_touch_vec(4, |index| index * 2), [0, 2, 4, 6]);
+}
+
+fn executor_config() -> WorkStealingConfig {
+    WorkStealingConfig {
+        workers: 2,
+        maximum_backlog: 16,
+        local_order: LocalOrder::Lifo,
+        steal_batch_size: 2,
+        fairness_budget: 4,
+        injection_priority: InjectionPriority::LocalFirst,
+    }
+}
+
+#[test]
+fn worker_pool_reports_applied_affinity_and_permitted_fallback() {
+    let applied = Arc::new(Mutex::new(Vec::new()));
+    let placement = WorkerPlacement::new(
+        vec![
+            WorkerBinding {
+                node: NumaNodeId::new(0),
+                cpus: cpus(&[0]),
+            },
+            WorkerBinding {
+                node: NumaNodeId::new(1),
+                cpus: cpus(&[1]),
+            },
+        ],
+        2,
+        false,
+        {
+            let applied = applied.clone();
+            move |cpus| {
+                applied.lock().unwrap().push(cpus.clone());
+                if cpus.contains(CpuId::new(1)) {
+                    Err("simulated affinity rejection".into())
+                } else {
+                    Ok(())
+                }
+            }
+        },
+    )
+    .unwrap();
+    let executor = WorkStealingExecutor::new_placed(executor_config(), placement).unwrap();
+    assert_eq!(applied.lock().unwrap().len(), 2);
+    assert_eq!(executor.placement_status().len(), 2);
+    assert_eq!(executor.metrics().placement_fallbacks, 1);
+    assert_eq!(executor.spawn(async { 42 }).unwrap().join().unwrap(), 42);
+    executor.shutdown().unwrap();
+}
+
+#[test]
+fn strict_affinity_failure_prevents_executor_readiness() {
+    let placement = WorkerPlacement::new(
+        vec![
+            WorkerBinding {
+                node: NumaNodeId::new(0),
+                cpus: cpus(&[0]),
+            },
+            WorkerBinding {
+                node: NumaNodeId::new(0),
+                cpus: cpus(&[1]),
+            },
+        ],
+        1,
+        true,
+        |_| Err("affinity unavailable".into()),
+    )
+    .unwrap();
+    assert!(matches!(
+        WorkStealingExecutor::new_placed(executor_config(), placement),
+        Err(StealingSpawnError::Placement(_))
+    ));
+}
+
+#[test]
+fn portable_provider_is_deterministic_and_validates_bindings() {
+    let provider = PortableTopologyProvider::new(2).unwrap();
+    assert_eq!(provider.discover().unwrap().allowed_cpus, cpus(&[0, 1]));
+    provider.bind_current(&cpus(&[1])).unwrap();
+    assert!(provider.bind_current(&cpus(&[2])).is_err());
 }
 
 #[cfg(target_os = "linux")]

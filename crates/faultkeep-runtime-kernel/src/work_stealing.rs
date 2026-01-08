@@ -112,6 +112,7 @@ pub struct WorkerPlacementStatus {
 /// Topology-aware worker startup and stealing policy.
 pub struct WorkerPlacement {
     bindings: Vec<WorkerBinding>,
+    cross_node_after: usize,
     strict: bool,
     apply: Arc<AffinityApply>,
 }
@@ -134,6 +135,7 @@ impl WorkerPlacement {
         }
         Ok(Self {
             bindings,
+            cross_node_after,
             strict,
             apply: Arc::new(apply),
         })
@@ -183,9 +185,43 @@ pub struct WorkStealingExecutor {
 impl WorkStealingExecutor {
     /// Starts worker-local queues and the global injector.
     pub fn new(config: WorkStealingConfig) -> Result<Self, StealingSpawnError> {
+        Self::new_inner(config, None)
+    }
+
+    /// Starts workers with explicit CPU/node bindings and local-first stealing.
+    pub fn new_placed(
+        config: WorkStealingConfig,
+        placement: WorkerPlacement,
+    ) -> Result<Self, StealingSpawnError> {
+        Self::new_inner(config, Some(placement))
+    }
+
+    fn new_inner(
+        config: WorkStealingConfig,
+        placement: Option<WorkerPlacement>,
+    ) -> Result<Self, StealingSpawnError> {
         let config = config.validate()?;
-        let mut stealers = Vec::with_capacity(config.workers);
+        if placement
+            .as_ref()
+            .is_some_and(|placement| placement.bindings.len() != config.workers)
+        {
+            return Err(StealingSpawnError::InvalidConfig);
+        }
+        let worker_nodes = placement
+            .as_ref()
+            .map(|placement| {
+                placement
+                    .bindings
+                    .iter()
+                    .map(|binding| binding.node)
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![NumaNodeId::new(0); config.workers]);
+        let cross_node_after = placement
+            .as_ref()
+            .map_or(1, |placement| placement.cross_node_after);
         let mut locals = Vec::with_capacity(config.workers);
+        let mut stealers = Vec::with_capacity(config.workers);
         let mut local_txs = Vec::with_capacity(config.workers);
         let mut local_rxs = Vec::with_capacity(config.workers);
         for _ in 0..config.workers {
@@ -203,10 +239,11 @@ impl WorkStealingExecutor {
             config,
             injector: Injector::new(),
             stealers,
-            worker_nodes: vec![NumaNodeId::new(0); config.workers],
-            cross_node_after: 1,
             local_txs,
             local_depths: (0..config.workers).map(|_| AtomicUsize::new(0)).collect(),
+            worker_nodes,
+            cross_node_after,
+            placement_status: Mutex::new(Vec::with_capacity(config.workers)),
             accepting: AtomicBool::new(true),
             stopping: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
@@ -215,19 +252,48 @@ impl WorkStealingExecutor {
             signal: Condvar::new(),
             metrics: Metrics::default(),
         });
-        let mut pool = Self {
-            scheduler,
-            workers: Vec::with_capacity(config.workers),
-        };
+        let placement = placement.map(Arc::new);
+        let (startup_tx, startup_rx) = bounded(config.workers);
+        let mut workers = Vec::with_capacity(config.workers);
         for (worker_id, (local, local_rx)) in locals.into_iter().zip(local_rxs).enumerate() {
-            let scheduler = Arc::clone(&pool.scheduler);
-            let worker = thread::Builder::new()
-                .name(format!("faultkeep-steal-{worker_id}"))
-                .spawn(move || worker_loop(worker_id, local, local_rx, scheduler))
-                .map_err(StealingSpawnError::Thread)?;
-            pool.workers.push(worker);
+            let scheduler = Arc::clone(&scheduler);
+            let placement = placement.clone();
+            let startup_tx = startup_tx.clone();
+            workers.push(
+                thread::Builder::new()
+                    .name(format!("faultkeep-steal-{worker_id}"))
+                    .spawn(move || {
+                        let ready = apply_worker_placement(worker_id, placement.as_deref());
+                        let may_run = ready.is_ok();
+                        if let Ok(Some(status)) = &ready {
+                            lock(&scheduler.placement_status).push(status.clone());
+                        }
+                        // Publish readiness only after its placement evidence is visible.
+                        // The constructor's receive barrier then guarantees callers see a
+                        // complete status set as soon as startup returns.
+                        let _ = startup_tx.send(ready);
+                        if may_run {
+                            worker_loop(worker_id, local, local_rx, scheduler);
+                        }
+                    })
+                    .map_err(StealingSpawnError::Thread)?,
+            );
         }
-        Ok(pool)
+        drop(startup_tx);
+        for _ in 0..config.workers {
+            let status = startup_rx.recv().map_err(|_| {
+                StealingSpawnError::Placement("worker exited before readiness".into())
+            })?;
+            if let Err(reason) = status {
+                scheduler.stopping.store(true, Ordering::Release);
+                scheduler.signal.notify_all();
+                for worker in workers {
+                    let _ = worker.join();
+                }
+                return Err(StealingSpawnError::Placement(reason));
+            }
+        }
+        Ok(Self { scheduler, workers })
     }
 
     /// Injects a task or reports bounded admission failure.
@@ -277,6 +343,11 @@ impl WorkStealingExecutor {
         self.scheduler.metrics.snapshot(&self.scheduler)
     }
 
+    /// Reports applied affinity or explicit fallback for every worker.
+    pub fn placement_status(&self) -> Vec<WorkerPlacementStatus> {
+        lock(&self.scheduler.placement_status).clone()
+    }
+
     /// Cancels all tasks and joins every worker.
     pub fn shutdown(mut self) -> Result<(), StealingShutdownError> {
         self.shutdown_inner()
@@ -316,6 +387,7 @@ struct Scheduler {
     stealers: Vec<Stealer<Arc<Task>>>,
     worker_nodes: Vec<NumaNodeId>,
     cross_node_after: usize,
+    placement_status: Mutex<Vec<WorkerPlacementStatus>>,
     local_txs: Vec<Sender<Arc<Task>>>,
     local_depths: Vec<AtomicUsize>,
     accepting: AtomicBool,
@@ -569,7 +641,10 @@ impl Metrics {
             panics: self.panics.load(Ordering::Relaxed),
             cross_node_steals: self.cross_node_steals.load(Ordering::Relaxed),
             migrations: self.migrations.load(Ordering::Relaxed),
-            placement_fallbacks: 0,
+            placement_fallbacks: lock(&scheduler.placement_status)
+                .iter()
+                .filter(|status| status.fallback_reason.is_some())
+                .count(),
         }
     }
 }
@@ -857,6 +932,7 @@ mod peer_tests {
             stealers: locals.iter().map(Worker::stealer).collect(),
             worker_nodes: vec![NumaNodeId::new(0), NumaNodeId::new(0), NumaNodeId::new(1)],
             cross_node_after: 2,
+            placement_status: Mutex::new(Vec::new()),
             local_txs: Vec::new(),
             local_depths: (0..3).map(|_| AtomicUsize::new(0)).collect(),
             accepting: AtomicBool::new(true),
