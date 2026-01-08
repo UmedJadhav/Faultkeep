@@ -3,6 +3,7 @@
 pub mod actor;
 pub mod cancellation;
 pub mod executor;
+pub mod multi_executor;
 pub mod placement;
 pub mod timer;
 pub mod work_stealing;
