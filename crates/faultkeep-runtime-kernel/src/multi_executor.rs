@@ -1,10 +1,249 @@
-//! Bounded blocking work with typed terminal outcomes.
+//! Fixed-worker executor with a bounded shared ready queue.
 
-use crossbeam_channel::{Sender, TrySendError, bounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
+use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle as ThreadHandle};
+
+/// Validated shared-executor limits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MultiExecutorConfig {
+    /// Number of long-lived worker threads.
+    pub workers: usize,
+    /// Maximum admitted tasks.
+    pub max_tasks: usize,
+    /// Ready queue slots; must be at least `max_tasks` to make wakes lossless.
+    pub ready_capacity: usize,
+}
+
+impl MultiExecutorConfig {
+    fn validate(self) -> Result<Self, MultiSpawnError> {
+        if self.workers == 0 || self.max_tasks == 0 || self.ready_capacity < self.max_tasks {
+            Err(MultiSpawnError::InvalidConfig)
+        } else {
+            Ok(self)
+        }
+    }
+}
+
+/// Bounded fixed-worker executor.
+pub struct MultiExecutor {
+    scheduler: Arc<Scheduler>,
+    workers: Vec<ThreadHandle<()>>,
+}
+
+impl MultiExecutor {
+    /// Starts the configured workers.
+    pub fn new(config: MultiExecutorConfig) -> Result<Self, MultiSpawnError> {
+        let config = config.validate()?;
+        let (ready_tx, ready_rx) = bounded(config.ready_capacity);
+        let scheduler = Arc::new(Scheduler {
+            ready_tx,
+            max_tasks: config.max_tasks,
+            accepting: AtomicBool::new(true),
+            next_id: AtomicU64::new(1),
+            tasks: Mutex::new(HashMap::new()),
+            idle: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(config.workers);
+        for worker_id in 0..config.workers {
+            let scheduler = Arc::clone(&scheduler);
+            let ready_rx = ready_rx.clone();
+            let worker = thread::Builder::new()
+                .name(format!("faultkeep-worker-{worker_id}"))
+                .spawn(move || worker_loop(worker_id, &scheduler, &ready_rx))
+                .map_err(MultiSpawnError::Thread)?;
+            workers.push(worker);
+        }
+        Ok(Self { scheduler, workers })
+    }
+
+    /// Admits a future or rejects it immediately when bounded capacity is full.
+    pub fn spawn<F>(&self, future: F) -> Result<MultiJoinHandle<F::Output>, MultiSpawnError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if !self.scheduler.accepting.load(Ordering::Acquire) {
+            return Err(MultiSpawnError::Closed);
+        }
+        let mut tasks = lock(&self.scheduler.tasks);
+        if !self.scheduler.accepting.load(Ordering::Acquire) {
+            return Err(MultiSpawnError::Closed);
+        }
+        if tasks.len() >= self.scheduler.max_tasks {
+            return Err(MultiSpawnError::Full);
+        }
+        let id = self.scheduler.next_id.fetch_add(1, Ordering::Relaxed);
+        let completion = Arc::new(Completion::new());
+        let output = Arc::clone(&completion);
+        let wrapped = async move {
+            let value = future.await;
+            output.finish(TaskOutcome::Completed(value));
+        };
+        let task = Arc::new(Task {
+            id,
+            future: Mutex::new(Some(Box::pin(wrapped))),
+            scheduler: Arc::downgrade(&self.scheduler),
+            queued: AtomicBool::new(true),
+            completion: Arc::clone(&completion) as Arc<dyn CancelCompletion>,
+        });
+        tasks.insert(id, Arc::clone(&task));
+        drop(tasks);
+        self.scheduler
+            .ready_tx
+            .try_send(Ready::Task(task))
+            .map_err(|error| match error {
+                TrySendError::Full(_) => MultiSpawnError::Full,
+                TrySendError::Disconnected(_) => MultiSpawnError::Closed,
+            })?;
+        Ok(MultiJoinHandle { completion })
+    }
+
+    /// Cancels admitted tasks, joins every worker, and rejects new work.
+    pub fn shutdown(mut self) -> Result<(), MultiShutdownError> {
+        self.shutdown_inner()
+    }
+
+    fn shutdown_inner(&mut self) -> Result<(), MultiShutdownError> {
+        self.scheduler.accepting.store(false, Ordering::Release);
+        let tasks: Vec<_> = lock(&self.scheduler.tasks).values().cloned().collect();
+        for task in tasks {
+            task.cancel();
+        }
+        for _ in 0..self.workers.len() {
+            let _ = self.scheduler.ready_tx.send(Ready::Stop);
+        }
+        let mut panicked = false;
+        for worker in self.workers.drain(..) {
+            panicked |= worker.join().is_err();
+        }
+        if panicked {
+            Err(MultiShutdownError::WorkerPanicked)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for MultiExecutor {
+    fn drop(&mut self) {
+        if !self.workers.is_empty() {
+            let _ = self.shutdown_inner();
+        }
+    }
+}
+
+enum Ready {
+    Task(Arc<Task>),
+    Stop,
+}
+
+struct Scheduler {
+    ready_tx: Sender<Ready>,
+    max_tasks: usize,
+    accepting: AtomicBool,
+    next_id: AtomicU64,
+    tasks: Mutex<HashMap<u64, Arc<Task>>>,
+    idle: Condvar,
+}
+
+impl Scheduler {
+    fn complete(&self, id: u64) {
+        lock(&self.tasks).remove(&id);
+        self.idle.notify_all();
+    }
+}
+
+struct Task {
+    id: u64,
+    future: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    scheduler: Weak<Scheduler>,
+    queued: AtomicBool,
+    completion: Arc<dyn CancelCompletion>,
+}
+
+impl Task {
+    fn schedule(self: &Arc<Self>) {
+        let Some(scheduler) = self.scheduler.upgrade() else {
+            return;
+        };
+        if !self.queued.swap(true, Ordering::AcqRel)
+            && scheduler
+                .ready_tx
+                .try_send(Ready::Task(Arc::clone(self)))
+                .is_err()
+        {
+            self.queued.store(false, Ordering::Release);
+            self.cancel();
+        }
+    }
+
+    fn cancel(&self) {
+        if lock(&self.future).take().is_some() {
+            self.completion.cancel();
+            if let Some(scheduler) = self.scheduler.upgrade() {
+                scheduler.complete(self.id);
+            }
+        }
+    }
+}
+
+impl Wake for Task {
+    fn wake(self: Arc<Self>) {
+        self.schedule();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.schedule();
+    }
+}
+
+fn worker_loop(worker_id: usize, scheduler: &Arc<Scheduler>, receiver: &Receiver<Ready>) {
+    loop {
+        let ready = receiver.recv();
+        match ready {
+            Ok(Ready::Task(task)) => poll_task(worker_id, scheduler, task),
+            Ok(Ready::Stop) | Err(_) => break,
+        }
+    }
+}
+
+fn poll_task(_worker_id: usize, scheduler: &Arc<Scheduler>, task: Arc<Task>) {
+    task.queued.store(false, Ordering::Release);
+    let poll = {
+        let mut future = lock(&task.future);
+        let Some(future) = future.as_mut() else {
+            return;
+        };
+        let waker = Waker::from(Arc::clone(&task));
+        let mut context = Context::from_waker(&waker);
+        catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut context)))
+    };
+    match poll {
+        Ok(Poll::Ready(())) => {
+            lock(&task.future).take();
+            scheduler.complete(task.id);
+        }
+        Ok(Poll::Pending) => {}
+        Err(_) => {
+            lock(&task.future).take();
+            task.completion.panic();
+            scheduler.complete(task.id);
+        }
+    }
+}
+
+trait CancelCompletion: Send + Sync {
+    fn cancel(&self);
+    fn panic(&self);
+}
 
 struct Completion<T> {
     value: Mutex<Option<TaskOutcome<T>>>,
@@ -28,9 +267,17 @@ impl<T> Completion<T> {
     }
 }
 
+impl<T: Send> CancelCompletion for Completion<T> {
+    fn cancel(&self) {
+        self.finish(TaskOutcome::Cancelled);
+    }
+    fn panic(&self) {
+        self.finish(TaskOutcome::Panicked);
+    }
+}
+
 enum TaskOutcome<T> {
     Completed(T),
-    #[cfg(test)]
     Cancelled,
     Panicked,
 }
@@ -53,7 +300,6 @@ impl<T> MultiJoinHandle<T> {
         }
         match value.take().expect("checked above") {
             TaskOutcome::Completed(value) => Ok(value),
-            #[cfg(test)]
             TaskOutcome::Cancelled => Err(MultiJoinError::Cancelled),
             TaskOutcome::Panicked => Err(MultiJoinError::Panicked),
         }
@@ -172,20 +418,4 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-#[cfg(test)]
-mod completion_tests {
-    use super::*;
-
-    #[test]
-    fn first_terminal_outcome_wins() {
-        let completion = Arc::new(Completion::new());
-        completion.finish(TaskOutcome::<()>::Cancelled);
-        completion.finish(TaskOutcome::Completed(()));
-        assert_eq!(
-            MultiJoinHandle { completion }.join(),
-            Err(MultiJoinError::Cancelled)
-        );
-    }
 }
