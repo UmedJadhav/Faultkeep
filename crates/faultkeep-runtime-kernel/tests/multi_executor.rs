@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 fn executor() -> MultiExecutor {
     MultiExecutor::new(MultiExecutorConfig {
@@ -54,6 +55,7 @@ fn self_wakes_are_lossless_and_never_poll_concurrently() {
         .unwrap();
     join.join().unwrap();
     assert_eq!(polls.load(Ordering::Acquire), 2_001);
+    assert!(executor.metrics().wakes >= 2_000);
     executor.shutdown().unwrap();
 }
 
@@ -72,6 +74,7 @@ fn task_panic_does_not_remove_a_worker() {
             .sum::<u32>(),
         (0..32).sum()
     );
+    assert_eq!(executor.metrics().panics, 1);
     executor.shutdown().unwrap();
 }
 
@@ -121,4 +124,19 @@ fn blocking_work_uses_a_separate_bounded_pool() {
     release.wait();
     assert_eq!(first.join().unwrap(), 1);
     assert_eq!(second.join().unwrap(), 2);
+}
+
+#[test]
+fn idle_workers_are_woken_by_newly_scheduled_work() {
+    let executor = executor();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while executor.metrics().idle_workers < 4 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        executor.spawn(async { 41 + 1 }).unwrap().join().unwrap(),
+        42
+    );
+    executor.shutdown().unwrap();
 }

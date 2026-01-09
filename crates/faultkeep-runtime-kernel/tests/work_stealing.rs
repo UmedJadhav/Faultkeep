@@ -1,5 +1,6 @@
 //! Work-stealing conformance, fairness, and boundedness tests.
 
+use faultkeep_runtime_kernel::multi_executor::{MultiExecutor, MultiExecutorConfig};
 use faultkeep_runtime_kernel::work_stealing::{
     InjectionPriority, LocalOrder, StealingJoinError, StealingSpawnError, WorkStealingConfig,
     WorkStealingExecutor,
@@ -20,6 +21,34 @@ fn config(workers: usize, maximum_backlog: usize) -> WorkStealingConfig {
         fairness_budget: 8,
         injection_priority: InjectionPriority::LocalFirst,
     }
+}
+
+#[test]
+fn results_conform_to_the_shared_queue_executor() {
+    let shared = MultiExecutor::new(MultiExecutorConfig {
+        workers: 4,
+        max_tasks: 256,
+        ready_capacity: 256,
+    })
+    .unwrap();
+    let stealing = WorkStealingExecutor::new(config(4, 256)).unwrap();
+    let shared_joins: Vec<_> = (0..200_u64)
+        .map(|value| shared.spawn(async move { value * value }).unwrap())
+        .collect();
+    let stealing_joins: Vec<_> = (0..200_u64)
+        .map(|value| stealing.spawn(async move { value * value }).unwrap())
+        .collect();
+    let shared_values: Vec<_> = shared_joins
+        .into_iter()
+        .map(|join| join.join().unwrap())
+        .collect();
+    let stealing_values: Vec<_> = stealing_joins
+        .into_iter()
+        .map(|join| join.join().unwrap())
+        .collect();
+    assert_eq!(stealing_values, shared_values);
+    shared.shutdown().unwrap();
+    stealing.shutdown().unwrap();
 }
 
 struct Busy {

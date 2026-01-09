@@ -6,10 +6,11 @@ use std::fmt;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle as ThreadHandle};
+use std::time::Instant;
 
 /// Validated shared-executor limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,6 +33,27 @@ impl MultiExecutorConfig {
     }
 }
 
+/// Snapshot of scheduler counters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExecutorMetrics {
+    /// Task wake requests.
+    pub wakes: u64,
+    /// Future polls.
+    pub polls: u64,
+    /// Panics contained without losing a worker.
+    pub panics: u64,
+    /// Tasks polled by a different worker than their previous poll.
+    pub migrations: u64,
+    /// Nanoseconds spent queued, accumulated across polls.
+    pub queue_delay_nanos: u64,
+    /// Nanoseconds spent polling futures.
+    pub poll_nanos: u64,
+    /// Workers currently waiting for work.
+    pub idle_workers: usize,
+    /// Current ready queue depth.
+    pub ready_depth: usize,
+}
+
 /// Bounded fixed-worker executor.
 pub struct MultiExecutor {
     scheduler: Arc<Scheduler>,
@@ -50,6 +72,8 @@ impl MultiExecutor {
             next_id: AtomicU64::new(1),
             tasks: Mutex::new(HashMap::new()),
             idle: Condvar::new(),
+            origin: Instant::now(),
+            metrics: Metrics::default(),
         });
         let mut workers = Vec::with_capacity(config.workers);
         for worker_id in 0..config.workers {
@@ -92,6 +116,8 @@ impl MultiExecutor {
             future: Mutex::new(Some(Box::pin(wrapped))),
             scheduler: Arc::downgrade(&self.scheduler),
             queued: AtomicBool::new(true),
+            enqueued_at: AtomicU64::new(self.scheduler.tick()),
+            last_worker: AtomicUsize::new(usize::MAX),
             completion: Arc::clone(&completion) as Arc<dyn CancelCompletion>,
         });
         tasks.insert(id, Arc::clone(&task));
@@ -104,6 +130,13 @@ impl MultiExecutor {
                 TrySendError::Disconnected(_) => MultiSpawnError::Closed,
             })?;
         Ok(MultiJoinHandle { completion })
+    }
+
+    /// Returns an atomic snapshot of operational counters.
+    pub fn metrics(&self) -> ExecutorMetrics {
+        self.scheduler
+            .metrics
+            .snapshot(self.scheduler.ready_tx.len())
     }
 
     /// Cancels admitted tasks, joins every worker, and rejects new work.
@@ -152,9 +185,15 @@ struct Scheduler {
     next_id: AtomicU64,
     tasks: Mutex<HashMap<u64, Arc<Task>>>,
     idle: Condvar,
+    origin: Instant,
+    metrics: Metrics,
 }
 
 impl Scheduler {
+    fn tick(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
     fn complete(&self, id: u64) {
         lock(&self.tasks).remove(&id);
         self.idle.notify_all();
@@ -166,6 +205,8 @@ struct Task {
     future: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
     scheduler: Weak<Scheduler>,
     queued: AtomicBool,
+    enqueued_at: AtomicU64,
+    last_worker: AtomicUsize,
     completion: Arc<dyn CancelCompletion>,
 }
 
@@ -174,14 +215,17 @@ impl Task {
         let Some(scheduler) = self.scheduler.upgrade() else {
             return;
         };
-        if !self.queued.swap(true, Ordering::AcqRel)
-            && scheduler
+        scheduler.metrics.wakes.fetch_add(1, Ordering::Relaxed);
+        if !self.queued.swap(true, Ordering::AcqRel) {
+            self.enqueued_at.store(scheduler.tick(), Ordering::Release);
+            if scheduler
                 .ready_tx
                 .try_send(Ready::Task(Arc::clone(self)))
                 .is_err()
-        {
-            self.queued.store(false, Ordering::Release);
-            self.cancel();
+            {
+                self.queued.store(false, Ordering::Release);
+                self.cancel();
+            }
         }
     }
 
@@ -207,7 +251,15 @@ impl Wake for Task {
 
 fn worker_loop(worker_id: usize, scheduler: &Arc<Scheduler>, receiver: &Receiver<Ready>) {
     loop {
+        scheduler
+            .metrics
+            .idle_workers
+            .fetch_add(1, Ordering::AcqRel);
         let ready = receiver.recv();
+        scheduler
+            .metrics
+            .idle_workers
+            .fetch_sub(1, Ordering::AcqRel);
         match ready {
             Ok(Ready::Task(task)) => poll_task(worker_id, scheduler, task),
             Ok(Ready::Stop) | Err(_) => break,
@@ -215,8 +267,19 @@ fn worker_loop(worker_id: usize, scheduler: &Arc<Scheduler>, receiver: &Receiver
     }
 }
 
-fn poll_task(_worker_id: usize, scheduler: &Arc<Scheduler>, task: Arc<Task>) {
+fn poll_task(worker_id: usize, scheduler: &Arc<Scheduler>, task: Arc<Task>) {
     task.queued.store(false, Ordering::Release);
+    let queued_at = task.enqueued_at.load(Ordering::Acquire);
+    scheduler.metrics.queue_delay_nanos.fetch_add(
+        scheduler.tick().saturating_sub(queued_at),
+        Ordering::Relaxed,
+    );
+    let previous = task.last_worker.swap(worker_id, Ordering::AcqRel);
+    if previous != usize::MAX && previous != worker_id {
+        scheduler.metrics.migrations.fetch_add(1, Ordering::Relaxed);
+    }
+    let started = Instant::now();
+    scheduler.metrics.polls.fetch_add(1, Ordering::Relaxed);
     let poll = {
         let mut future = lock(&task.future);
         let Some(future) = future.as_mut() else {
@@ -226,6 +289,10 @@ fn poll_task(_worker_id: usize, scheduler: &Arc<Scheduler>, task: Arc<Task>) {
         let mut context = Context::from_waker(&waker);
         catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut context)))
     };
+    scheduler.metrics.poll_nanos.fetch_add(
+        u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     match poll {
         Ok(Poll::Ready(())) => {
             lock(&task.future).take();
@@ -233,9 +300,36 @@ fn poll_task(_worker_id: usize, scheduler: &Arc<Scheduler>, task: Arc<Task>) {
         }
         Ok(Poll::Pending) => {}
         Err(_) => {
+            scheduler.metrics.panics.fetch_add(1, Ordering::Relaxed);
             lock(&task.future).take();
             task.completion.panic();
             scheduler.complete(task.id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Metrics {
+    wakes: AtomicU64,
+    polls: AtomicU64,
+    panics: AtomicU64,
+    migrations: AtomicU64,
+    queue_delay_nanos: AtomicU64,
+    poll_nanos: AtomicU64,
+    idle_workers: AtomicUsize,
+}
+
+impl Metrics {
+    fn snapshot(&self, ready_depth: usize) -> ExecutorMetrics {
+        ExecutorMetrics {
+            wakes: self.wakes.load(Ordering::Relaxed),
+            polls: self.polls.load(Ordering::Relaxed),
+            panics: self.panics.load(Ordering::Relaxed),
+            migrations: self.migrations.load(Ordering::Relaxed),
+            queue_delay_nanos: self.queue_delay_nanos.load(Ordering::Relaxed),
+            poll_nanos: self.poll_nanos.load(Ordering::Relaxed),
+            idle_workers: self.idle_workers.load(Ordering::Relaxed),
+            ready_depth,
         }
     }
 }
