@@ -1,6 +1,7 @@
 //! Bounded actor, scheduling, timing, and cancellation primitives.
 
 pub mod actor;
+pub mod async_actor;
 pub mod cancellation;
 pub mod executor;
 pub mod multi_executor;
