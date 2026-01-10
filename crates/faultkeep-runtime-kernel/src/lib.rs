@@ -4,6 +4,7 @@ pub mod actor;
 pub mod async_actor;
 pub mod cancellation;
 pub mod executor;
+pub mod messaging;
 pub mod multi_executor;
 pub mod placement;
 pub mod timer;
