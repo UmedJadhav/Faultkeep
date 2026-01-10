@@ -1,13 +1,14 @@
 //! Bounded mailbox admission for typed asynchronous actors.
 
-#[cfg(test)]
+use crate::actor::ActorId;
+use crate::cancellation::{CancellationToken, Cancelled};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
-#[cfg(test)]
-use std::sync::{Mutex, MutexGuard};
-#[cfg(test)]
-use std::task::Waker;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 
 /// Distinguishes successive processes hosted at one stable actor identity.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -48,20 +49,147 @@ impl AsyncActorConfig {
     }
 }
 
-#[cfg(test)]
+/// Context owned by an asynchronous actor future.
+pub struct ActorContext<M> {
+    id: ActorId,
+    incarnation: Incarnation,
+    inbox: Arc<Inbox<M>>,
+    cancellation: CancellationToken,
+    actor_ref: AsyncActorRef<M>,
+}
+
+impl<M> ActorContext<M> {
+    /// Returns the stable actor identity.
+    #[must_use]
+    pub const fn id(&self) -> ActorId {
+        self.id
+    }
+
+    /// Returns the identity of this particular actor process.
+    #[must_use]
+    pub const fn incarnation(&self) -> Incarnation {
+        self.incarnation
+    }
+
+    /// Returns a sending reference to this actor.
+    #[must_use]
+    pub fn actor_ref(&self) -> AsyncActorRef<M> {
+        self.actor_ref.clone()
+    }
+
+    /// Returns the cancellation token associated with this actor process.
+    #[must_use]
+    pub fn cancellation(&self) -> CancellationToken {
+        self.cancellation.clone()
+    }
+
+    /// Receives one message, or `None` when stopping or all senders are gone.
+    pub fn recv(&mut self) -> Receive<'_, M> {
+        Receive {
+            inbox: &self.inbox,
+            cancellation: self.cancellation.cancelled(),
+        }
+    }
+
+    /// Attempts to receive one message without waiting.
+    pub fn try_recv(&mut self) -> Result<M, TryReceiveError> {
+        self.inbox.try_recv()
+    }
+}
+
+/// Typed sending and control handle for an asynchronous actor.
+pub struct AsyncActorRef<M> {
+    id: ActorId,
+    incarnation: Incarnation,
+    inbox: Arc<Inbox<M>>,
+    control: Arc<Control>,
+    cancellation: CancellationToken,
+}
+
+impl<M> Clone for AsyncActorRef<M> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            incarnation: self.incarnation,
+            inbox: Arc::clone(&self.inbox),
+            control: Arc::clone(&self.control),
+            cancellation: self.cancellation.clone(),
+        }
+    }
+}
+
+impl<M> AsyncActorRef<M> {
+    /// Returns the stable actor identity.
+    #[must_use]
+    pub const fn id(&self) -> ActorId {
+        self.id
+    }
+
+    /// Returns the process incarnation targeted by this reference.
+    #[must_use]
+    pub const fn incarnation(&self) -> Incarnation {
+        self.incarnation
+    }
+
+    /// Attempts to enqueue one message immediately.
+    pub fn try_send(&self, message: M) -> Result<AsyncSendReceipt, AsyncSendError<M>> {
+        self.inbox.try_send(message)
+    }
+
+    /// Requests actor cancellation through independently reserved control state.
+    pub fn stop(&self) -> Result<(), AsyncStopError> {
+        {
+            let mut state = lock(&self.control.state);
+            if state.closed {
+                return Err(AsyncStopError::Closed);
+            }
+            if state.stop_requested {
+                return Err(AsyncStopError::AlreadyStopping);
+            }
+            state.stop_requested = true;
+            if let Some(waker) = state.waker.take() {
+                waker.wake();
+            }
+        }
+        self.inbox.close();
+        self.cancellation.cancel();
+        Ok(())
+    }
+}
+
+struct Control {
+    state: Mutex<ControlState>,
+}
+struct ControlState {
+    stop_requested: bool,
+    closed: bool,
+    waker: Option<Waker>,
+}
+impl Control {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ControlState {
+                stop_requested: false,
+                closed: false,
+                waker: None,
+            }),
+        }
+    }
+}
+
 struct Inbox<M> {
     capacity: usize,
     state: Mutex<InboxState<M>>,
 }
-#[cfg(test)]
 struct InboxState<M> {
     queue: VecDeque<M>,
     closed: bool,
     receiver: Option<Waker>,
 }
 
-#[cfg(test)]
 impl<M> Inbox<M> {
+    #[cfg(test)]
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
@@ -109,6 +237,36 @@ impl<M> Inbox<M> {
     }
 }
 
+/// Future returned by [`ActorContext::recv`].
+pub struct Receive<'a, M> {
+    inbox: &'a Arc<Inbox<M>>,
+    cancellation: Cancelled,
+}
+
+impl<M> Future for Receive<'_, M> {
+    type Output = Option<M>;
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<M>> {
+        if Pin::new(&mut self.cancellation).poll(context).is_ready() {
+            return Poll::Ready(None);
+        }
+        let mut state = lock(&self.inbox.state);
+        if let Some(message) = state.queue.pop_front() {
+            Poll::Ready(Some(message))
+        } else if state.closed {
+            Poll::Ready(None)
+        } else {
+            if state
+                .receiver
+                .as_ref()
+                .is_none_or(|waker| !waker.will_wake(context.waker()))
+            {
+                state.receiver = Some(context.waker().clone());
+            }
+            Poll::Pending
+        }
+    }
+}
+
 /// Successful asynchronous mailbox admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AsyncSendReceipt {
@@ -143,6 +301,15 @@ pub enum TryReceiveError {
     Closed,
 }
 
+/// Actor control failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AsyncStopError {
+    /// A stop was already accepted.
+    AlreadyStopping,
+    /// The actor already terminated.
+    Closed,
+}
+
 /// Invalid asynchronous actor configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AsyncActorConfigError {
@@ -163,9 +330,9 @@ macro_rules! debug_display_error {
     };
 }
 
+debug_display_error!(AsyncStopError);
 debug_display_error!(AsyncActorConfigError);
 
-#[cfg(test)]
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -240,5 +407,53 @@ mod inbox_tests {
         );
         assert_eq!(Incarnation::new(3).unwrap().get(), 3);
         assert_eq!(AsyncActorConfig::new(2).unwrap().mailbox_capacity, 2);
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn receive_registers_and_cancellation_precedes_queued_data() {
+        let inbox = Arc::new(Inbox::new(1));
+        let cancellation = CancellationToken::new(1).unwrap();
+        let actor_ref = AsyncActorRef {
+            id: ActorId::new(7).unwrap(),
+            incarnation: Incarnation::new(2).unwrap(),
+            inbox: Arc::clone(&inbox),
+            control: Arc::new(Control::new()),
+            cancellation: cancellation.clone(),
+        };
+        let mut actor = ActorContext {
+            id: actor_ref.id(),
+            incarnation: actor_ref.incarnation(),
+            inbox,
+            cancellation,
+            actor_ref,
+        };
+        assert_eq!(actor.id().get(), 7);
+        assert_eq!(actor.incarnation().get(), 2);
+        assert_eq!(actor.try_recv(), Err(TryReceiveError::Empty));
+        let sender = actor.actor_ref();
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut actor.recv()).poll(&mut context).is_pending());
+        sender.try_send(41).unwrap();
+        assert_eq!(
+            Pin::new(&mut actor.recv()).poll(&mut context),
+            Poll::Ready(Some(41))
+        );
+        sender.try_send(42).unwrap();
+        sender.stop().unwrap();
+        assert!(actor.cancellation().is_cancelled());
+        assert_eq!(sender.stop(), Err(AsyncStopError::AlreadyStopping));
+        assert_eq!(
+            Pin::new(&mut actor.recv()).poll(&mut context),
+            Poll::Ready(None)
+        );
+        assert_eq!(actor.try_recv(), Ok(42));
+        assert_eq!(actor.try_recv(), Err(TryReceiveError::Closed));
+        lock(&sender.control.state).closed = true;
+        assert_eq!(sender.stop(), Err(AsyncStopError::Closed));
     }
 }
