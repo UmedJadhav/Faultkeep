@@ -1,16 +1,19 @@
 //! Typed local message identities, envelopes, and admission outcomes.
 
 use crate::actor::ActorId;
-use crate::async_actor::Incarnation;
+use crate::async_actor::{AsyncSendError, AsyncSendReceipt, Incarnation};
 use std::any::Any;
 #[cfg(test)]
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 #[cfg(test)]
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 /// Unique message identity within one actor process.
@@ -134,6 +137,174 @@ pub struct DeadLetter {
     pub reason: DeadLetterReason,
 }
 
+#[derive(Debug)]
+struct DeadLetters {
+    capacity: usize,
+    records: Mutex<VecDeque<DeadLetter>>,
+}
+
+impl DeadLetters {
+    fn record(&self, record: DeadLetter) {
+        let mut records = lock(&self.records);
+        if records.len() == self.capacity {
+            records.pop_front();
+        }
+        records.push_back(record);
+    }
+}
+
+/// Read-only access to bounded dead-letter history.
+#[derive(Clone, Debug)]
+pub struct DeadLetterView {
+    inner: Arc<DeadLetters>,
+}
+
+impl DeadLetterView {
+    /// Returns a stable oldest-to-newest snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<DeadLetter> {
+        lock(&self.inner.records).iter().copied().collect()
+    }
+}
+
+/// Typed protocol sending handle.
+pub struct MessagingRef<M> {
+    inner: crate::async_actor::AsyncActorRef<Envelope<M>>,
+    sequence: Arc<AtomicU64>,
+    dead_letters: Arc<DeadLetters>,
+}
+
+impl<M> Clone for MessagingRef<M> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            sequence: Arc::clone(&self.sequence),
+            dead_letters: Arc::clone(&self.dead_letters),
+        }
+    }
+}
+
+impl<M> MessagingRef<M> {
+    #[cfg(test)]
+    fn from_parts(
+        inner: crate::async_actor::AsyncActorRef<Envelope<M>>,
+        sequence: Arc<AtomicU64>,
+        dead_letters: Arc<DeadLetters>,
+    ) -> Self {
+        Self {
+            inner,
+            sequence,
+            dead_letters,
+        }
+    }
+
+    /// Returns the exact target address.
+    #[must_use]
+    pub fn address(&self) -> ActorAddress {
+        ActorAddress {
+            id: self.inner.id(),
+            incarnation: self.inner.incarnation(),
+        }
+    }
+
+    /// Returns bounded dead-letter history for this actor process.
+    #[must_use]
+    pub fn dead_letters(&self) -> DeadLetterView {
+        DeadLetterView {
+            inner: Arc::clone(&self.dead_letters),
+        }
+    }
+
+    /// Enqueues a typed fire-and-observe message.
+    pub fn tell(&self, payload: M) -> Result<DeliveryReceipt, TellError<M>> {
+        let Some(message_id) = self.next_message_id() else {
+            return Err(TellError::IdExhausted(payload));
+        };
+        let envelope = Envelope {
+            message_id,
+            sender: None,
+            target: self.address(),
+            deadline: None,
+            payload,
+            trace: TraceContext::default(),
+            kind: EnvelopeKind::Tell,
+        };
+        self.tell_envelope(envelope)
+    }
+
+    /// Enqueues a fully specified envelope after address and deadline validation.
+    pub fn tell_envelope(&self, envelope: Envelope<M>) -> Result<DeliveryReceipt, TellError<M>> {
+        if envelope.target != self.address() {
+            self.reject(&envelope, DeadLetterReason::StaleIncarnation);
+            return Err(TellError::StaleIncarnation(envelope.payload));
+        }
+        if envelope
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.reject(&envelope, DeadLetterReason::ExpiredBeforeEnqueue);
+            return Err(TellError::Expired(envelope.payload));
+        }
+        let message_id = envelope.message_id;
+        match self.inner.try_send(envelope) {
+            Ok(AsyncSendReceipt { queue_depth }) => Ok(DeliveryReceipt {
+                message_id,
+                stage: DeliveryStage::Enqueued,
+                queue_depth,
+            }),
+            Err(AsyncSendError::Full(envelope)) => {
+                self.reject(&envelope, DeadLetterReason::MailboxFull);
+                Err(TellError::Full(envelope.payload))
+            }
+            Err(AsyncSendError::Closed(envelope)) => {
+                self.reject(&envelope, DeadLetterReason::ActorClosed);
+                Err(TellError::Closed(envelope.payload))
+            }
+        }
+    }
+
+    fn next_raw_id(&self) -> Option<u64> {
+        self.sequence
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .ok()
+    }
+
+    fn next_message_id(&self) -> Option<MessageId> {
+        self.next_raw_id().map(MessageId)
+    }
+
+    fn reject(&self, envelope: &Envelope<M>, reason: DeadLetterReason) {
+        self.dead_letters.record(DeadLetter {
+            message_id: envelope.message_id,
+            target: envelope.target,
+            reason,
+        });
+    }
+}
+
+/// Tell admission error preserving the payload.
+#[derive(Debug)]
+pub enum TellError<M> {
+    /// Message identifiers were exhausted.
+    IdExhausted(M),
+    /// The envelope targeted another incarnation.
+    StaleIncarnation(M),
+    /// The deadline elapsed before admission.
+    Expired(M),
+    /// The target mailbox was full.
+    Full(M),
+    /// The target actor was closed.
+    Closed(M),
+}
+
+impl<M> fmt::Display for TellError<M> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("message was not enqueued")
+    }
+}
+impl<M: fmt::Debug> Error for TellError<M> {}
 /// Local type-erased envelope, deliberately separate from wire-safe formats.
 pub struct DynamicEnvelope {
     payload: Box<dyn Any + Send>,
@@ -319,7 +490,6 @@ impl fmt::Display for RespondError {
 }
 impl Error for RespondError {}
 
-#[cfg(test)]
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -447,5 +617,86 @@ mod pending_tests {
             table.insert(CorrelationId(5), deadline),
             Err(PendingInsertError::Closed)
         ));
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::async_actor::{Actor, ActorContext, AsyncActorConfig, spawn_async_actor};
+    use crate::executor::{Executor, ExecutorConfig};
+    use std::convert::Infallible;
+    use std::future::{Future, pending};
+    use std::pin::Pin;
+
+    struct Idle;
+    impl Actor for Idle {
+        type Message = Envelope<u8>;
+        type Error = Infallible;
+        type Run = Pin<Box<dyn Future<Output = Result<(), Infallible>> + Send>>;
+        fn run(self, _: ActorContext<Self::Message>) -> Self::Run {
+            Box::pin(async { pending().await })
+        }
+    }
+
+    #[test]
+    fn address_deadline_capacity_and_closure_are_distinct() {
+        let executor = Executor::new(ExecutorConfig { max_tasks: 1 }).unwrap();
+        let (inner, join) = spawn_async_actor(
+            &executor,
+            ActorId::new(1).unwrap(),
+            Incarnation::new(2).unwrap(),
+            AsyncActorConfig::new(1).unwrap(),
+            || Idle,
+        )
+        .unwrap();
+        let sender = MessagingRef::from_parts(
+            inner,
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(DeadLetters {
+                capacity: 2,
+                records: Mutex::new(VecDeque::new()),
+            }),
+        );
+        let view = sender.dead_letters();
+        let envelope = |target, deadline| Envelope {
+            message_id: MessageId::new(99).unwrap(),
+            sender: None,
+            target,
+            deadline,
+            payload: 7,
+            trace: TraceContext::default(),
+            kind: EnvelopeKind::Tell,
+        };
+        let stale = ActorAddress {
+            id: sender.address().id,
+            incarnation: Incarnation::new(1).unwrap(),
+        };
+        assert!(matches!(
+            sender.tell_envelope(envelope(stale, Some(Instant::now()))),
+            Err(TellError::StaleIncarnation(7))
+        ));
+        assert_eq!(
+            view.snapshot()[0].reason,
+            DeadLetterReason::StaleIncarnation
+        );
+        assert!(matches!(
+            sender.tell_envelope(envelope(sender.address(), Some(Instant::now()))),
+            Err(TellError::Expired(7))
+        ));
+        let receipt = sender.tell(1).unwrap();
+        assert_eq!(receipt.stage, DeliveryStage::Enqueued);
+        assert_eq!(receipt.queue_depth, 1);
+        assert!(matches!(sender.clone().tell(2), Err(TellError::Full(2))));
+        let records = view.snapshot();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].reason, DeadLetterReason::ExpiredBeforeEnqueue);
+        assert_eq!(records[1].reason, DeadLetterReason::MailboxFull);
+        sender.inner.stop().unwrap();
+        join.join().unwrap();
+        assert!(matches!(sender.tell(3), Err(TellError::Closed(3))));
+        assert_eq!(view.snapshot()[1].reason, DeadLetterReason::ActorClosed);
+        sender.sequence.store(u64::MAX, Ordering::Relaxed);
+        assert!(matches!(sender.tell(4), Err(TellError::IdExhausted(4))));
     }
 }
