@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
@@ -178,6 +179,10 @@ pub enum AsyncActorExit<E> {
     Completed,
     /// The actor returned an application error.
     Failed(E),
+    /// Actor code unwound at a contained runtime boundary.
+    ///
+    /// This outcome is available only when the build uses unwinding panics.
+    Panicked(PanicSummary),
     /// Control requested cancellation.
     Cancelled(CancelReason),
 }
@@ -187,6 +192,26 @@ pub enum AsyncActorExit<E> {
 pub enum CancelReason {
     /// The actor control handle requested an orderly stop.
     Control,
+}
+
+/// Actor code region in which an unwind was contained.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PanicStage {
+    /// Fresh state construction panicked.
+    Startup,
+    /// Actor future construction or polling panicked.
+    Run,
+    /// Dropping actor state during termination panicked.
+    Shutdown,
+}
+
+/// Bounded diagnostic representation of an unwind payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PanicSummary {
+    /// Boundary that contained the unwind.
+    pub stage: PanicStage,
+    /// String payload when one was provided, otherwise a stable fallback.
+    pub message: String,
 }
 
 /// Join capability for an asynchronous actor process.
@@ -259,7 +284,12 @@ where
             inbox: Arc::clone(&inbox),
             control: Arc::clone(&control),
         };
-        let actor = factory.create();
+        let actor = match catch_unwind(AssertUnwindSafe(|| factory.create())) {
+            Ok(actor) => actor,
+            Err(payload) => {
+                return AsyncActorExit::Panicked(panic_summary(PanicStage::Startup, payload));
+            }
+        };
         let context = ActorContext {
             id,
             incarnation,
@@ -267,7 +297,12 @@ where
             cancellation: cancellation.clone(),
             actor_ref,
         };
-        let future = actor.run(context);
+        let future = match catch_unwind(AssertUnwindSafe(|| actor.run(context))) {
+            Ok(future) => future,
+            Err(payload) => {
+                return AsyncActorExit::Panicked(panic_summary(PanicStage::Run, payload));
+            }
+        };
         ActorRunner {
             future: Some(Box::pin(future)),
             cancellation: cancellation.cancelled(),
@@ -301,25 +336,59 @@ where
             }
             stop_requested
         };
-        if stop_requested || Pin::new(&mut self.cancellation).poll(context).is_ready() {
-            self.future.take();
-            return Poll::Ready(AsyncActorExit::Cancelled(CancelReason::Control));
+        if stop_requested {
+            return Poll::Ready(match self.drop_future() {
+                Some(summary) => AsyncActorExit::Panicked(summary),
+                None => AsyncActorExit::Cancelled(CancelReason::Control),
+            });
+        }
+        if Pin::new(&mut self.cancellation).poll(context).is_ready() {
+            return Poll::Ready(match self.drop_future() {
+                Some(summary) => AsyncActorExit::Panicked(summary),
+                None => AsyncActorExit::Cancelled(CancelReason::Control),
+            });
         }
         let Some(future) = self.future.as_mut() else {
             return Poll::Ready(AsyncActorExit::Cancelled(CancelReason::Control));
         };
-        match future.as_mut().poll(context) {
-            Poll::Ready(Ok(())) => {
-                self.future.take();
-                Poll::Ready(AsyncActorExit::Completed)
+        let result = catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(context)));
+        match result {
+            Ok(Poll::Ready(Ok(()))) => match self.drop_future() {
+                Some(summary) => Poll::Ready(AsyncActorExit::Panicked(summary)),
+                None => Poll::Ready(AsyncActorExit::Completed),
+            },
+            Ok(Poll::Ready(Err(error))) => match self.drop_future() {
+                Some(summary) => Poll::Ready(AsyncActorExit::Panicked(summary)),
+                None => Poll::Ready(AsyncActorExit::Failed(error)),
+            },
+            Err(payload) => {
+                let summary = panic_summary(PanicStage::Run, payload);
+                let _ = self.drop_future();
+                Poll::Ready(AsyncActorExit::Panicked(summary))
             }
-            Poll::Ready(Err(error)) => {
-                self.future.take();
-                Poll::Ready(AsyncActorExit::Failed(error))
-            }
-            Poll::Pending => Poll::Pending,
+            Ok(Poll::Pending) => Poll::Pending,
         }
     }
+}
+
+impl<F> ActorRunner<F> {
+    fn drop_future(&mut self) -> Option<PanicSummary> {
+        let future = self.future.take()?;
+        catch_unwind(AssertUnwindSafe(|| drop(future)))
+            .err()
+            .map(|payload| panic_summary(PanicStage::Shutdown, payload))
+    }
+}
+
+fn panic_summary(stage: PanicStage, payload: Box<dyn std::any::Any + Send>) -> PanicSummary {
+    let message = if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    };
+    PanicSummary { stage, message }
 }
 
 struct Control {

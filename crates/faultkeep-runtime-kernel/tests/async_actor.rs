@@ -2,14 +2,17 @@
 
 use faultkeep_runtime_kernel::actor::ActorId;
 use faultkeep_runtime_kernel::async_actor::{
-    Actor, ActorContext, AsyncActorConfig, AsyncActorExit, AsyncSendError, Incarnation,
+    Actor, ActorContext, AsyncActorConfig, AsyncActorExit, AsyncSendError, Incarnation, PanicStage,
     spawn_async_actor,
 };
-use faultkeep_runtime_kernel::executor::{Executor, ExecutorConfig};
+use faultkeep_runtime_kernel::executor::{Executor, ExecutorConfig, yield_now};
 use std::convert::Infallible;
 use std::future::{Future, pending};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::time::Duration;
 
 type ActorFuture<E = Infallible> = Pin<Box<dyn Future<Output = Result<(), E>> + Send>>;
 
@@ -151,5 +154,146 @@ fn spawn_rechecks_public_config_and_preserves_application_failure() {
     assert!(matches!(
         sender.try_send(()),
         Err(AsyncSendError::Closed(()))
+    ));
+}
+
+struct CpuBound {
+    started: mpsc::SyncSender<()>,
+    release: Arc<AtomicBool>,
+}
+impl Actor for CpuBound {
+    type Message = ();
+    type Error = Infallible;
+    type Run = ActorFuture;
+    fn run(self, _context: ActorContext<()>) -> Self::Run {
+        Box::pin(async move {
+            self.started.send(()).ok();
+            while !self.release.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn cpu_bound_actor_stalls_worker_until_it_yields_or_finishes() {
+    let executor = Executor::new(ExecutorConfig { max_tasks: 2 }).unwrap();
+    let (started_tx, started_rx) = mpsc::sync_channel(1);
+    let release = Arc::new(AtomicBool::new(false));
+    let (_, actor_join) = spawn_async_actor(
+        &executor,
+        ActorId::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+        AsyncActorConfig::new(1).unwrap(),
+        {
+            let release = Arc::clone(&release);
+            move || CpuBound {
+                started: started_tx.clone(),
+                release: Arc::clone(&release),
+            }
+        },
+    )
+    .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let (marker_tx, marker_rx) = mpsc::sync_channel(1);
+    let marker = executor
+        .spawn(async move {
+            yield_now().await;
+            marker_tx.send(()).ok();
+        })
+        .unwrap();
+    assert!(marker_rx.recv_timeout(Duration::from_millis(20)).is_err());
+    release.store(true, Ordering::Release);
+    assert!(matches!(
+        actor_join.join().unwrap(),
+        AsyncActorExit::Completed
+    ));
+    marker.join().unwrap();
+    marker_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+}
+
+#[test]
+fn panic_during_fresh_state_construction_is_classified() {
+    let executor = Executor::new(ExecutorConfig { max_tasks: 1 }).unwrap();
+    let (_, join) = spawn_async_actor::<Complete, _>(
+        &executor,
+        ActorId::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+        AsyncActorConfig::new(1).unwrap(),
+        || panic!("startup failure"),
+    )
+    .unwrap();
+    assert!(matches!(
+        join.join().unwrap(),
+        AsyncActorExit::Panicked(summary) if summary.stage == PanicStage::Startup
+    ));
+}
+
+struct PanicWhileRunning;
+impl Actor for PanicWhileRunning {
+    type Message = ();
+    type Error = Infallible;
+    type Run = ActorFuture;
+    fn run(self, _context: ActorContext<()>) -> Self::Run {
+        Box::pin(async move { panic!("run failure") })
+    }
+}
+
+#[test]
+fn panic_while_polling_is_classified() {
+    let executor = Executor::new(ExecutorConfig { max_tasks: 1 }).unwrap();
+    let (_, join) = spawn_async_actor(
+        &executor,
+        ActorId::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+        AsyncActorConfig::new(1).unwrap(),
+        || PanicWhileRunning,
+    )
+    .unwrap();
+    assert!(matches!(
+        join.join().unwrap(),
+        AsyncActorExit::Panicked(summary) if summary.stage == PanicStage::Run
+    ));
+}
+
+struct DropPanic;
+impl Future for DropPanic {
+    type Output = Result<(), Infallible>;
+    fn poll(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        std::task::Poll::Pending
+    }
+}
+impl Drop for DropPanic {
+    fn drop(&mut self) {
+        panic!("shutdown failure");
+    }
+}
+
+struct PanicWhileStopping;
+impl Actor for PanicWhileStopping {
+    type Message = ();
+    type Error = Infallible;
+    type Run = DropPanic;
+    fn run(self, _context: ActorContext<()>) -> Self::Run {
+        DropPanic
+    }
+}
+
+#[test]
+fn panic_while_dropping_actor_state_is_classified() {
+    let executor = Executor::new(ExecutorConfig { max_tasks: 1 }).unwrap();
+    let (actor_ref, join) = spawn_async_actor(
+        &executor,
+        ActorId::new(1).unwrap(),
+        Incarnation::new(1).unwrap(),
+        AsyncActorConfig::new(1).unwrap(),
+        || PanicWhileStopping,
+    )
+    .unwrap();
+    actor_ref.stop().unwrap();
+    assert!(matches!(
+        join.join().unwrap(),
+        AsyncActorExit::Panicked(summary) if summary.stage == PanicStage::Shutdown
     ));
 }
