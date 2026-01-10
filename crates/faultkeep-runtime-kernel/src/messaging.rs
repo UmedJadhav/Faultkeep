@@ -3,6 +3,14 @@
 use crate::actor::ActorId;
 use crate::async_actor::Incarnation;
 use std::any::Any;
+#[cfg(test)]
+use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
+#[cfg(test)]
+use std::marker::PhantomData;
+#[cfg(test)]
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Instant;
 
 /// Unique message identity within one actor process.
@@ -149,6 +157,176 @@ impl DynamicEnvelope {
 }
 
 #[cfg(test)]
+struct PendingTable {
+    capacity: usize,
+    state: Mutex<PendingState>,
+}
+#[cfg(test)]
+struct PendingState {
+    closed: bool,
+    entries: HashMap<CorrelationId, PendingEntry>,
+}
+#[cfg(test)]
+struct PendingEntry {
+    sender: mpsc::SyncSender<Box<dyn Any + Send>>,
+    deadline: Instant,
+}
+
+#[cfg(test)]
+impl PendingTable {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            state: Mutex::new(PendingState {
+                closed: false,
+                entries: HashMap::with_capacity(capacity),
+            }),
+        }
+    }
+
+    fn insert(
+        &self,
+        correlation: CorrelationId,
+        deadline: Instant,
+    ) -> Result<mpsc::Receiver<Box<dyn Any + Send>>, PendingInsertError> {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return Err(PendingInsertError::Closed);
+        }
+        if state.entries.len() == self.capacity {
+            return Err(PendingInsertError::Full);
+        }
+        let (sender, receiver) = mpsc::sync_channel(1);
+        state
+            .entries
+            .insert(correlation, PendingEntry { sender, deadline });
+        Ok(receiver)
+    }
+
+    fn respond<R>(&self, correlation: CorrelationId, response: R) -> Result<(), RespondError>
+    where
+        R: Send + 'static,
+    {
+        let Some(entry) = lock(&self.state).entries.remove(&correlation) else {
+            return Err(RespondError::NotPending);
+        };
+        if Instant::now() >= entry.deadline {
+            return Err(RespondError::Expired);
+        }
+        entry
+            .sender
+            .try_send(Box::new(response))
+            .map_err(|_| RespondError::ReceiverDropped)
+    }
+
+    fn remove(&self, correlation: CorrelationId) {
+        lock(&self.state).entries.remove(&correlation);
+    }
+
+    fn close(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        state.entries.clear();
+    }
+}
+
+#[cfg(test)]
+enum PendingInsertError {
+    Full,
+    Closed,
+}
+
+/// One-shot typed response waiter.
+#[cfg(test)]
+pub struct AskHandle<R> {
+    correlation: CorrelationId,
+    deadline: Instant,
+    receiver: mpsc::Receiver<Box<dyn Any + Send>>,
+    pending: Arc<PendingTable>,
+    completed: bool,
+    marker: PhantomData<R>,
+}
+
+#[cfg(test)]
+impl<R> AskHandle<R>
+where
+    R: Send + 'static,
+{
+    /// Returns the correlation identity assigned to this request.
+    #[must_use]
+    pub const fn correlation(&self) -> CorrelationId {
+        self.correlation
+    }
+
+    /// Waits until response, timeout, actor termination, or type mismatch.
+    pub fn wait(mut self) -> Result<R, AskWaitError> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let result = self.receiver.recv_timeout(remaining);
+        self.completed = true;
+        self.pending.remove(self.correlation);
+        match result {
+            Ok(response) => response
+                .downcast::<R>()
+                .map(|value| *value)
+                .map_err(|_| AskWaitError::TypeMismatch),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(AskWaitError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(AskWaitError::ResponderDropped),
+        }
+    }
+}
+
+#[cfg(test)]
+impl<R> Drop for AskHandle<R> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.pending.remove(self.correlation);
+        }
+    }
+}
+
+/// Failure to complete an ask operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AskWaitError {
+    /// The request deadline elapsed.
+    Timeout,
+    /// Actor termination dropped the pending responder.
+    ResponderDropped,
+    /// Response type differed from the requested type.
+    TypeMismatch,
+}
+
+/// Failure to publish a correlated response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RespondError {
+    /// No pending request exists; it may be duplicate or late.
+    NotPending,
+    /// The request deadline elapsed.
+    Expired,
+    /// The response waiter was dropped.
+    ReceiverDropped,
+}
+
+impl fmt::Display for AskWaitError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+impl Error for AskWaitError {}
+impl fmt::Display for RespondError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("request is no longer awaiting a response")
+    }
+}
+impl Error for RespondError {}
+
+#[cfg(test)]
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
 mod envelope_tests {
     use super::*;
 
@@ -199,5 +377,75 @@ mod envelope_tests {
             panic!("string payload should survive a failed downcast");
         };
         assert_eq!(payload, "payload");
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn waiter<R>(table: &Arc<PendingTable>, id: u64, deadline: Instant) -> AskHandle<R> {
+        let correlation = CorrelationId(id);
+        let Ok(receiver) = table.insert(correlation, deadline) else {
+            panic!("pending capacity should be available");
+        };
+        AskHandle {
+            correlation,
+            deadline,
+            receiver,
+            pending: Arc::clone(table),
+            completed: false,
+            marker: PhantomData,
+        }
+    }
+
+    #[test]
+    fn bounded_first_response_and_type_checking() {
+        let table = Arc::new(PendingTable::new(1));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let response = waiter::<u64>(&table, 1, deadline);
+        assert_eq!(response.correlation().get(), 1);
+        assert!(matches!(
+            table.insert(CorrelationId(2), deadline),
+            Err(PendingInsertError::Full)
+        ));
+        table.respond(CorrelationId(1), 7_u64).unwrap();
+        assert_eq!(
+            table.respond(CorrelationId(1), 8_u64),
+            Err(RespondError::NotPending)
+        );
+        assert_eq!(response.wait(), Ok(7));
+        let response = waiter::<u64>(&table, 2, deadline);
+        table.respond(CorrelationId(2), "wrong type").unwrap();
+        assert_eq!(response.wait(), Err(AskWaitError::TypeMismatch));
+    }
+
+    #[test]
+    fn timeout_drop_expiry_and_close_release_entries() {
+        let table = Arc::new(PendingTable::new(1));
+        let expired = Instant::now();
+        let response = waiter::<u64>(&table, 1, expired);
+        assert_eq!(response.wait(), Err(AskWaitError::Timeout));
+        assert_eq!(
+            table.respond(CorrelationId(1), 1_u64),
+            Err(RespondError::NotPending)
+        );
+        let response = waiter::<u64>(&table, 2, expired);
+        assert_eq!(
+            table.respond(CorrelationId(2), 1_u64),
+            Err(RespondError::Expired)
+        );
+        drop(response);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        drop(waiter::<u64>(&table, 3, deadline));
+        assert!(lock(&table.state).entries.is_empty());
+        let response = waiter::<u64>(&table, 4, deadline);
+        table.close();
+        assert_eq!(response.wait(), Err(AskWaitError::ResponderDropped));
+        assert!(matches!(
+            table.insert(CorrelationId(5), deadline),
+            Err(PendingInsertError::Closed)
+        ));
     }
 }
