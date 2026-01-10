@@ -1,7 +1,8 @@
-//! Bounded mailbox admission for typed asynchronous actors.
+//! Typed asynchronous actors running on the cooperative executor.
 
 use crate::actor::ActorId;
 use crate::cancellation::{CancellationToken, Cancelled};
+use crate::executor::{Executor, JoinError, JoinHandle, SpawnError};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
@@ -29,6 +30,19 @@ impl Incarnation {
     pub const fn get(self) -> u64 {
         self.0
     }
+}
+
+/// A typed asynchronous actor.
+pub trait Actor: Send + 'static {
+    /// Messages accepted by this actor.
+    type Message: Send + 'static;
+    /// Application failure returned by the actor.
+    type Error: Error + Send + Sync + 'static;
+    /// Actor execution future.
+    type Run: Future<Output = Result<(), Self::Error>> + Send + 'static;
+
+    /// Runs this fresh actor state with its mailbox context.
+    fn run(self, context: ActorContext<Self::Message>) -> Self::Run;
 }
 
 /// Bounded asynchronous actor mailbox configuration.
@@ -157,6 +171,157 @@ impl<M> AsyncActorRef<M> {
     }
 }
 
+/// Terminal outcome of an asynchronous actor.
+#[derive(Debug)]
+pub enum AsyncActorExit<E> {
+    /// The actor returned successfully.
+    Completed,
+    /// The actor returned an application error.
+    Failed(E),
+    /// Control requested cancellation.
+    Cancelled(CancelReason),
+}
+
+/// Actor cancellation classification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CancelReason {
+    /// The actor control handle requested an orderly stop.
+    Control,
+}
+
+/// Join capability for an asynchronous actor process.
+pub struct AsyncActorJoinHandle<E> {
+    inner: JoinHandle<AsyncActorExit<E>>,
+}
+
+/// Reference and join capability returned for one actor process.
+pub type AsyncActorHandle<M, E> = (AsyncActorRef<M>, AsyncActorJoinHandle<E>);
+
+impl<E> AsyncActorJoinHandle<E> {
+    /// Waits for the typed terminal actor outcome.
+    pub fn join(self) -> Result<AsyncActorExit<E>, AsyncActorJoinError> {
+        self.inner.join().map_err(AsyncActorJoinError::Executor)
+    }
+
+    /// Forces task cancellation without running actor cleanup code.
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+}
+
+/// Creates actor state from scratch for each process incarnation.
+pub trait ActorFactory<A>: Send + 'static {
+    /// Constructs fresh actor state.
+    fn create(&mut self) -> A;
+}
+
+impl<A, F> ActorFactory<A> for F
+where
+    F: FnMut() -> A + Send + 'static,
+{
+    fn create(&mut self) -> A {
+        self()
+    }
+}
+
+/// Spawns one fresh actor process on the custom executor.
+pub fn spawn_async_actor<A, F>(
+    executor: &Executor,
+    id: ActorId,
+    incarnation: Incarnation,
+    config: AsyncActorConfig,
+    mut factory: F,
+) -> Result<AsyncActorHandle<A::Message, A::Error>, AsyncActorSpawnError>
+where
+    A: Actor,
+    F: ActorFactory<A>,
+{
+    if config.mailbox_capacity == 0 {
+        return Err(AsyncActorSpawnError::InvalidConfig(
+            AsyncActorConfigError::ZeroMailboxCapacity,
+        ));
+    }
+    let inbox = Arc::new(Inbox::new(config.mailbox_capacity));
+    let control = Arc::new(Control::new());
+    let public_ref = AsyncActorRef {
+        id,
+        incarnation,
+        inbox: Arc::clone(&inbox),
+        control: Arc::clone(&control),
+        cancellation: CancellationToken::new(1).map_err(|_| {
+            AsyncActorSpawnError::InvalidConfig(AsyncActorConfigError::ZeroMailboxCapacity)
+        })?,
+    };
+    let actor_ref = public_ref.clone();
+    let cancellation = public_ref.cancellation.clone();
+    let future = async move {
+        let _close = CloseOnDrop {
+            inbox: Arc::clone(&inbox),
+            control: Arc::clone(&control),
+        };
+        let actor = factory.create();
+        let context = ActorContext {
+            id,
+            incarnation,
+            inbox,
+            cancellation: cancellation.clone(),
+            actor_ref,
+        };
+        let future = actor.run(context);
+        ActorRunner {
+            future: Some(Box::pin(future)),
+            cancellation: cancellation.cancelled(),
+            control,
+        }
+        .await
+    };
+    let task = executor
+        .spawn(future)
+        .map_err(AsyncActorSpawnError::Executor)?;
+    Ok((public_ref, AsyncActorJoinHandle { inner: task }))
+}
+
+struct ActorRunner<F> {
+    future: Option<Pin<Box<F>>>,
+    cancellation: Cancelled,
+    control: Arc<Control>,
+}
+
+impl<F, E> Future for ActorRunner<F>
+where
+    F: Future<Output = Result<(), E>>,
+{
+    type Output = AsyncActorExit<E>;
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let stop_requested = {
+            let mut control = lock(&self.control.state);
+            let stop_requested = control.stop_requested;
+            if !stop_requested {
+                control.waker = Some(context.waker().clone());
+            }
+            stop_requested
+        };
+        if stop_requested || Pin::new(&mut self.cancellation).poll(context).is_ready() {
+            self.future.take();
+            return Poll::Ready(AsyncActorExit::Cancelled(CancelReason::Control));
+        }
+        let Some(future) = self.future.as_mut() else {
+            return Poll::Ready(AsyncActorExit::Cancelled(CancelReason::Control));
+        };
+        match future.as_mut().poll(context) {
+            Poll::Ready(Ok(())) => {
+                self.future.take();
+                Poll::Ready(AsyncActorExit::Completed)
+            }
+            Poll::Ready(Err(error)) => {
+                self.future.take();
+                Poll::Ready(AsyncActorExit::Failed(error))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 struct Control {
     state: Mutex<ControlState>,
 }
@@ -166,7 +331,6 @@ struct ControlState {
     waker: Option<Waker>,
 }
 impl Control {
-    #[cfg(test)]
     fn new() -> Self {
         Self {
             state: Mutex::new(ControlState {
@@ -175,6 +339,19 @@ impl Control {
                 waker: None,
             }),
         }
+    }
+}
+
+struct CloseOnDrop<M> {
+    inbox: Arc<Inbox<M>>,
+    control: Arc<Control>,
+}
+impl<M> Drop for CloseOnDrop<M> {
+    fn drop(&mut self) {
+        self.inbox.close();
+        let mut control = lock(&self.control.state);
+        control.closed = true;
+        control.waker = None;
     }
 }
 
@@ -189,7 +366,6 @@ struct InboxState<M> {
 }
 
 impl<M> Inbox<M> {
-    #[cfg(test)]
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
@@ -319,6 +495,22 @@ pub enum AsyncActorConfigError {
     ZeroIncarnation,
 }
 
+/// Actor spawn failure.
+#[derive(Debug)]
+pub enum AsyncActorSpawnError {
+    /// Configuration validation failed.
+    InvalidConfig(AsyncActorConfigError),
+    /// Executor admission failed.
+    Executor(SpawnError),
+}
+
+/// Actor join failure.
+#[derive(Debug)]
+pub enum AsyncActorJoinError {
+    /// The executor cancelled the actor task.
+    Executor(JoinError),
+}
+
 macro_rules! debug_display_error {
     ($type:ty) => {
         impl fmt::Display for $type {
@@ -330,6 +522,8 @@ macro_rules! debug_display_error {
     };
 }
 
+debug_display_error!(AsyncActorSpawnError);
+debug_display_error!(AsyncActorJoinError);
 debug_display_error!(AsyncStopError);
 debug_display_error!(AsyncActorConfigError);
 
