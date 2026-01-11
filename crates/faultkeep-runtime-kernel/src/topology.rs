@@ -6,6 +6,7 @@ use crossbeam_channel::{Sender, bounded};
 use std::collections::{HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -180,9 +181,11 @@ pub enum StopDirective {
 /// Builder used to define the complete topology before startup.
 pub struct TopologyBuilder<M> {
     system: SystemNode<M>,
+    policy: PreStartPolicy,
     supervisors: HashSet<SupervisorId>,
     groups: HashSet<GroupId>,
     actors: HashSet<ActorId>,
+    callback: Arc<dyn Fn(LifecycleEvent) + Send + Sync>,
 }
 
 impl<M> TopologyBuilder<M> {
@@ -198,10 +201,22 @@ impl<M> TopologyBuilder<M> {
                 terminal_events: 0,
                 supervisors: Vec::new(),
             },
+            policy,
             supervisors: HashSet::new(),
             groups: HashSet::new(),
             actors: HashSet::new(),
+            callback: Arc::new(|_| {}),
         })
+    }
+
+    /// Installs a callback invoked after each transition lock is released.
+    #[must_use]
+    pub fn on_transition<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(LifecycleEvent) + Send + Sync + 'static,
+    {
+        self.callback = Arc::new(callback);
+        self
     }
 
     /// Adds a supervisor owned by the system.
@@ -296,7 +311,9 @@ impl<M> TopologyBuilder<M> {
         M: Send + 'static,
     {
         Ok(Topology {
+            policy: self.policy,
             owner: OwnerTask::start(self.system)?,
+            callback: self.callback,
         })
     }
 }
@@ -387,13 +404,97 @@ struct OwnerTaskError;
 
 /// Serialized owner of a complete actor topology.
 pub struct Topology<M> {
+    policy: PreStartPolicy,
     owner: OwnerTask<M>,
+    callback: Arc<dyn Fn(LifecycleEvent) + Send + Sync>,
 }
 
 impl<M> Topology<M>
 where
     M: Send + 'static,
 {
+    /// Buffers or rejects a pre-start message according to the immutable policy.
+    pub fn enqueue_prestart(
+        &self,
+        target: ActorAddress,
+        message: M,
+    ) -> Result<usize, PreStartError<M>> {
+        let policy = self.policy;
+        self.owner
+            .call(move |system| {
+                if system.state != Lifecycle::Defined {
+                    return Err(PreStartError::NotDefined(message));
+                }
+                let Some(actor) = find_actor_mut(system, target) else {
+                    return Err(PreStartError::UnknownActor(message));
+                };
+                match policy {
+                    PreStartPolicy::Reject => Err(PreStartError::Rejected(message)),
+                    PreStartPolicy::Buffer { capacity } if actor.prestart.len() == capacity => {
+                        Err(PreStartError::Full(message))
+                    }
+                    PreStartPolicy::Buffer { .. } => {
+                        actor.prestart.push_back(message);
+                        Ok(actor.prestart.len())
+                    }
+                }
+            })
+            .unwrap_or(Err(PreStartError::OwnerClosed))
+    }
+
+    /// Starts parents before their children. Repeated calls are idempotent.
+    pub fn start(&self) -> Result<CommandEffect, TransitionError> {
+        let (effect, events) = self
+            .owner
+            .call(|system| {
+                if system.state == Lifecycle::Running {
+                    return Ok((CommandEffect::AlreadyApplied, Vec::new()));
+                }
+                if system.state != Lifecycle::Defined {
+                    return Err(TransitionError::Invalid {
+                        current: system.state,
+                        command: LifecycleCommand::Start,
+                    });
+                }
+                let mut events = Vec::new();
+                transition_system(system, Lifecycle::Starting, &mut events);
+                transition_system(system, Lifecycle::Running, &mut events);
+                for supervisor in &mut system.supervisors {
+                    transition_supervisor(supervisor, Lifecycle::Starting, &mut events);
+                    transition_supervisor(supervisor, Lifecycle::Running, &mut events);
+                    for group in &mut supervisor.groups {
+                        transition_group(group, Lifecycle::Starting, &mut events);
+                        transition_group(group, Lifecycle::Running, &mut events);
+                        for actor in &mut group.actors {
+                            transition_actor(actor, Lifecycle::Starting, &mut events);
+                            transition_actor(actor, Lifecycle::Running, &mut events);
+                        }
+                    }
+                }
+                Ok((CommandEffect::Applied, events))
+            })
+            .map_err(|_| TransitionError::OwnerClosed)??;
+        self.emit(events);
+        Ok(effect)
+    }
+
+    /// Drains buffered pre-start messages after the actor reaches `Running`.
+    pub fn take_prestart(&self, target: ActorAddress) -> Result<Vec<M>, TransitionError> {
+        self.owner
+            .call(move |system| {
+                if system.state != Lifecycle::Running {
+                    return Err(TransitionError::Invalid {
+                        current: system.state,
+                        command: LifecycleCommand::TakePreStart,
+                    });
+                }
+                let actor =
+                    find_actor_mut(system, target).ok_or(TransitionError::UnknownActor(target))?;
+                Ok(actor.prestart.drain(..).collect())
+            })
+            .map_err(|_| TransitionError::OwnerClosed)?
+    }
+
     /// Returns one atomic, fully consistent topology snapshot.
     pub fn snapshot(&self) -> Result<TopologySnapshot, TransitionError> {
         self.owner
@@ -437,6 +538,12 @@ where
             })
             .map_err(|_| TransitionError::OwnerClosed)
     }
+
+    fn emit(&self, events: Vec<LifecycleEvent>) {
+        for event in events {
+            (self.callback)(event);
+        }
+    }
 }
 
 /// Atomic topology view.
@@ -477,6 +584,77 @@ fn snapshot_node(
     }
 }
 
+fn find_actor_mut<M>(
+    system: &mut SystemNode<M>,
+    target: ActorAddress,
+) -> Option<&mut ActorNode<M>> {
+    system
+        .supervisors
+        .iter_mut()
+        .flat_map(|node| &mut node.groups)
+        .flat_map(|node| &mut node.actors)
+        .find(|node| node.address == target)
+}
+
+fn push_transition(
+    events: &mut Vec<LifecycleEvent>,
+    node: NodeId,
+    state: &mut Lifecycle,
+    terminal_events: &mut u8,
+    to: Lifecycle,
+) {
+    if *state == to {
+        return;
+    }
+    let from = *state;
+    *state = to;
+    if to.is_terminal() && !from.is_terminal() {
+        *terminal_events = terminal_events.saturating_add(1);
+    }
+    events.push(LifecycleEvent { node, from, to });
+}
+
+fn transition_system<M>(node: &mut SystemNode<M>, to: Lifecycle, events: &mut Vec<LifecycleEvent>) {
+    push_transition(
+        events,
+        NodeId::System(node.id),
+        &mut node.state,
+        &mut node.terminal_events,
+        to,
+    );
+}
+fn transition_supervisor<M>(
+    node: &mut SupervisorNode<M>,
+    to: Lifecycle,
+    events: &mut Vec<LifecycleEvent>,
+) {
+    push_transition(
+        events,
+        NodeId::Supervisor(node.id),
+        &mut node.state,
+        &mut node.terminal_events,
+        to,
+    );
+}
+fn transition_group<M>(node: &mut GroupNode<M>, to: Lifecycle, events: &mut Vec<LifecycleEvent>) {
+    push_transition(
+        events,
+        NodeId::Group(node.id),
+        &mut node.state,
+        &mut node.terminal_events,
+        to,
+    );
+}
+fn transition_actor<M>(node: &mut ActorNode<M>, to: Lifecycle, events: &mut Vec<LifecycleEvent>) {
+    push_transition(
+        events,
+        NodeId::Actor(node.address),
+        &mut node.state,
+        &mut node.terminal_events,
+        to,
+    );
+}
+
 /// Lifecycle command used in typed transition errors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LifecycleCommand {
@@ -500,6 +678,21 @@ pub enum TransitionError {
     },
     /// No actor with the exact identity and incarnation exists.
     UnknownActor(ActorAddress),
+    /// The serialized owner task is no longer available.
+    OwnerClosed,
+}
+
+/// Pre-start message admission error preserving ownership.
+#[derive(Debug)]
+pub enum PreStartError<M> {
+    /// Topology policy rejects pre-start messages.
+    Rejected(M),
+    /// The per-actor pre-start buffer is full.
+    Full(M),
+    /// The topology is no longer in its defined state.
+    NotDefined(M),
+    /// No exact target actor process exists.
+    UnknownActor(M),
     /// The serialized owner task is no longer available.
     OwnerClosed,
 }
@@ -541,3 +734,9 @@ impl fmt::Display for TransitionError {
     }
 }
 impl Error for TransitionError {}
+impl<M> fmt::Display for PreStartError<M> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("pre-start message was not buffered")
+    }
+}
+impl<M: fmt::Debug> Error for PreStartError<M> {}
