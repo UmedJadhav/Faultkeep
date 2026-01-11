@@ -1,8 +1,16 @@
 //! Restart supervision with bounded intensity and deterministic timing hooks.
 
+use crate::actor::ActorId;
+use crate::async_actor::{
+    Actor, ActorFactory, AsyncActorConfig, AsyncActorExit, AsyncActorRef, Incarnation,
+    spawn_async_actor,
+};
+use crate::executor::Executor;
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Backoff jitter selection.
@@ -111,6 +119,160 @@ impl RestartRuntime for SystemRestartRuntime {
     }
 }
 
+/// Terminal result of a supervised actor.
+#[derive(Debug)]
+pub enum SupervisedExit<E> {
+    /// The actor reached a non-restartable terminal outcome.
+    Terminal(AsyncActorExit<E>),
+    /// Restart intensity was exhausted; contains the last actor outcome.
+    Exhausted(AsyncActorExit<E>),
+    /// The executor could not create or join an incarnation.
+    Runtime(String),
+}
+
+/// Control and observation handle for one supervised stable identity.
+pub struct SupervisorHandle<M, E> {
+    current: Arc<Mutex<Option<AsyncActorRef<M>>>>,
+    stopping: Arc<AtomicBool>,
+    worker: Option<JoinHandle<SupervisedExit<E>>>,
+}
+
+impl<M, E> SupervisorHandle<M, E> {
+    /// Returns a reference to the current incarnation, if one is running.
+    pub fn current(&self) -> Option<AsyncActorRef<M>> {
+        lock(&self.current).clone()
+    }
+
+    /// Stops the current process and prevents every future restart.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(actor_ref) = lock(&self.current).as_ref() {
+            let _ = actor_ref.stop();
+        }
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+
+    /// Waits for the supervisor loop to terminate.
+    pub fn join(mut self) -> Result<SupervisedExit<E>, SupervisionError> {
+        let worker = self.worker.take().ok_or(SupervisionError::AlreadyJoined)?;
+        worker.join().map_err(|_| SupervisionError::WorkerPanicked)
+    }
+}
+
+impl<M, E> Drop for SupervisorHandle<M, E> {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Starts a serialized restart loop around freshly-created actor state.
+pub fn supervise<A, F>(
+    executor: Arc<Executor>,
+    id: ActorId,
+    actor_config: AsyncActorConfig,
+    policy: RestartPolicy,
+    runtime: Arc<dyn RestartRuntime>,
+    factory: F,
+) -> Result<SupervisorHandle<A::Message, A::Error>, SupervisionError>
+where
+    A: Actor,
+    F: ActorFactory<A>,
+{
+    let policy = policy.validate()?;
+    let current = Arc::new(Mutex::new(None));
+    let stopping = Arc::new(AtomicBool::new(false));
+    let worker_current = Arc::clone(&current);
+    let worker_stopping = Arc::clone(&stopping);
+    let factory = Arc::new(Mutex::new(factory));
+    let worker = thread::Builder::new()
+        .name("faultkeep-supervisor".into())
+        .spawn(move || {
+            let mut incarnation = 1_u64;
+            let mut failures = VecDeque::new();
+            let mut backoff = policy.minimum_backoff;
+            loop {
+                if worker_stopping.load(Ordering::Acquire) {
+                    return SupervisedExit::Runtime("stopped before start".into());
+                }
+                let started = runtime.elapsed();
+                let shared_factory = Arc::clone(&factory);
+                let actor_incarnation =
+                    Incarnation::new(incarnation).expect("incarnation is non-zero");
+                let spawned =
+                    spawn_async_actor(&executor, id, actor_incarnation, actor_config, move || {
+                        lock(&shared_factory).create()
+                    });
+                let (actor_ref, join) = match spawned {
+                    Ok(pair) => pair,
+                    Err(error) => return SupervisedExit::Runtime(error.to_string()),
+                };
+                {
+                    let mut current = lock(&worker_current);
+                    if worker_stopping.load(Ordering::Acquire) {
+                        let _ = actor_ref.stop();
+                    } else {
+                        *current = Some(actor_ref);
+                    }
+                }
+                let exit = match join.join() {
+                    Ok(exit) => exit,
+                    Err(error) => return SupervisedExit::Runtime(error.to_string()),
+                };
+                *lock(&worker_current) = None;
+                if worker_stopping.load(Ordering::Acquire) {
+                    return SupervisedExit::Terminal(exit);
+                }
+                if !matches!(
+                    exit,
+                    AsyncActorExit::Failed(_) | AsyncActorExit::Panicked(_)
+                ) {
+                    return SupervisedExit::Terminal(exit);
+                }
+                let now = runtime.elapsed();
+                if policy
+                    .stable_reset
+                    .is_some_and(|stable| now.saturating_sub(started) >= stable)
+                {
+                    failures.clear();
+                    backoff = policy.minimum_backoff;
+                }
+                while failures
+                    .front()
+                    .is_some_and(|failure| now.saturating_sub(*failure) >= policy.within)
+                {
+                    failures.pop_front();
+                }
+                if failures.len() >= policy.maximum {
+                    return SupervisedExit::Exhausted(exit);
+                }
+                failures.push_back(now);
+                let delay = match policy.jitter {
+                    Jitter::None => backoff,
+                    Jitter::Full => backoff.saturating_add(runtime.jitter(backoff)),
+                };
+                if !runtime.wait(delay, &worker_stopping) {
+                    return SupervisedExit::Terminal(exit);
+                }
+                backoff = backoff.saturating_mul(2).min(policy.maximum_backoff);
+                incarnation = match incarnation.checked_add(1) {
+                    Some(next) => next,
+                    None => return SupervisedExit::Runtime("incarnation exhausted".into()),
+                };
+            }
+        })
+        .map_err(SupervisionError::Thread)?;
+    Ok(SupervisorHandle {
+        current,
+        stopping,
+        worker: Some(worker),
+    })
+}
+
 /// Supervisor construction or ownership error.
 #[derive(Debug)]
 pub enum SupervisionError {
@@ -131,3 +293,9 @@ impl fmt::Display for SupervisionError {
 }
 
 impl std::error::Error for SupervisionError {}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
