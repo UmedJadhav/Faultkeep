@@ -4,11 +4,12 @@ use faultkeep_runtime_kernel::actor::ActorId;
 use faultkeep_runtime_kernel::async_actor::{AsyncActorConfig, Incarnation};
 use faultkeep_runtime_kernel::executor::{Executor, ExecutorConfig};
 use faultkeep_runtime_kernel::messaging::{
-    AskWaitError, DeadLetterReason, Envelope, EnvelopeKind, MessageId, MessagingActor,
-    MessagingContext, RespondError, TraceContext, spawn_messaging_actor,
+    ActorAddress, AskWaitError, BroadcastGroup, DeadLetterReason, DynamicEnvelope, Envelope,
+    EnvelopeKind, MessageId, MessagingActor, MessagingContext, RespondError, TellError,
+    TraceContext, spawn_messaging_actor,
 };
 use std::convert::Infallible;
-use std::future::Future;
+use std::future::{Future, pending};
 use std::pin::Pin;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -248,4 +249,74 @@ fn actor_completion_drops_pending_responders() {
     blocker.join().unwrap();
     join.join().unwrap();
     assert_eq!(response.wait().unwrap_err(), AskWaitError::ResponderDropped);
+}
+
+struct Idle;
+impl MessagingActor for Idle {
+    type Message = u8;
+    type Error = Infallible;
+    type Run = ActorFuture;
+    fn run(self, _context: MessagingContext<u8>) -> Self::Run {
+        Box::pin(async move {
+            pending::<()>().await;
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn stale_incarnation_and_lagging_broadcast_are_reported() {
+    let executor = Executor::new(ExecutorConfig { max_tasks: 2 }).unwrap();
+    let (first, first_join) = spawn_messaging_actor(
+        &executor,
+        ActorId::new(1).unwrap(),
+        Incarnation::new(2).unwrap(),
+        AsyncActorConfig::new(1).unwrap(),
+        || Idle,
+    )
+    .unwrap();
+    let (second, second_join) = spawn_messaging_actor(
+        &executor,
+        ActorId::new(2).unwrap(),
+        Incarnation::new(1).unwrap(),
+        AsyncActorConfig::new(1).unwrap(),
+        || Idle,
+    )
+    .unwrap();
+    let stale = Envelope {
+        message_id: MessageId::new(99).unwrap(),
+        sender: None,
+        target: ActorAddress {
+            id: ActorId::new(1).unwrap(),
+            incarnation: Incarnation::new(1).unwrap(),
+        },
+        deadline: None,
+        payload: 3,
+        trace: TraceContext::default(),
+        kind: EnvelopeKind::Tell,
+    };
+    assert!(matches!(
+        first.tell_envelope(stale),
+        Err(TellError::StaleIncarnation(3))
+    ));
+    assert_eq!(
+        first.dead_letters().snapshot()[0].reason,
+        DeadLetterReason::StaleIncarnation
+    );
+    first.tell(1).unwrap();
+    let report = BroadcastGroup::new(vec![first.clone(), second.clone()]).broadcast(2);
+    assert_eq!(report.enqueued, 1);
+    assert_eq!(report.lagging, 1);
+    first_join.cancel();
+    second_join.cancel();
+}
+
+#[test]
+fn dynamic_envelope_downcast_failure_preserves_envelope() {
+    let envelope = DynamicEnvelope::new("payload".to_owned());
+    let envelope = envelope.downcast::<u64>().err().unwrap();
+    let Ok(payload) = envelope.downcast::<String>() else {
+        panic!("string payload should survive a failed downcast");
+    };
+    assert_eq!(payload, "payload");
 }

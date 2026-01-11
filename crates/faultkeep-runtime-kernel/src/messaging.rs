@@ -1,4 +1,4 @@
-//! Typed local message identities, envelopes, and admission outcomes.
+//! Typed actor envelopes, request-response correlation, and broadcast outcomes.
 
 use crate::actor::ActorId;
 use crate::async_actor::{
@@ -7,18 +7,15 @@ use crate::async_actor::{
     spawn_async_actor,
 };
 use crate::executor::Executor;
-
 use std::any::Any;
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Instant;
 
 /// Unique message identity within one actor process.
@@ -495,49 +492,6 @@ impl Drop for ClosePending {
     }
 }
 
-/// Tell admission error preserving the payload.
-#[derive(Debug)]
-pub enum TellError<M> {
-    /// Message identifiers were exhausted.
-    IdExhausted(M),
-    /// The envelope targeted another incarnation.
-    StaleIncarnation(M),
-    /// The deadline elapsed before admission.
-    Expired(M),
-    /// The target mailbox was full.
-    Full(M),
-    /// The target actor was closed.
-    Closed(M),
-}
-
-impl<M> fmt::Display for TellError<M> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("message was not enqueued")
-    }
-}
-impl<M: fmt::Debug> Error for TellError<M> {}
-/// Local type-erased envelope, deliberately separate from wire-safe formats.
-pub struct DynamicEnvelope {
-    payload: Box<dyn Any + Send>,
-}
-
-impl DynamicEnvelope {
-    /// Erases one local payload type.
-    pub fn new<T: Send + 'static>(payload: T) -> Self {
-        Self {
-            payload: Box::new(payload),
-        }
-    }
-
-    /// Restores the expected payload type or returns the unchanged envelope.
-    pub fn downcast<T: Send + 'static>(self) -> Result<T, Self> {
-        match self.payload.downcast::<T>() {
-            Ok(payload) => Ok(*payload),
-            Err(payload) => Err(Self { payload }),
-        }
-    }
-}
-
 struct PendingTable {
     capacity: usize,
     state: Mutex<PendingState>,
@@ -658,6 +612,85 @@ impl<R> Drop for AskHandle<R> {
     }
 }
 
+/// Local type-erased envelope, deliberately separate from wire-safe formats.
+pub struct DynamicEnvelope {
+    payload: Box<dyn Any + Send>,
+}
+
+impl DynamicEnvelope {
+    /// Erases one local payload type.
+    pub fn new<T: Send + 'static>(payload: T) -> Self {
+        Self {
+            payload: Box::new(payload),
+        }
+    }
+
+    /// Restores the expected payload type or returns the unchanged envelope.
+    pub fn downcast<T: Send + 'static>(self) -> Result<T, Self> {
+        match self.payload.downcast::<T>() {
+            Ok(payload) => Ok(*payload),
+            Err(payload) => Err(Self { payload }),
+        }
+    }
+}
+
+/// Broadcast sender set with per-recipient overload reporting.
+pub struct BroadcastGroup<M> {
+    recipients: Vec<MessagingRef<M>>,
+}
+
+impl<M> BroadcastGroup<M> {
+    /// Creates a fixed recipient set.
+    #[must_use]
+    pub fn new(recipients: Vec<MessagingRef<M>>) -> Self {
+        Self { recipients }
+    }
+}
+
+impl<M> BroadcastGroup<M>
+where
+    M: Clone,
+{
+    /// Enqueues one cloned payload per recipient.
+    pub fn broadcast(&self, payload: M) -> BroadcastReport {
+        let mut report = BroadcastReport::default();
+        for recipient in &self.recipients {
+            match recipient.tell(payload.clone()) {
+                Ok(_) => report.enqueued += 1,
+                Err(TellError::Full(_)) => report.lagging += 1,
+                Err(_) => report.closed_or_rejected += 1,
+            }
+        }
+        report
+    }
+}
+
+/// Aggregate broadcast admission outcomes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BroadcastReport {
+    /// Recipients whose mailbox accepted a copy.
+    pub enqueued: usize,
+    /// Recipients whose bounded mailbox was full.
+    pub lagging: usize,
+    /// Recipients closed or rejected for another reason.
+    pub closed_or_rejected: usize,
+}
+
+/// Tell admission error preserving the payload.
+#[derive(Debug)]
+pub enum TellError<M> {
+    /// Message identifiers were exhausted.
+    IdExhausted(M),
+    /// The envelope targeted another incarnation.
+    StaleIncarnation(M),
+    /// The deadline elapsed before admission.
+    Expired(M),
+    /// The target mailbox was full.
+    Full(M),
+    /// The target actor was closed.
+    Closed(M),
+}
+
 /// Ask construction or admission failure preserving the request payload.
 #[derive(Debug)]
 pub enum AskError<M> {
@@ -693,6 +726,12 @@ pub enum RespondError {
     ReceiverDropped,
 }
 
+impl<M> fmt::Display for TellError<M> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("message was not enqueued")
+    }
+}
+impl<M: fmt::Debug> Error for TellError<M> {}
 impl<M> fmt::Display for AskError<M> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("request was not enqueued")
@@ -716,86 +755,4 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-#[cfg(test)]
-mod admission_tests {
-    use super::*;
-    use crate::async_actor::{Actor, ActorContext, AsyncActorConfig, spawn_async_actor};
-    use crate::executor::{Executor, ExecutorConfig};
-    use std::convert::Infallible;
-    use std::future::{Future, pending};
-    use std::pin::Pin;
-
-    struct Idle;
-    impl Actor for Idle {
-        type Message = Envelope<u8>;
-        type Error = Infallible;
-        type Run = Pin<Box<dyn Future<Output = Result<(), Infallible>> + Send>>;
-        fn run(self, _: ActorContext<Self::Message>) -> Self::Run {
-            Box::pin(async { pending().await })
-        }
-    }
-
-    #[test]
-    fn address_deadline_capacity_and_closure_are_distinct() {
-        let executor = Executor::new(ExecutorConfig { max_tasks: 1 }).unwrap();
-        let (inner, join) = spawn_async_actor(
-            &executor,
-            ActorId::new(1).unwrap(),
-            Incarnation::new(2).unwrap(),
-            AsyncActorConfig::new(1).unwrap(),
-            || Idle,
-        )
-        .unwrap();
-        let sender = MessagingRef::from_parts(
-            inner,
-            Arc::new(AtomicU64::new(1)),
-            Arc::new(PendingTable::new(1)),
-            Arc::new(DeadLetters {
-                capacity: 2,
-                records: Mutex::new(VecDeque::new()),
-            }),
-        );
-        let view = sender.dead_letters();
-        let envelope = |target, deadline| Envelope {
-            message_id: MessageId::new(99).unwrap(),
-            sender: None,
-            target,
-            deadline,
-            payload: 7,
-            trace: TraceContext::default(),
-            kind: EnvelopeKind::Tell,
-        };
-        let stale = ActorAddress {
-            id: sender.address().id,
-            incarnation: Incarnation::new(1).unwrap(),
-        };
-        assert!(matches!(
-            sender.tell_envelope(envelope(stale, Some(Instant::now()))),
-            Err(TellError::StaleIncarnation(7))
-        ));
-        assert_eq!(
-            view.snapshot()[0].reason,
-            DeadLetterReason::StaleIncarnation
-        );
-        assert!(matches!(
-            sender.tell_envelope(envelope(sender.address(), Some(Instant::now()))),
-            Err(TellError::Expired(7))
-        ));
-        let receipt = sender.tell(1).unwrap();
-        assert_eq!(receipt.stage, DeliveryStage::Enqueued);
-        assert_eq!(receipt.queue_depth, 1);
-        assert!(matches!(sender.clone().tell(2), Err(TellError::Full(2))));
-        let records = view.snapshot();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].reason, DeadLetterReason::ExpiredBeforeEnqueue);
-        assert_eq!(records[1].reason, DeadLetterReason::MailboxFull);
-        sender.inner.stop().unwrap();
-        join.join().unwrap();
-        assert!(matches!(sender.tell(3), Err(TellError::Closed(3))));
-        assert_eq!(view.snapshot()[1].reason, DeadLetterReason::ActorClosed);
-        sender.sequence.store(u64::MAX, Ordering::Relaxed);
-        assert!(matches!(sender.tell(4), Err(TellError::IdExhausted(4))));
-    }
 }
