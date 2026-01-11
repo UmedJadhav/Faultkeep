@@ -111,52 +111,6 @@ fn actor_completion_closes_all_senders() {
     ));
 }
 
-// Course boundary test; frozen integration tests replace this scaffolding.
-#[test]
-fn spawn_rechecks_public_config_and_preserves_application_failure() {
-    use faultkeep_runtime_kernel::async_actor::{AsyncActorConfigError, AsyncActorSpawnError};
-    let executor = Executor::new(ExecutorConfig { max_tasks: 1 }).unwrap();
-    assert!(matches!(
-        spawn_async_actor(
-            &executor,
-            ActorId::new(1).unwrap(),
-            Incarnation::new(1).unwrap(),
-            AsyncActorConfig {
-                mailbox_capacity: 0
-            },
-            || Complete,
-        ),
-        Err(AsyncActorSpawnError::InvalidConfig(
-            AsyncActorConfigError::ZeroMailboxCapacity
-        ))
-    ));
-    struct Fail;
-    impl Actor for Fail {
-        type Message = ();
-        type Error = std::io::Error;
-        type Run = ActorFuture<Self::Error>;
-        fn run(self, _: ActorContext<()>) -> Self::Run {
-            Box::pin(async { Err(std::io::Error::other("application failure")) })
-        }
-    }
-    let (sender, join) = spawn_async_actor(
-        &executor,
-        ActorId::new(1).unwrap(),
-        Incarnation::new(1).unwrap(),
-        AsyncActorConfig::new(1).unwrap(),
-        || Fail,
-    )
-    .unwrap();
-    assert!(matches!(
-        join.join().unwrap(),
-        AsyncActorExit::Failed(error) if error.to_string() == "application failure"
-    ));
-    assert!(matches!(
-        sender.try_send(()),
-        Err(AsyncSendError::Closed(()))
-    ));
-}
-
 struct CpuBound {
     started: mpsc::SyncSender<()>,
     release: Arc<AtomicBool>,

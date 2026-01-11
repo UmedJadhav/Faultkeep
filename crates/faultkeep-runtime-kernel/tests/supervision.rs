@@ -126,6 +126,7 @@ fn rapid_failure_storm_is_bounded_with_deterministic_backoff() {
     );
     Arc::try_unwrap(executor).ok().unwrap().shutdown().unwrap();
 }
+
 #[test]
 fn restart_replaces_mailbox_and_fences_stale_references() {
     let executor = Arc::new(Executor::new(ExecutorConfig { max_tasks: 4 }).unwrap());
@@ -167,5 +168,61 @@ fn restart_replaces_mailbox_and_fences_stale_references() {
         supervisor.join().unwrap(),
         SupervisedExit::Terminal(AsyncActorExit::Cancelled(_) | AsyncActorExit::Completed)
     ));
+    Arc::try_unwrap(executor).ok().unwrap().shutdown().unwrap();
+}
+
+struct StableThenFail {
+    runtime: Arc<DeterministicRuntime>,
+    stable: bool,
+}
+impl Actor for StableThenFail {
+    type Message = ();
+    type Error = TestError;
+    type Run = ActorFuture;
+    fn run(self, _context: ActorContext<()>) -> Self::Run {
+        Box::pin(async move {
+            if self.stable {
+                self.runtime
+                    .now_nanos
+                    .fetch_add(10_000_000, Ordering::AcqRel);
+            }
+            Err(TestError)
+        })
+    }
+}
+
+#[test]
+fn stable_runtime_explicitly_resets_intensity_history() {
+    let executor = Arc::new(Executor::new(ExecutorConfig { max_tasks: 4 }).unwrap());
+    let runtime = Arc::new(DeterministicRuntime::new(Duration::ZERO));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let supervisor = supervise(
+        Arc::clone(&executor),
+        ActorId::new(1).unwrap(),
+        AsyncActorConfig::new(1).unwrap(),
+        RestartPolicy {
+            maximum: 2,
+            stable_reset: Some(Duration::from_millis(5)),
+            ..policy(2)
+        },
+        runtime.clone(),
+        {
+            let runtime = runtime.clone();
+            let attempts = attempts.clone();
+            move || {
+                let count = attempts.fetch_add(1, Ordering::AcqRel);
+                StableThenFail {
+                    runtime: runtime.clone(),
+                    stable: count == 1,
+                }
+            }
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        supervisor.join().unwrap(),
+        SupervisedExit::Exhausted(AsyncActorExit::Failed(_))
+    ));
+    assert_eq!(attempts.load(Ordering::Acquire), 4);
     Arc::try_unwrap(executor).ok().unwrap().shutdown().unwrap();
 }

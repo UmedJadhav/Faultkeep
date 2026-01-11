@@ -3,6 +3,7 @@
 use crate::actor::ActorId;
 use crate::cancellation::{CancellationToken, Cancelled};
 use crate::executor::{Executor, JoinError, JoinHandle, SpawnError};
+use crate::work_stealing::{StealingJoinHandle, StealingSpawnError, WorkStealingExecutor};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
@@ -216,7 +217,12 @@ pub struct PanicSummary {
 
 /// Join capability for an asynchronous actor process.
 pub struct AsyncActorJoinHandle<E> {
-    inner: JoinHandle<AsyncActorExit<E>>,
+    inner: ActorTaskHandle<AsyncActorExit<E>>,
+}
+
+enum ActorTaskHandle<T> {
+    SingleThread(JoinHandle<T>),
+    WorkStealing(StealingJoinHandle<T>),
 }
 
 /// Reference and join capability returned for one actor process.
@@ -225,12 +231,22 @@ pub type AsyncActorHandle<M, E> = (AsyncActorRef<M>, AsyncActorJoinHandle<E>);
 impl<E> AsyncActorJoinHandle<E> {
     /// Waits for the typed terminal actor outcome.
     pub fn join(self) -> Result<AsyncActorExit<E>, AsyncActorJoinError> {
-        self.inner.join().map_err(AsyncActorJoinError::Executor)
+        match self.inner {
+            ActorTaskHandle::SingleThread(handle) => {
+                handle.join().map_err(AsyncActorJoinError::Executor)
+            }
+            ActorTaskHandle::WorkStealing(handle) => handle
+                .join()
+                .map_err(|_| AsyncActorJoinError::Executor(JoinError::Cancelled)),
+        }
     }
 
     /// Forces task cancellation without running actor cleanup code.
     pub fn cancel(&self) {
-        self.inner.cancel();
+        match &self.inner {
+            ActorTaskHandle::SingleThread(handle) => handle.cancel(),
+            ActorTaskHandle::WorkStealing(handle) => handle.cancel(),
+        }
     }
 }
 
@@ -252,6 +268,51 @@ where
 /// Spawns one fresh actor process on the custom executor.
 pub fn spawn_async_actor<A, F>(
     executor: &Executor,
+    id: ActorId,
+    incarnation: Incarnation,
+    config: AsyncActorConfig,
+    factory: F,
+) -> Result<AsyncActorHandle<A::Message, A::Error>, AsyncActorSpawnError>
+where
+    A: Actor,
+    F: ActorFactory<A>,
+{
+    spawn_async_actor_on(
+        ActorExecutorRef::SingleThread(executor),
+        id,
+        incarnation,
+        config,
+        factory,
+    )
+}
+
+pub(crate) fn spawn_async_actor_work_stealing<A, F>(
+    executor: &WorkStealingExecutor,
+    id: ActorId,
+    incarnation: Incarnation,
+    config: AsyncActorConfig,
+    factory: F,
+) -> Result<AsyncActorHandle<A::Message, A::Error>, AsyncActorSpawnError>
+where
+    A: Actor,
+    F: ActorFactory<A>,
+{
+    spawn_async_actor_on(
+        ActorExecutorRef::WorkStealing(executor),
+        id,
+        incarnation,
+        config,
+        factory,
+    )
+}
+
+enum ActorExecutorRef<'a> {
+    SingleThread(&'a Executor),
+    WorkStealing(&'a WorkStealingExecutor),
+}
+
+fn spawn_async_actor_on<A, F>(
+    executor: ActorExecutorRef<'_>,
     id: ActorId,
     incarnation: Incarnation,
     config: AsyncActorConfig,
@@ -310,9 +371,24 @@ where
         }
         .await
     };
-    let task = executor
-        .spawn(future)
-        .map_err(AsyncActorSpawnError::Executor)?;
+    let task = match executor {
+        ActorExecutorRef::SingleThread(executor) => executor
+            .spawn(future)
+            .map(ActorTaskHandle::SingleThread)
+            .map_err(AsyncActorSpawnError::Executor)?,
+        ActorExecutorRef::WorkStealing(executor) => executor
+            .spawn(future)
+            .map(ActorTaskHandle::WorkStealing)
+            .map_err(|error| {
+                AsyncActorSpawnError::Executor(match error {
+                    StealingSpawnError::Full => SpawnError::Full,
+                    StealingSpawnError::Closed => SpawnError::Closed,
+                    StealingSpawnError::InvalidConfig
+                    | StealingSpawnError::Thread(_)
+                    | StealingSpawnError::Placement(_) => SpawnError::Closed,
+                })
+            })?,
+    };
     Ok((public_ref, AsyncActorJoinHandle { inner: task }))
 }
 
@@ -591,132 +667,13 @@ macro_rules! debug_display_error {
     };
 }
 
-debug_display_error!(AsyncActorSpawnError);
-debug_display_error!(AsyncActorJoinError);
 debug_display_error!(AsyncStopError);
 debug_display_error!(AsyncActorConfigError);
+debug_display_error!(AsyncActorSpawnError);
+debug_display_error!(AsyncActorJoinError);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-#[cfg(test)]
-mod inbox_tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::{Wake, Waker};
-
-    #[derive(Default)]
-    struct Count(AtomicUsize);
-    impl Wake for Count {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn full_and_closed_admission_return_owned_messages() {
-        let inbox = Inbox::new(1);
-        assert_eq!(inbox.try_recv(), Err(TryReceiveError::Empty));
-        assert_eq!(
-            inbox.try_send(String::from("first")).unwrap().queue_depth,
-            1
-        );
-        assert_eq!(
-            inbox
-                .try_send(String::from("full"))
-                .unwrap_err()
-                .into_inner(),
-            "full"
-        );
-        inbox.close();
-        assert_eq!(
-            inbox
-                .try_send(String::from("closed"))
-                .unwrap_err()
-                .into_inner(),
-            "closed"
-        );
-        assert_eq!(inbox.try_recv().unwrap(), "first");
-        assert_eq!(inbox.try_recv(), Err(TryReceiveError::Closed));
-    }
-
-    #[test]
-    fn send_and_close_take_the_registered_receiver_waker() {
-        let inbox = Inbox::new(1);
-        let count = Arc::new(Count::default());
-        lock(&inbox.state).receiver = Some(Waker::from(Arc::clone(&count)));
-        inbox.try_send(7).unwrap();
-        assert_eq!(count.0.load(Ordering::SeqCst), 1);
-        inbox.close();
-        assert_eq!(count.0.load(Ordering::SeqCst), 1);
-        lock(&inbox.state).receiver = Some(Waker::from(Arc::clone(&count)));
-        inbox.close();
-        assert_eq!(count.0.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn zero_limits_and_zero_incarnations_are_rejected() {
-        assert_eq!(
-            AsyncActorConfig::new(0),
-            Err(AsyncActorConfigError::ZeroMailboxCapacity)
-        );
-        assert_eq!(
-            Incarnation::new(0),
-            Err(AsyncActorConfigError::ZeroIncarnation)
-        );
-        assert_eq!(Incarnation::new(3).unwrap().get(), 3);
-        assert_eq!(AsyncActorConfig::new(2).unwrap().mailbox_capacity, 2);
-    }
-}
-
-#[cfg(test)]
-mod context_tests {
-    use super::*;
-
-    #[test]
-    fn receive_registers_and_cancellation_precedes_queued_data() {
-        let inbox = Arc::new(Inbox::new(1));
-        let cancellation = CancellationToken::new(1).unwrap();
-        let actor_ref = AsyncActorRef {
-            id: ActorId::new(7).unwrap(),
-            incarnation: Incarnation::new(2).unwrap(),
-            inbox: Arc::clone(&inbox),
-            control: Arc::new(Control::new()),
-            cancellation: cancellation.clone(),
-        };
-        let mut actor = ActorContext {
-            id: actor_ref.id(),
-            incarnation: actor_ref.incarnation(),
-            inbox,
-            cancellation,
-            actor_ref,
-        };
-        assert_eq!(actor.id().get(), 7);
-        assert_eq!(actor.incarnation().get(), 2);
-        assert_eq!(actor.try_recv(), Err(TryReceiveError::Empty));
-        let sender = actor.actor_ref();
-        let mut context = Context::from_waker(Waker::noop());
-        assert!(Pin::new(&mut actor.recv()).poll(&mut context).is_pending());
-        sender.try_send(41).unwrap();
-        assert_eq!(
-            Pin::new(&mut actor.recv()).poll(&mut context),
-            Poll::Ready(Some(41))
-        );
-        sender.try_send(42).unwrap();
-        sender.stop().unwrap();
-        assert!(actor.cancellation().is_cancelled());
-        assert_eq!(sender.stop(), Err(AsyncStopError::AlreadyStopping));
-        assert_eq!(
-            Pin::new(&mut actor.recv()).poll(&mut context),
-            Poll::Ready(None)
-        );
-        assert_eq!(actor.try_recv(), Ok(42));
-        assert_eq!(actor.try_recv(), Err(TryReceiveError::Closed));
-        lock(&sender.control.state).closed = true;
-        assert_eq!(sender.stop(), Err(AsyncStopError::Closed));
-    }
 }

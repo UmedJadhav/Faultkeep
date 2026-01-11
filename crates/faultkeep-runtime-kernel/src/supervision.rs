@@ -3,9 +3,10 @@
 use crate::actor::ActorId;
 use crate::async_actor::{
     Actor, ActorFactory, AsyncActorConfig, AsyncActorExit, AsyncActorRef, Incarnation,
-    spawn_async_actor,
+    spawn_async_actor, spawn_async_actor_work_stealing,
 };
 use crate::executor::Executor;
+use crate::work_stealing::WorkStealingExecutor;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -183,6 +184,34 @@ where
     A: Actor,
     F: ActorFactory<A>,
 {
+    supervise_on(
+        SupervisorExecutor::SingleThread(executor),
+        id,
+        actor_config,
+        policy,
+        runtime,
+        factory,
+    )
+}
+
+pub(crate) enum SupervisorExecutor {
+    SingleThread(Arc<Executor>),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    WorkStealing(Arc<WorkStealingExecutor>),
+}
+
+pub(crate) fn supervise_on<A, F>(
+    executor: SupervisorExecutor,
+    id: ActorId,
+    actor_config: AsyncActorConfig,
+    policy: RestartPolicy,
+    runtime: Arc<dyn RestartRuntime>,
+    factory: F,
+) -> Result<SupervisorHandle<A::Message, A::Error>, SupervisionError>
+where
+    A: Actor,
+    F: ActorFactory<A>,
+{
     let policy = policy.validate()?;
     let current = Arc::new(Mutex::new(None));
     let stopping = Arc::new(AtomicBool::new(false));
@@ -203,10 +232,22 @@ where
                 let shared_factory = Arc::clone(&factory);
                 let actor_incarnation =
                     Incarnation::new(incarnation).expect("incarnation is non-zero");
-                let spawned =
-                    spawn_async_actor(&executor, id, actor_incarnation, actor_config, move || {
-                        lock(&shared_factory).create()
-                    });
+                let spawned = match &executor {
+                    SupervisorExecutor::SingleThread(executor) => spawn_async_actor(
+                        executor,
+                        id,
+                        actor_incarnation,
+                        actor_config,
+                        move || lock(&shared_factory).create(),
+                    ),
+                    SupervisorExecutor::WorkStealing(executor) => spawn_async_actor_work_stealing(
+                        executor,
+                        id,
+                        actor_incarnation,
+                        actor_config,
+                        move || lock(&shared_factory).create(),
+                    ),
+                };
                 let (actor_ref, join) = match spawned {
                     Ok(pair) => pair,
                     Err(error) => return SupervisedExit::Runtime(error.to_string()),
@@ -298,4 +339,60 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// Course adapter test; runtime integration replaces this scaffolding.
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    use crate::async_actor::ActorContext;
+    use crate::work_stealing::{InjectionPriority, LocalOrder, WorkStealingConfig};
+    use std::convert::Infallible;
+    use std::future::{Ready, ready};
+
+    struct Complete;
+    impl Actor for Complete {
+        type Message = ();
+        type Error = Infallible;
+        type Run = Ready<Result<(), Infallible>>;
+        fn run(self, _: ActorContext<()>) -> Self::Run {
+            ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn work_stealing_supervisor_joins_typed_actor_completion() {
+        let executor = Arc::new(
+            WorkStealingExecutor::new(WorkStealingConfig {
+                workers: 2,
+                maximum_backlog: 4,
+                local_order: LocalOrder::Lifo,
+                steal_batch_size: 1,
+                fairness_budget: 4,
+                injection_priority: InjectionPriority::LocalFirst,
+            })
+            .unwrap(),
+        );
+        let supervisor = supervise_on(
+            SupervisorExecutor::WorkStealing(executor.clone()),
+            ActorId::new(1).unwrap(),
+            AsyncActorConfig::new(1).unwrap(),
+            RestartPolicy {
+                maximum: 1,
+                within: Duration::from_secs(1),
+                minimum_backoff: Duration::ZERO,
+                maximum_backoff: Duration::ZERO,
+                stable_reset: None,
+                jitter: Jitter::None,
+            },
+            Arc::new(SystemRestartRuntime::default()),
+            || Complete,
+        )
+        .unwrap();
+        assert!(matches!(
+            supervisor.join().unwrap(),
+            SupervisedExit::Terminal(AsyncActorExit::Completed)
+        ));
+        Arc::try_unwrap(executor).ok().unwrap().shutdown().unwrap();
+    }
 }
