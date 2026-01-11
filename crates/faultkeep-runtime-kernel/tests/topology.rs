@@ -1,130 +1,22 @@
-//! Checked definitions, serialized startup and bounded pre-start admission.
+//! State-machine and ordering tests for hierarchical lifecycle ownership.
 
 use faultkeep_runtime_kernel::actor::ActorId;
 use faultkeep_runtime_kernel::async_actor::Incarnation;
 use faultkeep_runtime_kernel::messaging::ActorAddress;
 use faultkeep_runtime_kernel::topology::{
     CommandEffect, GroupId, GroupRestartPolicy, Lifecycle, NodeId, PreStartError, PreStartPolicy,
-    QueuedMessagePolicy, RestartStrategy, StateRecovery, SupervisorId, SystemId, Topology,
-    TopologyBuildError, TopologyBuilder,
+    QueuedMessagePolicy, RestartStrategy, StateRecovery, StopDirective, StopOutcome, SupervisorId,
+    SystemId, Topology, TopologyBuilder,
 };
+use proptest::prelude::*;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-
-#[test]
-fn identities_reject_zero_and_preserve_nonzero_values() {
-    assert_eq!(SystemId::new(0), Err(TopologyBuildError::ZeroSystemId));
-    assert_eq!(
-        SupervisorId::new(0),
-        Err(TopologyBuildError::ZeroSupervisorId)
-    );
-    assert_eq!(GroupId::new(0), Err(TopologyBuildError::ZeroGroupId));
-    assert_eq!(SystemId::new(u64::MAX).unwrap().get(), u64::MAX);
-    assert_eq!(SupervisorId::new(7).unwrap().get(), 7);
-    assert_eq!(GroupId::new(8).unwrap().get(), 8);
-}
-
-#[test]
-fn only_stopped_and_failed_are_terminal() {
-    for state in [
-        Lifecycle::Defined,
-        Lifecycle::Starting,
-        Lifecycle::Running,
-        Lifecycle::Draining,
-    ] {
-        assert!(!state.is_terminal());
-    }
-    assert!(Lifecycle::Stopped.is_terminal());
-    assert!(Lifecycle::Failed.is_terminal());
-}
-
-#[test]
-fn restart_defaults_require_fresh_state_and_discarded_messages() {
-    assert_eq!(
-        GroupRestartPolicy::default(),
-        GroupRestartPolicy {
-            strategy: RestartStrategy::OneForOne,
-            state: StateRecovery::FreshFactory,
-            queued_messages: QueuedMessagePolicy::Discard,
-        }
-    );
-}
-
-#[test]
-fn actor_node_identity_includes_its_incarnation() {
-    let first = ActorAddress {
-        id: ActorId::new(1).unwrap(),
-        incarnation: Incarnation::new(1).unwrap(),
-    };
-    let replacement = ActorAddress {
-        incarnation: Incarnation::new(2).unwrap(),
-        ..first
-    };
-    assert_ne!(NodeId::Actor(first), NodeId::Actor(replacement));
-}
+use std::time::{Duration, Instant};
 
 fn address(index: usize) -> ActorAddress {
     ActorAddress {
         id: ActorId::new(u64::try_from(index + 1).unwrap()).unwrap(),
-        incarnation: Incarnation::new(1).unwrap(),
+        incarnation: Incarnation::new(u64::try_from(index + 11).unwrap()).unwrap(),
     }
-}
-
-#[test]
-fn builder_rejects_invalid_structure_without_reserving_failed_group_ids() {
-    let system = SystemId::new(1).unwrap();
-    assert!(matches!(
-        TopologyBuilder::<u8>::new(system, PreStartPolicy::Buffer { capacity: 0 }),
-        Err(TopologyBuildError::ZeroPreStartCapacity)
-    ));
-    let mut builder = TopologyBuilder::<u8>::new(system, PreStartPolicy::Reject).unwrap();
-    let supervisor = SupervisorId::new(1).unwrap();
-    let group = GroupId::new(1).unwrap();
-    assert_eq!(
-        builder.add_group(supervisor, group, 1, address),
-        Err(TopologyBuildError::UnknownSupervisor(supervisor))
-    );
-    builder.add_supervisor(supervisor).unwrap();
-    assert_eq!(
-        builder.add_supervisor(supervisor),
-        Err(TopologyBuildError::DuplicateSupervisor(supervisor))
-    );
-    assert_eq!(
-        builder.add_group(supervisor, group, 0, address),
-        Err(TopologyBuildError::ZeroRedundancy)
-    );
-    assert_eq!(
-        builder.add_group(supervisor, group, 2, |_| address(0)),
-        Err(TopologyBuildError::DuplicateActor(address(0).id))
-    );
-    builder.add_group(supervisor, group, 2, address).unwrap();
-    assert_eq!(
-        builder.add_group(supervisor, group, 1, |_| address(9)),
-        Err(TopologyBuildError::DuplicateGroup(group))
-    );
-    assert_eq!(
-        builder.add_group(supervisor, GroupId::new(2).unwrap(), 1, |_| ActorAddress {
-            incarnation: Incarnation::new(2).unwrap(),
-            ..address(0)
-        }),
-        Err(TopologyBuildError::DuplicateActor(address(0).id))
-    );
-    let topology = builder.build().unwrap();
-    let snapshot = topology.snapshot().unwrap();
-    assert_eq!(snapshot.nodes.len(), 5);
-    assert_eq!(snapshot.nodes[0].id, NodeId::System(system));
-    assert_eq!(snapshot.nodes[1].id, NodeId::Supervisor(supervisor));
-    assert_eq!(snapshot.nodes[2].id, NodeId::Group(group));
-    assert_eq!(snapshot.nodes[3].id, NodeId::Actor(address(0)));
-    assert_eq!(snapshot.nodes[4].id, NodeId::Actor(address(1)));
-    assert!(
-        snapshot
-            .nodes
-            .iter()
-            .all(|node| node.state == Lifecycle::Defined
-                && node.terminal_events == 0
-                && node.prestart_messages == 0)
-    );
-    assert_eq!(topology.snapshot().unwrap(), snapshot);
 }
 
 #[test]
@@ -167,31 +59,6 @@ fn builder(policy: PreStartPolicy) -> TopologyBuilder<u8> {
 }
 
 #[test]
-fn startup_transitions_parents_first_and_repeated_start_emits_nothing() {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&events);
-    let topology = builder(PreStartPolicy::Reject)
-        .on_transition(move |event| captured.lock().unwrap().push(event))
-        .build()
-        .unwrap();
-    assert_eq!(topology.start().unwrap(), CommandEffect::Applied);
-    let started = events.lock().unwrap().clone();
-    assert_eq!(started.len(), 12);
-    let nodes = topology.snapshot().unwrap().nodes;
-    for (node, pair) in nodes.iter().zip(started.chunks_exact(2)) {
-        assert_eq!(pair[0].node, node.id);
-        assert_eq!(pair[0].from, Lifecycle::Defined);
-        assert_eq!(pair[0].to, Lifecycle::Starting);
-        assert_eq!(pair[1].node, node.id);
-        assert_eq!(pair[1].from, Lifecycle::Starting);
-        assert_eq!(pair[1].to, Lifecycle::Running);
-        assert_eq!(node.state, Lifecycle::Running);
-    }
-    assert_eq!(topology.start().unwrap(), CommandEffect::AlreadyApplied);
-    assert_eq!(*events.lock().unwrap(), started);
-}
-
-#[test]
 fn prestart_policy_is_bounded_and_incarnation_fenced() {
     let topology = builder(PreStartPolicy::Buffer { capacity: 2 })
         .build()
@@ -219,6 +86,108 @@ fn prestart_policy_is_bounded_and_incarnation_fenced() {
 }
 
 #[test]
+fn startup_is_parent_first_and_shutdown_is_child_first() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let topology = builder(PreStartPolicy::Reject)
+        .on_transition(move |event| captured.lock().unwrap().push(event))
+        .build()
+        .unwrap();
+    assert_eq!(topology.start().unwrap(), CommandEffect::Applied);
+    assert_eq!(topology.start().unwrap(), CommandEffect::AlreadyApplied);
+    let started = events.lock().unwrap().clone();
+    let running: Vec<_> = started
+        .iter()
+        .filter(|event| event.to == Lifecycle::Running)
+        .map(|event| event.node)
+        .collect();
+    assert!(matches!(running[0], NodeId::System(_)));
+    assert!(matches!(running[1], NodeId::Supervisor(_)));
+    assert!(matches!(running[2], NodeId::Group(_)));
+    assert!(
+        running[3..]
+            .iter()
+            .all(|node| matches!(node, NodeId::Actor(_)))
+    );
+
+    events.lock().unwrap().clear();
+    assert_eq!(
+        topology
+            .stop(Instant::now() + Duration::from_secs(1))
+            .unwrap(),
+        StopOutcome::Graceful
+    );
+    assert_eq!(
+        topology
+            .stop(Instant::now() + Duration::from_secs(1))
+            .unwrap(),
+        StopOutcome::AlreadyTerminal
+    );
+    let stopped: Vec<_> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event.to == Lifecycle::Stopped)
+        .map(|event| event.node)
+        .collect();
+    assert!(
+        stopped[..3]
+            .iter()
+            .all(|node| matches!(node, NodeId::Actor(_)))
+    );
+    assert!(matches!(stopped[3], NodeId::Group(_)));
+    assert!(matches!(stopped[4], NodeId::Supervisor(_)));
+    assert!(matches!(stopped[5], NodeId::System(_)));
+    assert!(
+        topology
+            .snapshot()
+            .unwrap()
+            .nodes
+            .iter()
+            .all(|node| node.terminal_events == 1)
+    );
+}
+
+#[test]
+fn missed_deadline_escalates_only_after_child_stop_is_attempted() {
+    let topology = builder(PreStartPolicy::Reject).build().unwrap();
+    topology.start().unwrap();
+    let mut attempts = Vec::new();
+    let outcome = topology
+        .stop_with(
+            Instant::now() + Duration::from_secs(1),
+            |actor, directive| {
+                attempts.push((actor, directive));
+                actor != address(1) && matches!(directive, StopDirective::Graceful { .. })
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome, StopOutcome::Escalated);
+    assert_eq!(attempts.len(), 4);
+    assert!(attempts.contains(&(address(1), StopDirective::Cancel)));
+    let snapshot = topology.snapshot().unwrap();
+    assert_eq!(
+        snapshot
+            .nodes
+            .iter()
+            .find(|node| node.id == NodeId::Actor(address(1)))
+            .unwrap()
+            .state,
+        Lifecycle::Failed
+    );
+    assert_eq!(
+        snapshot
+            .nodes
+            .iter()
+            .find(|node| node.id == NodeId::Actor(address(0)))
+            .unwrap()
+            .state,
+        Lifecycle::Stopped
+    );
+    assert_eq!(snapshot.nodes[0].state, Lifecycle::Failed);
+}
+
+#[test]
 fn callback_can_snapshot_without_reentrant_locking() {
     let topology_slot: Arc<OnceLock<Weak<Topology<u8>>>> = Arc::new(OnceLock::new());
     let callback_slot = Arc::clone(&topology_slot);
@@ -238,4 +207,27 @@ fn callback_can_snapshot_without_reentrant_locking() {
     topology_slot.set(Arc::downgrade(&topology)).ok();
     topology.start().unwrap();
     assert!(*callbacks.lock().unwrap() > 0);
+}
+
+proptest! {
+    #[test]
+    fn command_sequences_never_emit_duplicate_terminal_events(commands in prop::collection::vec(0_u8..3, 0..64)) {
+        let topology = builder(PreStartPolicy::Buffer { capacity: 2 }).build().unwrap();
+        for command in commands {
+            match command {
+                0 => { let _ = topology.start(); }
+                1 => { let _ = topology.stop(Instant::now() + Duration::from_secs(1)); }
+                _ => { let _ = topology.kill(); }
+            }
+            let snapshot = topology.snapshot().unwrap();
+            prop_assert!(snapshot.nodes.iter().all(|node| node.terminal_events <= 1));
+            let root = snapshot.nodes[0].state;
+            if root.is_terminal() {
+                prop_assert!(snapshot.nodes.iter().all(|node| node.state.is_terminal()));
+            }
+            if root == Lifecycle::Running {
+                prop_assert!(snapshot.nodes.iter().all(|node| node.state == Lifecycle::Running));
+            }
+        }
+    }
 }

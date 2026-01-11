@@ -3,7 +3,7 @@
 use crate::actor::ActorId;
 use crate::messaging::ActorAddress;
 use crossbeam_channel::{Sender, bounded};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -474,6 +474,164 @@ where
                 Ok((CommandEffect::Applied, events))
             })
             .map_err(|_| TransitionError::OwnerClosed)??;
+        self.emit(events);
+        Ok(effect)
+    }
+
+    /// Stops children before parents, escalating actors rejected by `stop_actor`.
+    pub fn stop_with<F>(
+        &self,
+        deadline: Instant,
+        mut stop_actor: F,
+    ) -> Result<StopOutcome, TransitionError>
+    where
+        F: FnMut(ActorAddress, StopDirective) -> bool,
+    {
+        let addresses = self
+            .owner
+            .call(|system| {
+                if system.state.is_terminal() {
+                    return Ok(None);
+                }
+                if system.state != Lifecycle::Running {
+                    return Err(TransitionError::Invalid {
+                        current: system.state,
+                        command: LifecycleCommand::Stop,
+                    });
+                }
+                Ok(Some(
+                    system
+                        .supervisors
+                        .iter()
+                        .rev()
+                        .flat_map(|supervisor| supervisor.groups.iter().rev())
+                        .flat_map(|group| group.actors.iter().rev())
+                        .map(|actor| actor.address)
+                        .collect::<Vec<_>>(),
+                ))
+            })
+            .map_err(|_| TransitionError::OwnerClosed)??;
+        let Some(addresses) = addresses else {
+            return Ok(StopOutcome::AlreadyTerminal);
+        };
+        let mut results = HashMap::with_capacity(addresses.len());
+        for address in addresses {
+            let graceful = Instant::now() < deadline
+                && stop_actor(address, StopDirective::Graceful { deadline });
+            if !graceful {
+                let _ = stop_actor(address, StopDirective::Cancel);
+            }
+            results.insert(address, graceful);
+        }
+        let (events, outcome) = self
+            .owner
+            .call(move |system| {
+                if system.state.is_terminal() {
+                    return Ok((Vec::new(), StopOutcome::AlreadyTerminal));
+                }
+                if system.state != Lifecycle::Running {
+                    return Err(TransitionError::Invalid {
+                        current: system.state,
+                        command: LifecycleCommand::Stop,
+                    });
+                }
+                let mut events = Vec::new();
+                let mut escalated = false;
+                for supervisor in system.supervisors.iter_mut().rev() {
+                    let mut supervisor_failed = false;
+                    for group in supervisor.groups.iter_mut().rev() {
+                        let mut group_failed = false;
+                        for actor in group.actors.iter_mut().rev() {
+                            transition_actor(actor, Lifecycle::Draining, &mut events);
+                            let graceful = results.get(&actor.address).copied().unwrap_or(false);
+                            transition_actor(
+                                actor,
+                                if graceful {
+                                    Lifecycle::Stopped
+                                } else {
+                                    Lifecycle::Failed
+                                },
+                                &mut events,
+                            );
+                            group_failed |= !graceful;
+                        }
+                        escalated |= group_failed;
+                        supervisor_failed |= group_failed;
+                        transition_group(group, Lifecycle::Draining, &mut events);
+                        transition_group(
+                            group,
+                            if group_failed {
+                                Lifecycle::Failed
+                            } else {
+                                Lifecycle::Stopped
+                            },
+                            &mut events,
+                        );
+                    }
+                    transition_supervisor(supervisor, Lifecycle::Draining, &mut events);
+                    transition_supervisor(
+                        supervisor,
+                        if supervisor_failed {
+                            Lifecycle::Failed
+                        } else {
+                            Lifecycle::Stopped
+                        },
+                        &mut events,
+                    );
+                }
+                transition_system(system, Lifecycle::Draining, &mut events);
+                transition_system(
+                    system,
+                    if escalated {
+                        Lifecycle::Failed
+                    } else {
+                        Lifecycle::Stopped
+                    },
+                    &mut events,
+                );
+                Ok((
+                    events,
+                    if escalated {
+                        StopOutcome::Escalated
+                    } else {
+                        StopOutcome::Graceful
+                    },
+                ))
+            })
+            .map_err(|_| TransitionError::OwnerClosed)??;
+        self.emit(events);
+        Ok(outcome)
+    }
+
+    /// Stops immediately-successful child processes before their parents.
+    pub fn stop(&self, deadline: Instant) -> Result<StopOutcome, TransitionError> {
+        self.stop_with(deadline, |_, directive| {
+            matches!(directive, StopDirective::Graceful { .. })
+        })
+    }
+
+    /// Forces every nonterminal node to `Failed`, children before parents.
+    pub fn kill(&self) -> Result<CommandEffect, TransitionError> {
+        let (effect, events) = self
+            .owner
+            .call(|system| {
+                if system.state.is_terminal() {
+                    return (CommandEffect::AlreadyApplied, Vec::new());
+                }
+                let mut events = Vec::new();
+                for supervisor in system.supervisors.iter_mut().rev() {
+                    for group in supervisor.groups.iter_mut().rev() {
+                        for actor in group.actors.iter_mut().rev() {
+                            transition_actor(actor, Lifecycle::Failed, &mut events);
+                        }
+                        transition_group(group, Lifecycle::Failed, &mut events);
+                    }
+                    transition_supervisor(supervisor, Lifecycle::Failed, &mut events);
+                }
+                transition_system(system, Lifecycle::Failed, &mut events);
+                (CommandEffect::Applied, events)
+            })
+            .map_err(|_| TransitionError::OwnerClosed)?;
         self.emit(events);
         Ok(effect)
     }

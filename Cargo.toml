@@ -13,6 +13,7 @@ edition = "2024"
 rust-version = "1.97.1"
 
 [workspace.dependencies]
+proptest = "1.7.0"
 loom = "0.7.2"
 crossbeam-channel = "0.5.15"
 crossbeam-deque = "0.8.6"
