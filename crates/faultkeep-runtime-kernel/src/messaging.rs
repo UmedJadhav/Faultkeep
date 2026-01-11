@@ -1,17 +1,22 @@
 //! Typed local message identities, envelopes, and admission outcomes.
 
 use crate::actor::ActorId;
-use crate::async_actor::{AsyncSendError, AsyncSendReceipt, Incarnation};
+use crate::async_actor::{
+    Actor, ActorContext, ActorFactory, AsyncActorConfig, AsyncActorJoinHandle,
+    AsyncActorSpawnError, AsyncSendError, AsyncSendReceipt, Incarnation, TryReceiveError,
+    spawn_async_actor,
+};
+use crate::executor::Executor;
+
 use std::any::Any;
-#[cfg(test)]
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
-#[cfg(test)]
+use std::future::Future;
 use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(test)]
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -167,33 +172,128 @@ impl DeadLetterView {
     }
 }
 
+/// Actor API that receives complete protocol envelopes.
+pub trait MessagingActor: Send + 'static {
+    /// Typed payload accepted by the actor.
+    type Message: Send + 'static;
+    /// Application failure returned by the actor.
+    type Error: Error + Send + Sync + 'static;
+    /// Actor execution future.
+    type Run: Future<Output = Result<(), Self::Error>> + Send + 'static;
+
+    /// Runs fresh actor state with its protocol-aware context.
+    fn run(self, context: MessagingContext<Self::Message>) -> Self::Run;
+}
+
+/// Protocol-aware actor context.
+pub struct MessagingContext<M> {
+    inner: ActorContext<Envelope<M>>,
+    sequence: Arc<AtomicU64>,
+    pending: Arc<PendingTable>,
+    dead_letters: Arc<DeadLetters>,
+}
+
+impl<M> MessagingContext<M> {
+    /// Returns this actor process address.
+    #[must_use]
+    pub fn address(&self) -> ActorAddress {
+        ActorAddress {
+            id: self.inner.id(),
+            incarnation: self.inner.incarnation(),
+        }
+    }
+
+    /// Returns a sending reference to this actor.
+    #[must_use]
+    pub fn actor_ref(&self) -> MessagingRef<M> {
+        MessagingRef::from_parts(
+            self.inner.actor_ref(),
+            Arc::clone(&self.sequence),
+            Arc::clone(&self.pending),
+            Arc::clone(&self.dead_letters),
+        )
+    }
+
+    /// Receives the next non-expired envelope.
+    pub async fn recv(&mut self) -> Option<Envelope<M>> {
+        loop {
+            let envelope = self.inner.recv().await?;
+            if envelope
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                self.dead_letters.record(DeadLetter {
+                    message_id: envelope.message_id,
+                    target: envelope.target,
+                    reason: DeadLetterReason::ExpiredBeforeDequeue,
+                });
+            } else {
+                return Some(envelope);
+            }
+        }
+    }
+
+    /// Attempts to receive the next non-expired envelope.
+    pub fn try_recv(&mut self) -> Result<Envelope<M>, TryReceiveError> {
+        loop {
+            let envelope = self.inner.try_recv()?;
+            if envelope
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                self.dead_letters.record(DeadLetter {
+                    message_id: envelope.message_id,
+                    target: envelope.target,
+                    reason: DeadLetterReason::ExpiredBeforeDequeue,
+                });
+            } else {
+                return Ok(envelope);
+            }
+        }
+    }
+
+    /// Completes one pending request. The first response wins.
+    pub fn respond<R>(&self, correlation: CorrelationId, response: R) -> Result<(), RespondError>
+    where
+        R: Send + 'static,
+    {
+        self.pending.respond(correlation, response)
+    }
+}
+
 /// Typed protocol sending handle.
 pub struct MessagingRef<M> {
     inner: crate::async_actor::AsyncActorRef<Envelope<M>>,
     sequence: Arc<AtomicU64>,
+    pending: Arc<PendingTable>,
     dead_letters: Arc<DeadLetters>,
 }
+
+/// Reference and join capability returned for one protocol-aware actor.
+pub type MessagingActorHandle<M, E> = (MessagingRef<M>, AsyncActorJoinHandle<E>);
 
 impl<M> Clone for MessagingRef<M> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
             sequence: Arc::clone(&self.sequence),
+            pending: Arc::clone(&self.pending),
             dead_letters: Arc::clone(&self.dead_letters),
         }
     }
 }
 
 impl<M> MessagingRef<M> {
-    #[cfg(test)]
     fn from_parts(
         inner: crate::async_actor::AsyncActorRef<Envelope<M>>,
         sequence: Arc<AtomicU64>,
+        pending: Arc<PendingTable>,
         dead_letters: Arc<DeadLetters>,
     ) -> Self {
         Self {
             inner,
             sequence,
+            pending,
             dead_letters,
         }
     }
@@ -263,6 +363,47 @@ impl<M> MessagingRef<M> {
         }
     }
 
+    /// Starts a bounded one-shot request.
+    pub fn ask<R>(&self, payload: M, deadline: Instant) -> Result<AskHandle<R>, AskError<M>>
+    where
+        R: Send + 'static,
+    {
+        let Some(correlation_value) = self.next_raw_id() else {
+            return Err(AskError::IdExhausted(payload));
+        };
+        let Some(message_value) = self.next_raw_id() else {
+            return Err(AskError::IdExhausted(payload));
+        };
+        let correlation = CorrelationId(correlation_value);
+        let message_id = MessageId(message_value);
+        let receiver = match self.pending.insert(correlation, deadline) {
+            Ok(receiver) => receiver,
+            Err(PendingInsertError::Full) => return Err(AskError::PendingFull(payload)),
+            Err(PendingInsertError::Closed) => return Err(AskError::ResponderClosed(payload)),
+        };
+        let envelope = Envelope {
+            message_id,
+            sender: None,
+            target: self.address(),
+            deadline: Some(deadline),
+            payload,
+            trace: TraceContext::default(),
+            kind: EnvelopeKind::Ask(correlation),
+        };
+        if let Err(error) = self.tell_envelope(envelope) {
+            self.pending.remove(correlation);
+            return Err(AskError::Send(error));
+        }
+        Ok(AskHandle {
+            correlation,
+            deadline,
+            receiver,
+            pending: Arc::clone(&self.pending),
+            completed: false,
+            marker: PhantomData,
+        })
+    }
+
     fn next_raw_id(&self) -> Option<u64> {
         self.sequence
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -281,6 +422,76 @@ impl<M> MessagingRef<M> {
             target: envelope.target,
             reason,
         });
+    }
+}
+
+/// Spawns a protocol-aware actor using a fresh-state factory.
+pub fn spawn_messaging_actor<A, F>(
+    executor: &Executor,
+    id: ActorId,
+    incarnation: Incarnation,
+    config: AsyncActorConfig,
+    mut factory: F,
+) -> Result<MessagingActorHandle<A::Message, A::Error>, AsyncActorSpawnError>
+where
+    A: MessagingActor,
+    F: ActorFactory<A>,
+{
+    let pending = Arc::new(PendingTable::new(config.mailbox_capacity));
+    let sequence = Arc::new(AtomicU64::new(1));
+    let dead_letters = Arc::new(DeadLetters {
+        capacity: config.mailbox_capacity,
+        records: Mutex::new(VecDeque::with_capacity(config.mailbox_capacity)),
+    });
+    let adapter_pending = Arc::clone(&pending);
+    let adapter_sequence = Arc::clone(&sequence);
+    let adapter_dead_letters = Arc::clone(&dead_letters);
+    let (actor_ref, join) =
+        spawn_async_actor(executor, id, incarnation, config, move || Adapter {
+            actor: factory.create(),
+            sequence: Arc::clone(&adapter_sequence),
+            pending: Arc::clone(&adapter_pending),
+            dead_letters: Arc::clone(&adapter_dead_letters),
+        })?;
+    Ok((
+        MessagingRef::from_parts(actor_ref, sequence, pending, dead_letters),
+        join,
+    ))
+}
+
+struct Adapter<A> {
+    actor: A,
+    sequence: Arc<AtomicU64>,
+    pending: Arc<PendingTable>,
+    dead_letters: Arc<DeadLetters>,
+}
+
+impl<A> Actor for Adapter<A>
+where
+    A: MessagingActor,
+{
+    type Message = Envelope<A::Message>;
+    type Error = A::Error;
+    type Run = Pin<Box<dyn Future<Output = Result<(), A::Error>> + Send>>;
+    fn run(self, context: ActorContext<Self::Message>) -> Self::Run {
+        Box::pin(async move {
+            let _close = ClosePending(Arc::clone(&self.pending));
+            self.actor
+                .run(MessagingContext {
+                    inner: context,
+                    sequence: self.sequence,
+                    pending: self.pending,
+                    dead_letters: self.dead_letters,
+                })
+                .await
+        })
+    }
+}
+
+struct ClosePending(Arc<PendingTable>);
+impl Drop for ClosePending {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -327,23 +538,19 @@ impl DynamicEnvelope {
     }
 }
 
-#[cfg(test)]
 struct PendingTable {
     capacity: usize,
     state: Mutex<PendingState>,
 }
-#[cfg(test)]
 struct PendingState {
     closed: bool,
     entries: HashMap<CorrelationId, PendingEntry>,
 }
-#[cfg(test)]
 struct PendingEntry {
     sender: mpsc::SyncSender<Box<dyn Any + Send>>,
     deadline: Instant,
 }
 
-#[cfg(test)]
 impl PendingTable {
     fn new(capacity: usize) -> Self {
         Self {
@@ -401,14 +608,12 @@ impl PendingTable {
     }
 }
 
-#[cfg(test)]
 enum PendingInsertError {
     Full,
     Closed,
 }
 
 /// One-shot typed response waiter.
-#[cfg(test)]
 pub struct AskHandle<R> {
     correlation: CorrelationId,
     deadline: Instant,
@@ -418,7 +623,6 @@ pub struct AskHandle<R> {
     marker: PhantomData<R>,
 }
 
-#[cfg(test)]
 impl<R> AskHandle<R>
 where
     R: Send + 'static,
@@ -446,13 +650,25 @@ where
     }
 }
 
-#[cfg(test)]
 impl<R> Drop for AskHandle<R> {
     fn drop(&mut self) {
         if !self.completed {
             self.pending.remove(self.correlation);
         }
     }
+}
+
+/// Ask construction or admission failure preserving the request payload.
+#[derive(Debug)]
+pub enum AskError<M> {
+    /// Correlation or message identifiers were exhausted.
+    IdExhausted(M),
+    /// The bounded pending-request table was full.
+    PendingFull(M),
+    /// The responder was already closed.
+    ResponderClosed(M),
+    /// Envelope admission failed.
+    Send(TellError<M>),
 }
 
 /// Failure to complete an ask operation.
@@ -477,6 +693,12 @@ pub enum RespondError {
     ReceiverDropped,
 }
 
+impl<M> fmt::Display for AskError<M> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("request was not enqueued")
+    }
+}
+impl<M: fmt::Debug> Error for AskError<M> {}
 impl fmt::Display for AskWaitError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{self:?}")
@@ -653,6 +875,7 @@ mod admission_tests {
         let sender = MessagingRef::from_parts(
             inner,
             Arc::new(AtomicU64::new(1)),
+            Arc::new(PendingTable::new(1)),
             Arc::new(DeadLetters {
                 capacity: 2,
                 records: Mutex::new(VecDeque::new()),
