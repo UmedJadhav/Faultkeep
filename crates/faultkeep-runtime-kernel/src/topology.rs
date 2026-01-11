@@ -2,8 +2,11 @@
 
 use crate::actor::ActorId;
 use crate::messaging::ActorAddress;
+use crossbeam_channel::{Sender, bounded};
+use std::collections::{HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 macro_rules! topology_id {
@@ -174,6 +177,333 @@ pub enum StopDirective {
     Cancel,
 }
 
+/// Builder used to define the complete topology before startup.
+pub struct TopologyBuilder<M> {
+    system: SystemNode<M>,
+    supervisors: HashSet<SupervisorId>,
+    groups: HashSet<GroupId>,
+    actors: HashSet<ActorId>,
+}
+
+impl<M> TopologyBuilder<M> {
+    /// Creates a topology builder with its immutable pre-start policy.
+    pub fn new(system_id: SystemId, policy: PreStartPolicy) -> Result<Self, TopologyBuildError> {
+        if matches!(policy, PreStartPolicy::Buffer { capacity: 0 }) {
+            return Err(TopologyBuildError::ZeroPreStartCapacity);
+        }
+        Ok(Self {
+            system: SystemNode {
+                id: system_id,
+                state: Lifecycle::Defined,
+                terminal_events: 0,
+                supervisors: Vec::new(),
+            },
+            supervisors: HashSet::new(),
+            groups: HashSet::new(),
+            actors: HashSet::new(),
+        })
+    }
+
+    /// Adds a supervisor owned by the system.
+    pub fn add_supervisor(&mut self, id: SupervisorId) -> Result<(), TopologyBuildError> {
+        if !self.supervisors.insert(id) {
+            return Err(TopologyBuildError::DuplicateSupervisor(id));
+        }
+        self.system.supervisors.push(SupervisorNode {
+            id,
+            state: Lifecycle::Defined,
+            terminal_events: 0,
+            groups: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Adds a group and creates exactly `redundancy` actor processes with `factory`.
+    pub fn add_group<F>(
+        &mut self,
+        supervisor: SupervisorId,
+        id: GroupId,
+        redundancy: usize,
+        factory: F,
+    ) -> Result<(), TopologyBuildError>
+    where
+        F: FnMut(usize) -> ActorAddress,
+    {
+        self.add_group_with_policy(
+            supervisor,
+            id,
+            redundancy,
+            GroupRestartPolicy::default(),
+            factory,
+        )
+    }
+
+    /// Adds a group with an explicit, introspectable restart policy.
+    pub fn add_group_with_policy<F>(
+        &mut self,
+        supervisor: SupervisorId,
+        id: GroupId,
+        redundancy: usize,
+        policy: GroupRestartPolicy,
+        mut factory: F,
+    ) -> Result<(), TopologyBuildError>
+    where
+        F: FnMut(usize) -> ActorAddress,
+    {
+        if redundancy == 0 {
+            return Err(TopologyBuildError::ZeroRedundancy);
+        }
+        if self.groups.contains(&id) {
+            return Err(TopologyBuildError::DuplicateGroup(id));
+        }
+        let parent_index = self
+            .system
+            .supervisors
+            .iter()
+            .position(|node| node.id == supervisor)
+            .ok_or(TopologyBuildError::UnknownSupervisor(supervisor))?;
+        let mut actors = Vec::with_capacity(redundancy);
+        let mut new_ids = HashSet::with_capacity(redundancy);
+        for index in 0..redundancy {
+            let address = factory(index);
+            if self.actors.contains(&address.id) || !new_ids.insert(address.id) {
+                return Err(TopologyBuildError::DuplicateActor(address.id));
+            }
+            actors.push(ActorNode {
+                address,
+                state: Lifecycle::Defined,
+                terminal_events: 0,
+                prestart: VecDeque::new(),
+            });
+        }
+        self.groups.insert(id);
+        self.actors.extend(new_ids);
+        self.system.supervisors[parent_index]
+            .groups
+            .push(GroupNode {
+                id,
+                policy,
+                state: Lifecycle::Defined,
+                terminal_events: 0,
+                actors,
+            });
+        Ok(())
+    }
+
+    /// Freezes the definition into a serialized lifecycle owner.
+    pub fn build(self) -> Result<Topology<M>, TopologyBuildError>
+    where
+        M: Send + 'static,
+    {
+        Ok(Topology {
+            owner: OwnerTask::start(self.system)?,
+        })
+    }
+}
+
+struct SystemNode<M> {
+    id: SystemId,
+    state: Lifecycle,
+    terminal_events: u8,
+    supervisors: Vec<SupervisorNode<M>>,
+}
+struct SupervisorNode<M> {
+    id: SupervisorId,
+    state: Lifecycle,
+    terminal_events: u8,
+    groups: Vec<GroupNode<M>>,
+}
+struct GroupNode<M> {
+    id: GroupId,
+    policy: GroupRestartPolicy,
+    state: Lifecycle,
+    terminal_events: u8,
+    actors: Vec<ActorNode<M>>,
+}
+struct ActorNode<M> {
+    address: ActorAddress,
+    state: Lifecycle,
+    terminal_events: u8,
+    prestart: VecDeque<M>,
+}
+
+type OwnerCommand<M> = Box<dyn FnOnce(&mut SystemNode<M>) + Send + 'static>;
+
+struct OwnerTask<M> {
+    sender: Option<Sender<OwnerCommand<M>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl<M> OwnerTask<M>
+where
+    M: Send + 'static,
+{
+    fn start(mut state: SystemNode<M>) -> Result<Self, TopologyBuildError> {
+        let (sender, receiver) = bounded::<OwnerCommand<M>>(64);
+        let worker = thread::Builder::new()
+            .name("faultkeep-topology".to_owned())
+            .spawn(move || {
+                while let Ok(command) = receiver.recv() {
+                    command(&mut state);
+                }
+            })
+            .map_err(|_| TopologyBuildError::OwnerUnavailable)?;
+        Ok(Self {
+            sender: Some(sender),
+            worker: Some(worker),
+        })
+    }
+
+    fn call<R, F>(&self, operation: F) -> Result<R, OwnerTaskError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut SystemNode<M>) -> R + Send + 'static,
+    {
+        let (response_sender, response_receiver) = bounded(1);
+        let command = Box::new(move |state: &mut SystemNode<M>| {
+            let result = operation(state);
+            let _ = response_sender.send(result);
+        });
+        self.sender
+            .as_ref()
+            .ok_or(OwnerTaskError)?
+            .send(command)
+            .map_err(|_| OwnerTaskError)?;
+        response_receiver.recv().map_err(|_| OwnerTaskError)
+    }
+}
+
+impl<M> Drop for OwnerTask<M> {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OwnerTaskError;
+
+/// Serialized owner of a complete actor topology.
+pub struct Topology<M> {
+    owner: OwnerTask<M>,
+}
+
+impl<M> Topology<M>
+where
+    M: Send + 'static,
+{
+    /// Returns one atomic, fully consistent topology snapshot.
+    pub fn snapshot(&self) -> Result<TopologySnapshot, TransitionError> {
+        self.owner
+            .call(|system| {
+                let mut nodes = Vec::new();
+                nodes.push(snapshot_node(
+                    NodeId::System(system.id),
+                    system.state,
+                    system.terminal_events,
+                    0,
+                    None,
+                ));
+                for supervisor in &system.supervisors {
+                    nodes.push(snapshot_node(
+                        NodeId::Supervisor(supervisor.id),
+                        supervisor.state,
+                        supervisor.terminal_events,
+                        0,
+                        None,
+                    ));
+                    for group in &supervisor.groups {
+                        nodes.push(snapshot_node(
+                            NodeId::Group(group.id),
+                            group.state,
+                            group.terminal_events,
+                            0,
+                            Some(group.policy),
+                        ));
+                        for actor in &group.actors {
+                            nodes.push(snapshot_node(
+                                NodeId::Actor(actor.address),
+                                actor.state,
+                                actor.terminal_events,
+                                actor.prestart.len(),
+                                None,
+                            ));
+                        }
+                    }
+                }
+                TopologySnapshot { nodes }
+            })
+            .map_err(|_| TransitionError::OwnerClosed)
+    }
+}
+
+/// Atomic topology view.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TopologySnapshot {
+    /// Parent-before-child node list.
+    pub nodes: Vec<NodeSnapshot>,
+}
+
+/// State of one topology node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NodeSnapshot {
+    /// Node identity.
+    pub id: NodeId,
+    /// Current lifecycle state.
+    pub state: Lifecycle,
+    /// Number of emitted terminal transitions.
+    pub terminal_events: u8,
+    /// Buffered pre-start messages for actor nodes.
+    pub prestart_messages: usize,
+    /// Group restart behavior for group nodes.
+    pub restart_policy: Option<GroupRestartPolicy>,
+}
+
+fn snapshot_node(
+    id: NodeId,
+    state: Lifecycle,
+    terminal_events: u8,
+    prestart_messages: usize,
+    restart_policy: Option<GroupRestartPolicy>,
+) -> NodeSnapshot {
+    NodeSnapshot {
+        id,
+        state,
+        terminal_events,
+        prestart_messages,
+        restart_policy,
+    }
+}
+
+/// Lifecycle command used in typed transition errors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LifecycleCommand {
+    /// Start the ownership tree.
+    Start,
+    /// Gracefully stop the tree.
+    Stop,
+    /// Drain buffered pre-start messages.
+    TakePreStart,
+}
+
+/// Invalid lifecycle command error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransitionError {
+    /// Command is not legal from the current state.
+    Invalid {
+        /// Current root lifecycle state.
+        current: Lifecycle,
+        /// Rejected command.
+        command: LifecycleCommand,
+    },
+    /// No actor with the exact identity and incarnation exists.
+    UnknownActor(ActorAddress),
+    /// The serialized owner task is no longer available.
+    OwnerClosed,
+}
+
 /// Topology definition error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TopologyBuildError {
@@ -205,3 +535,9 @@ impl fmt::Display for TopologyBuildError {
     }
 }
 impl Error for TopologyBuildError {}
+impl fmt::Display for TransitionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+impl Error for TransitionError {}

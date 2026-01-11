@@ -4,8 +4,8 @@ use faultkeep_runtime_kernel::actor::ActorId;
 use faultkeep_runtime_kernel::async_actor::Incarnation;
 use faultkeep_runtime_kernel::messaging::ActorAddress;
 use faultkeep_runtime_kernel::topology::{
-    GroupId, GroupRestartPolicy, Lifecycle, NodeId, QueuedMessagePolicy, RestartStrategy,
-    StateRecovery, SupervisorId, SystemId, TopologyBuildError,
+    GroupId, GroupRestartPolicy, Lifecycle, NodeId, PreStartPolicy, QueuedMessagePolicy,
+    RestartStrategy, StateRecovery, SupervisorId, SystemId, TopologyBuildError, TopologyBuilder,
 };
 
 #[test]
@@ -58,4 +58,92 @@ fn actor_node_identity_includes_its_incarnation() {
         ..first
     };
     assert_ne!(NodeId::Actor(first), NodeId::Actor(replacement));
+}
+
+fn address(index: usize) -> ActorAddress {
+    ActorAddress {
+        id: ActorId::new(u64::try_from(index + 1).unwrap()).unwrap(),
+        incarnation: Incarnation::new(1).unwrap(),
+    }
+}
+
+#[test]
+fn builder_rejects_invalid_structure_without_reserving_failed_group_ids() {
+    let system = SystemId::new(1).unwrap();
+    assert!(matches!(
+        TopologyBuilder::<u8>::new(system, PreStartPolicy::Buffer { capacity: 0 }),
+        Err(TopologyBuildError::ZeroPreStartCapacity)
+    ));
+    let mut builder = TopologyBuilder::<u8>::new(system, PreStartPolicy::Reject).unwrap();
+    let supervisor = SupervisorId::new(1).unwrap();
+    let group = GroupId::new(1).unwrap();
+    assert_eq!(
+        builder.add_group(supervisor, group, 1, address),
+        Err(TopologyBuildError::UnknownSupervisor(supervisor))
+    );
+    builder.add_supervisor(supervisor).unwrap();
+    assert_eq!(
+        builder.add_supervisor(supervisor),
+        Err(TopologyBuildError::DuplicateSupervisor(supervisor))
+    );
+    assert_eq!(
+        builder.add_group(supervisor, group, 0, address),
+        Err(TopologyBuildError::ZeroRedundancy)
+    );
+    assert_eq!(
+        builder.add_group(supervisor, group, 2, |_| address(0)),
+        Err(TopologyBuildError::DuplicateActor(address(0).id))
+    );
+    builder.add_group(supervisor, group, 2, address).unwrap();
+    assert_eq!(
+        builder.add_group(supervisor, group, 1, |_| address(9)),
+        Err(TopologyBuildError::DuplicateGroup(group))
+    );
+    assert_eq!(
+        builder.add_group(supervisor, GroupId::new(2).unwrap(), 1, |_| ActorAddress {
+            incarnation: Incarnation::new(2).unwrap(),
+            ..address(0)
+        }),
+        Err(TopologyBuildError::DuplicateActor(address(0).id))
+    );
+    let topology = builder.build().unwrap();
+    let snapshot = topology.snapshot().unwrap();
+    assert_eq!(snapshot.nodes.len(), 5);
+    assert_eq!(snapshot.nodes[0].id, NodeId::System(system));
+    assert_eq!(snapshot.nodes[1].id, NodeId::Supervisor(supervisor));
+    assert_eq!(snapshot.nodes[2].id, NodeId::Group(group));
+    assert_eq!(snapshot.nodes[3].id, NodeId::Actor(address(0)));
+    assert_eq!(snapshot.nodes[4].id, NodeId::Actor(address(1)));
+    assert!(
+        snapshot
+            .nodes
+            .iter()
+            .all(|node| node.state == Lifecycle::Defined
+                && node.terminal_events == 0
+                && node.prestart_messages == 0)
+    );
+    assert_eq!(topology.snapshot().unwrap(), snapshot);
+}
+
+#[test]
+fn snapshot_exposes_group_restart_policy() {
+    let mut builder: TopologyBuilder<u8> =
+        TopologyBuilder::new(SystemId::new(1).unwrap(), PreStartPolicy::Reject).unwrap();
+    let supervisor = SupervisorId::new(1).unwrap();
+    let expected = GroupRestartPolicy {
+        strategy: RestartStrategy::OneForAll,
+        state: StateRecovery::Checkpoint,
+        queued_messages: QueuedMessagePolicy::Preserve,
+    };
+    builder.add_supervisor(supervisor).unwrap();
+    builder
+        .add_group_with_policy(supervisor, GroupId::new(1).unwrap(), 2, expected, address)
+        .unwrap();
+    let snapshot = builder.build().unwrap().snapshot().unwrap();
+    let group = snapshot
+        .nodes
+        .iter()
+        .find(|node| matches!(node.id, NodeId::Group(_)))
+        .unwrap();
+    assert_eq!(group.restart_policy, Some(expected));
 }
