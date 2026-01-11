@@ -8,6 +8,7 @@ pub mod group_restart;
 pub mod messaging;
 pub mod multi_executor;
 pub mod placement;
+pub mod supervision;
 pub mod timer;
 pub mod topology;
 pub mod work_stealing;
