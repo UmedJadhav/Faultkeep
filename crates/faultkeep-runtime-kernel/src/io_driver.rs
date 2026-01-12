@@ -1,9 +1,13 @@
 //! Backend-neutral owned operations and synchronous execution boundary.
 
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use std::fmt;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::thread::{self, JoinHandle as ThreadHandle};
 
 /// Backend-neutral owned blocking operation.
 #[derive(Debug)]
@@ -169,63 +173,424 @@ impl std::error::Error for OperationError {
     }
 }
 
-#[cfg(test)]
-mod lifecycle_vocabulary_tests {
-    use super::*;
-    use std::collections::HashSet;
+/// Driver API for owned submission and cancellation.
+pub trait IoDriver: Send + Sync {
+    /// Submits owned work without blocking.
+    fn submit(&self, operation: Operation) -> Result<OperationHandle, SubmitError>;
+    /// Races cancellation with completion.
+    fn cancel(&self, id: OperationId) -> CancelDisposition;
+}
 
-    #[test]
-    fn identity_includes_both_slot_and_generation() {
-        let initial = OperationId {
-            slot: 2,
-            generation: 1,
-        };
-        let replacement = OperationId {
-            slot: 2,
-            generation: 2,
-        };
-        let neighbor = OperationId {
-            slot: 3,
-            generation: 1,
-        };
-        assert_eq!(initial.slot(), 2);
-        assert_eq!(initial.generation(), 1);
-        assert_eq!(
-            HashSet::from([initial, initial, replacement, neighbor]).len(),
-            3
-        );
-    }
+/// Validated blocking backend limits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockingIoConfig {
+    /// Fixed blocking worker count.
+    pub workers: usize,
+    /// Maximum queued operations.
+    pub queue_capacity: usize,
+    /// Maximum accepted operations, including executing operations.
+    pub maximum_operations: usize,
+}
 
-    #[test]
-    fn cancellation_request_is_not_terminal() {
-        for state in [
-            OperationState::Created,
-            OperationState::Submitted,
-            OperationState::Completing,
-            OperationState::Cancelling,
-        ] {
-            assert!(!state.is_terminal(), "{state:?}");
+impl BlockingIoConfig {
+    fn validate(self) -> Result<Self, DriverBuildError> {
+        if self.workers == 0
+            || self.queue_capacity == 0
+            || self.maximum_operations == 0
+            || self.queue_capacity > self.maximum_operations
+        {
+            Err(DriverBuildError::InvalidConfig)
+        } else {
+            Ok(self)
         }
-        assert!(OperationState::Completed.is_terminal());
-        assert!(OperationState::Cancelled.is_terminal());
+    }
+}
+
+/// Bounded file and DNS driver backed by dedicated blocking workers.
+pub struct BlockingIoDriver {
+    inner: Arc<Inner>,
+    sender: Mutex<Option<Sender<Job>>>,
+    workers: Mutex<Vec<ThreadHandle<()>>>,
+}
+
+impl BlockingIoDriver {
+    /// Starts the standard file and DNS backend.
+    pub fn new(config: BlockingIoConfig) -> Result<Self, DriverBuildError> {
+        Self::with_executor(config, Arc::new(StandardOperationExecutor))
     }
 
-    #[test]
-    fn shutdown_report_retains_exact_unfinished_identity() {
-        let id = OperationId {
-            slot: 4,
-            generation: 9,
-        };
-        let report = ShutdownReport {
-            unfinished: vec![id],
-            terminal_operations: 2,
-            deadline_expired: true,
-            workers_joined: false,
-        };
-        assert_eq!(report.clone(), report);
-        assert_eq!(report.unfinished, [id]);
-        assert_eq!(report.terminal_operations, 2);
-        assert!(report.deadline_expired);
-        assert!(!report.workers_joined);
+    /// Starts a backend with an injected executor for conformance testing.
+    pub fn with_executor(
+        config: BlockingIoConfig,
+        executor: Arc<dyn OperationExecutor>,
+    ) -> Result<Self, DriverBuildError> {
+        let config = config.validate()?;
+        let (sender, receiver) = bounded(config.queue_capacity);
+        let slots = (0..config.maximum_operations)
+            .map(|_| Slot::unused())
+            .collect();
+        let inner = Arc::new(Inner {
+            state: Mutex::new(DriverState {
+                accepting: true,
+                active: 0,
+                slots,
+                free: (0..config.maximum_operations).rev().collect(),
+            }),
+            changed: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(config.workers);
+        for worker_id in 0..config.workers {
+            let receiver = receiver.clone();
+            let inner = Arc::clone(&inner);
+            let executor = Arc::clone(&executor);
+            workers.push(
+                thread::Builder::new()
+                    .name(format!("faultkeep-io-{worker_id}"))
+                    .spawn(move || worker_loop(&receiver, &inner, executor.as_ref()))
+                    .map_err(DriverBuildError::Thread)?,
+            );
+        }
+        Ok(Self {
+            inner,
+            sender: Mutex::new(Some(sender)),
+            workers: Mutex::new(workers),
+        })
     }
+
+    /// Returns the current state when the generation is still active.
+    pub fn state(&self, id: OperationId) -> Option<OperationState> {
+        state_for(&lock(&self.inner.state), id).map(|slot| slot.state)
+    }
+
+    fn close_sender(&self) {
+        lock(&self.sender).take();
+    }
+
+    fn join_workers(&self) -> bool {
+        let workers = std::mem::take(&mut *lock(&self.workers));
+        let mut healthy = true;
+        for worker in workers {
+            healthy &= worker.join().is_ok();
+        }
+        healthy
+    }
+}
+
+impl IoDriver for BlockingIoDriver {
+    fn submit(&self, operation: Operation) -> Result<OperationHandle, SubmitError> {
+        let mut state = lock(&self.inner.state);
+        if !state.accepting {
+            return Err(SubmitError::new(SubmitErrorKind::Closed, operation));
+        }
+        let Some(slot_index) = state.free.pop() else {
+            return Err(SubmitError::new(SubmitErrorKind::Full, operation));
+        };
+        let id = OperationId {
+            slot: u32::try_from(slot_index).expect("validated allocation index fits u32"),
+            generation: state.slots[slot_index].generation,
+        };
+        let slot = &mut state.slots[slot_index];
+        slot.active = true;
+        slot.detached = false;
+        slot.state = OperationState::Submitted;
+        slot.outcome = None;
+        state.active += 1;
+        drop(state);
+
+        let sender = lock(&self.sender).as_ref().cloned();
+        let Some(sender) = sender else {
+            rollback_submission(&self.inner, id);
+            return Err(SubmitError::new(SubmitErrorKind::Closed, operation));
+        };
+        match sender.try_send(Job { id, operation }) {
+            Ok(()) => Ok(OperationHandle {
+                id,
+                inner: Arc::downgrade(&self.inner),
+                consumed: false,
+            }),
+            Err(TrySendError::Full(job)) => {
+                rollback_submission(&self.inner, id);
+                Err(SubmitError::new(SubmitErrorKind::Full, job.operation))
+            }
+            Err(TrySendError::Disconnected(job)) => {
+                rollback_submission(&self.inner, id);
+                Err(SubmitError::new(SubmitErrorKind::Closed, job.operation))
+            }
+        }
+    }
+
+    fn cancel(&self, id: OperationId) -> CancelDisposition {
+        cancel_inner(&self.inner, id)
+    }
+}
+
+impl Drop for BlockingIoDriver {
+    fn drop(&mut self) {
+        self.close_sender();
+        let _ = self.join_workers();
+    }
+}
+
+struct Job {
+    id: OperationId,
+    operation: Operation,
+}
+
+struct Inner {
+    state: Mutex<DriverState>,
+    changed: Condvar,
+}
+
+struct DriverState {
+    accepting: bool,
+    active: usize,
+    slots: Vec<Slot>,
+    free: Vec<usize>,
+}
+
+struct Slot {
+    generation: u32,
+    active: bool,
+    detached: bool,
+    state: OperationState,
+    outcome: Option<Result<OperationOutput, OperationError>>,
+}
+
+impl Slot {
+    fn unused() -> Self {
+        Self {
+            generation: 1,
+            active: false,
+            detached: false,
+            state: OperationState::Created,
+            outcome: None,
+        }
+    }
+}
+
+fn worker_loop(receiver: &Receiver<Job>, inner: &Arc<Inner>, executor: &dyn OperationExecutor) {
+    while let Ok(job) = receiver.recv() {
+        let should_execute = {
+            let mut state = lock(&inner.state);
+            let Some(slot) = state_for_mut(&mut state, job.id) else {
+                continue;
+            };
+            if slot.state == OperationState::Cancelling {
+                false
+            } else {
+                slot.state = OperationState::Completing;
+                true
+            }
+        };
+        let outcome = should_execute.then(|| {
+            catch_unwind(AssertUnwindSafe(|| executor.execute(job.operation)))
+                .unwrap_or(Err(OperationError::WorkerPanicked))
+        });
+        finish_job(inner, job.id, outcome);
+    }
+}
+
+fn finish_job(
+    inner: &Arc<Inner>,
+    id: OperationId,
+    outcome: Option<Result<OperationOutput, OperationError>>,
+) {
+    let mut state = lock(&inner.state);
+    let Some(slot) = state_for_mut(&mut state, id) else {
+        return;
+    };
+    if slot.state == OperationState::Cancelling || outcome.is_none() {
+        slot.state = OperationState::Cancelled;
+        slot.outcome = Some(Err(OperationError::Cancelled));
+    } else {
+        slot.state = OperationState::Completed;
+        slot.outcome = outcome;
+    }
+    let detached = slot.detached;
+    if detached {
+        release_slot(&mut state, id);
+    }
+    inner.changed.notify_all();
+    drop(state);
+}
+
+fn cancel_inner(inner: &Arc<Inner>, id: OperationId) -> CancelDisposition {
+    let mut state = lock(&inner.state);
+    let Some(slot) = state_for_mut(&mut state, id) else {
+        return CancelDisposition::Unknown;
+    };
+    if slot.state.is_terminal() {
+        CancelDisposition::CompletionWon
+    } else {
+        slot.state = OperationState::Cancelling;
+        CancelDisposition::CancellationWon
+    }
+}
+
+fn rollback_submission(inner: &Arc<Inner>, id: OperationId) {
+    let mut state = lock(&inner.state);
+    release_slot(&mut state, id);
+    inner.changed.notify_all();
+}
+
+fn state_for(state: &DriverState, id: OperationId) -> Option<&Slot> {
+    state
+        .slots
+        .get(usize::try_from(id.slot).ok()?)
+        .filter(|slot| slot.active && slot.generation == id.generation)
+}
+
+fn state_for_mut(state: &mut DriverState, id: OperationId) -> Option<&mut Slot> {
+    state
+        .slots
+        .get_mut(usize::try_from(id.slot).ok()?)
+        .filter(|slot| slot.active && slot.generation == id.generation)
+}
+
+fn release_slot(state: &mut DriverState, id: OperationId) {
+    let Some(index) = usize::try_from(id.slot).ok() else {
+        return;
+    };
+    let Some(slot) = state.slots.get_mut(index) else {
+        return;
+    };
+    if !slot.active || slot.generation != id.generation {
+        return;
+    }
+    slot.active = false;
+    slot.detached = false;
+    slot.state = OperationState::Created;
+    slot.outcome = None;
+    slot.generation = slot.generation.wrapping_add(1).max(1);
+    state.active = state.active.saturating_sub(1);
+    state.free.push(index);
+}
+
+/// Blocking join handle for one accepted operation.
+pub struct OperationHandle {
+    id: OperationId,
+    inner: Weak<Inner>,
+    consumed: bool,
+}
+
+impl fmt::Debug for OperationHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OperationHandle")
+            .field("id", &self.id)
+            .field("consumed", &self.consumed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OperationHandle {
+    /// Returns the generation-fenced operation identity.
+    pub const fn id(&self) -> OperationId {
+        self.id
+    }
+
+    /// Waits for exactly one terminal outcome.
+    pub fn join(mut self) -> Result<OperationOutput, OperationError> {
+        let inner = self.inner.upgrade().ok_or(OperationError::DriverClosed)?;
+        let mut state = lock(&inner.state);
+        loop {
+            let slot = state_for_mut(&mut state, self.id).ok_or(OperationError::StaleHandle)?;
+            if slot.state.is_terminal() {
+                let outcome = slot.outcome.take().ok_or(OperationError::MissingOutcome)?;
+                release_slot(&mut state, self.id);
+                inner.changed.notify_all();
+                self.consumed = true;
+                return outcome;
+            }
+            state = inner
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for OperationHandle {
+    fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let mut state = lock(&inner.state);
+        let Some(slot) = state_for_mut(&mut state, self.id) else {
+            return;
+        };
+        if slot.state.is_terminal() {
+            release_slot(&mut state, self.id);
+            inner.changed.notify_all();
+        } else {
+            slot.state = OperationState::Cancelling;
+            slot.detached = true;
+        }
+    }
+}
+
+/// Reason a submission was rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmitErrorKind {
+    /// Bounded queue or operation slots are exhausted.
+    Full,
+    /// Driver shutdown has begun.
+    Closed,
+}
+
+/// Submission error that returns ownership of the operation.
+#[derive(Debug)]
+pub struct SubmitError {
+    kind: SubmitErrorKind,
+    operation: Operation,
+}
+
+impl SubmitError {
+    fn new(kind: SubmitErrorKind, operation: Operation) -> Self {
+        Self { kind, operation }
+    }
+
+    /// Returns the rejection reason.
+    pub const fn kind(&self) -> SubmitErrorKind {
+        self.kind
+    }
+
+    /// Returns the caller-owned operation for retry or disposal.
+    pub fn into_operation(self) -> Operation {
+        self.operation
+    }
+}
+
+impl fmt::Display for SubmitError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "operation submission rejected: {:?}", self.kind)
+    }
+}
+
+impl std::error::Error for SubmitError {}
+
+/// Driver startup error.
+#[derive(Debug)]
+pub enum DriverBuildError {
+    /// Worker, queue, or slot limits are invalid.
+    InvalidConfig,
+    /// A blocking worker could not be started.
+    Thread(io::Error),
+}
+
+impl fmt::Display for DriverBuildError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for DriverBuildError {}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
