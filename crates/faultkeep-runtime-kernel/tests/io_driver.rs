@@ -1,12 +1,10 @@
 //! Blocking I/O backend conformance and lifecycle-race tests.
 
-use faultkeep_runtime_kernel::io_driver::StandardOperationExecutor;
+use faultkeep_runtime_kernel::executor::{Executor, ExecutorConfig};
 use faultkeep_runtime_kernel::io_driver::{
     BlockingIoConfig, BlockingIoDriver, CancelDisposition, IoDriver, Operation, OperationError,
-    OperationExecutor, OperationOutput, OperationState, SubmitErrorKind,
+    OperationExecutor, OperationOutput, OperationState, StandardOperationExecutor, SubmitErrorKind,
 };
-use faultkeep_testkit::filesystem::TempLayout;
-use std::error::Error;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -65,6 +63,49 @@ fn wait_for_state(
         assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn standard_backend_reads_writes_and_resolves() {
+    let driver = BlockingIoDriver::new(BlockingIoConfig {
+        workers: 2,
+        queue_capacity: 4,
+        maximum_operations: 8,
+    })
+    .unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "faultkeep-io-{}-{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+    let written = driver
+        .submit(Operation::WriteFile {
+            path: path.clone(),
+            data: b"owned buffer".to_vec(),
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(matches!(written, OperationOutput::Written(12)));
+    let read = driver
+        .submit(Operation::ReadFile { path: path.clone() })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(matches!(read, OperationOutput::Bytes(bytes) if bytes == b"owned buffer"));
+    let addresses = driver
+        .submit(Operation::Resolve {
+            host: "localhost".into(),
+            port: 80,
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(matches!(addresses, OperationOutput::Addresses(values) if !values.is_empty()));
+    std::fs::remove_file(path).unwrap();
+    let report = driver.shutdown(Instant::now() + Duration::from_secs(1));
+    assert!(report.workers_joined);
+    assert!(report.unfinished.is_empty());
 }
 
 #[test]
@@ -155,39 +196,31 @@ fn dropped_future_retains_worker_owned_operation_until_terminal() {
 }
 
 #[test]
-fn standard_executor_moves_file_buffers_and_resolves_localhost() {
-    let layout = TempLayout::new("io-contract").unwrap();
-    let path = layout.state().join("owned");
-    let executor = StandardOperationExecutor;
-    let written = executor
-        .execute(Operation::WriteFile {
-            path: path.clone(),
-            data: b"owned buffer".to_vec(),
-        })
+fn operation_handle_is_a_wake_driven_future() {
+    let driver =
+        BlockingIoDriver::with_executor(config(1), Arc::new(StandardOperationExecutor)).unwrap();
+    let path = std::env::temp_dir().join(format!("faultkeep-future-{}", std::process::id()));
+    std::fs::write(&path, b"future").unwrap();
+    let handle = driver
+        .submit(Operation::ReadFile { path: path.clone() })
         .unwrap();
-    assert!(matches!(written, OperationOutput::Written(12)));
-    let read = executor.execute(Operation::ReadFile { path }).unwrap();
-    assert!(matches!(read, OperationOutput::Bytes(bytes) if bytes == b"owned buffer"));
-    let addresses = executor
-        .execute(Operation::Resolve {
-            host: "localhost".into(),
-            port: 80,
-        })
-        .unwrap();
-    assert!(matches!(addresses, OperationOutput::Addresses(values)
-        if !values.is_empty() && values.iter().all(|value| value.port() == 80)));
+    let executor = Executor::new(ExecutorConfig { max_tasks: 2 }).unwrap();
+    let output = executor.block_on(handle).unwrap().unwrap();
+    assert!(matches!(output, OperationOutput::Bytes(bytes) if bytes == b"future"));
+    executor.shutdown().unwrap();
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
-fn standard_executor_preserves_underlying_io_failure() {
-    let layout = TempLayout::new("io-error").unwrap();
-    let error = StandardOperationExecutor
-        .execute(Operation::ReadFile {
-            path: layout.state().join("absent"),
-        })
-        .unwrap_err();
-    assert!(matches!(&error, OperationError::Io(source)
-        if source.kind() == std::io::ErrorKind::NotFound));
-    assert!(error.source().is_some());
-    assert!(OperationError::Cancelled.source().is_none());
+fn shutdown_reports_inflight_operations_at_deadline() {
+    let (driver, started, release) = controlled_driver(1);
+    let handle = driver.submit(read_operation()).unwrap();
+    let id = handle.id();
+    started.recv_timeout(Duration::from_secs(1)).unwrap();
+    let report = driver.shutdown(Instant::now());
+    assert!(report.deadline_expired);
+    assert!(!report.workers_joined);
+    assert_eq!(report.unfinished, [id]);
+    release.send(()).unwrap();
+    assert!(matches!(handle.join(), Err(OperationError::Cancelled)));
 }

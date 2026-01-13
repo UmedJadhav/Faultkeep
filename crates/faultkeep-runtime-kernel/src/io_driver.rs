@@ -1,13 +1,17 @@
-//! Backend-neutral owned operations and synchronous execution boundary.
+//! Backend-neutral operation lifecycle with a bounded blocking implementation.
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle as ThreadHandle};
+use std::time::Instant;
 
 /// Backend-neutral owned blocking operation.
 #[derive(Debug)]
@@ -98,17 +102,14 @@ pub enum CancelDisposition {
     Unknown,
 }
 
-/// Shutdown deadline result with every unfinished identity retained.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ShutdownReport {
-    /// Operations still owned by workers at the deadline.
-    pub unfinished: Vec<OperationId>,
-    /// Accepted operations terminal by the deadline.
-    pub terminal_operations: usize,
-    /// Whether the deadline expired before worker join.
-    pub deadline_expired: bool,
-    /// Whether all worker threads were joined.
-    pub workers_joined: bool,
+/// Driver API shared by blocking and future kernel-specific backends.
+pub trait IoDriver: Send + Sync {
+    /// Submits owned work without blocking.
+    fn submit(&self, operation: Operation) -> Result<OperationHandle, SubmitError>;
+    /// Races cancellation with completion.
+    fn cancel(&self, id: OperationId) -> CancelDisposition;
+    /// Stops admission, requests cancellation, and waits until `deadline`.
+    fn shutdown(&self, deadline: Instant) -> ShutdownReport;
 }
 
 /// Pluggable execution boundary used by the blocking backend and conformance tests.
@@ -139,46 +140,6 @@ impl OperationExecutor for StandardOperationExecutor {
                 .map_err(OperationError::Io),
         }
     }
-}
-
-/// Operation terminal failure.
-#[derive(Debug)]
-pub enum OperationError {
-    /// File or DNS operation failed.
-    Io(io::Error),
-    /// Cancellation won the race.
-    Cancelled,
-    /// Driver disappeared before the handle completed.
-    DriverClosed,
-    /// Slot was reused and the handle generation is stale.
-    StaleHandle,
-    /// A terminal state lacked its required result.
-    MissingOutcome,
-    /// Backend operation code unwound at the worker boundary.
-    WorkerPanicked,
-}
-
-impl fmt::Display for OperationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-
-impl std::error::Error for OperationError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-/// Driver API for owned submission and cancellation.
-pub trait IoDriver: Send + Sync {
-    /// Submits owned work without blocking.
-    fn submit(&self, operation: Operation) -> Result<OperationHandle, SubmitError>;
-    /// Races cancellation with completion.
-    fn cancel(&self, id: OperationId) -> CancelDisposition;
 }
 
 /// Validated blocking backend limits.
@@ -294,6 +255,7 @@ impl IoDriver for BlockingIoDriver {
         slot.detached = false;
         slot.state = OperationState::Submitted;
         slot.outcome = None;
+        slot.waker = None;
         state.active += 1;
         drop(state);
 
@@ -321,6 +283,51 @@ impl IoDriver for BlockingIoDriver {
 
     fn cancel(&self, id: OperationId) -> CancelDisposition {
         cancel_inner(&self.inner, id)
+    }
+
+    fn shutdown(&self, deadline: Instant) -> ShutdownReport {
+        let mut state = lock(&self.inner.state);
+        state.accepting = false;
+        for slot in &mut state.slots {
+            if slot.active && !slot.state.is_terminal() {
+                slot.state = OperationState::Cancelling;
+            }
+        }
+        while state.active != 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let waited = self
+                .inner
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = waited.0;
+            if waited.1.timed_out() {
+                break;
+            }
+        }
+        let unfinished = state
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.active && !slot.state.is_terminal())
+            .map(|(index, slot)| OperationId {
+                slot: u32::try_from(index).expect("slot index is bounded by configuration"),
+                generation: slot.generation,
+            })
+            .collect::<Vec<_>>();
+        let completed = state.active.saturating_sub(unfinished.len());
+        drop(state);
+        self.close_sender();
+        let workers_joined = unfinished.is_empty() && self.join_workers();
+        ShutdownReport {
+            unfinished,
+            terminal_operations: completed,
+            deadline_expired: !workers_joined,
+            workers_joined,
+        }
     }
 }
 
@@ -354,6 +361,7 @@ struct Slot {
     detached: bool,
     state: OperationState,
     outcome: Option<Result<OperationOutput, OperationError>>,
+    waker: Option<Waker>,
 }
 
 impl Slot {
@@ -364,6 +372,7 @@ impl Slot {
             detached: false,
             state: OperationState::Created,
             outcome: None,
+            waker: None,
         }
     }
 }
@@ -407,11 +416,15 @@ fn finish_job(
         slot.outcome = outcome;
     }
     let detached = slot.detached;
+    let waker = slot.waker.take();
     if detached {
         release_slot(&mut state, id);
     }
     inner.changed.notify_all();
     drop(state);
+    if let Some(waker) = waker {
+        waker.wake();
+    }
 }
 
 fn cancel_inner(inner: &Arc<Inner>, id: OperationId) -> CancelDisposition {
@@ -461,12 +474,13 @@ fn release_slot(state: &mut DriverState, id: OperationId) {
     slot.detached = false;
     slot.state = OperationState::Created;
     slot.outcome = None;
+    slot.waker = None;
     slot.generation = slot.generation.wrapping_add(1).max(1);
     state.active = state.active.saturating_sub(1);
     state.free.push(index);
 }
 
-/// Blocking join handle for one accepted operation.
+/// Future and blocking join handle for one accepted operation.
 pub struct OperationHandle {
     id: OperationId,
     inner: Weak<Inner>,
@@ -506,6 +520,33 @@ impl OperationHandle {
                 .changed
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+impl Future for OperationHandle {
+    type Output = Result<OperationOutput, OperationError>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let Some(inner) = self.inner.upgrade() else {
+            self.consumed = true;
+            return Poll::Ready(Err(OperationError::DriverClosed));
+        };
+        let mut state = lock(&inner.state);
+        let Some(slot) = state_for_mut(&mut state, self.id) else {
+            self.consumed = true;
+            return Poll::Ready(Err(OperationError::StaleHandle));
+        };
+        if slot.state.is_terminal() {
+            let outcome = slot.outcome.take().ok_or(OperationError::MissingOutcome);
+            release_slot(&mut state, self.id);
+            inner.changed.notify_all();
+            drop(state);
+            self.consumed = true;
+            Poll::Ready(outcome.and_then(std::convert::identity))
+        } else {
+            slot.waker = Some(context.waker().clone());
+            Poll::Pending
         }
     }
 }
@@ -572,6 +613,38 @@ impl fmt::Display for SubmitError {
 
 impl std::error::Error for SubmitError {}
 
+/// Operation terminal failure.
+#[derive(Debug)]
+pub enum OperationError {
+    /// File or DNS operation failed.
+    Io(io::Error),
+    /// Cancellation won the race.
+    Cancelled,
+    /// Driver disappeared before the handle completed.
+    DriverClosed,
+    /// Slot was reused and the handle generation is stale.
+    StaleHandle,
+    /// A terminal state lacked its required result.
+    MissingOutcome,
+    /// Backend operation code unwound at the worker boundary.
+    WorkerPanicked,
+}
+
+impl fmt::Display for OperationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for OperationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 /// Driver startup error.
 #[derive(Debug)]
 pub enum DriverBuildError {
@@ -588,6 +661,19 @@ impl fmt::Display for DriverBuildError {
 }
 
 impl std::error::Error for DriverBuildError {}
+
+/// Shutdown deadline result with every unfinished identity retained.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShutdownReport {
+    /// Operations still owned by workers at the deadline.
+    pub unfinished: Vec<OperationId>,
+    /// Accepted operations terminal by the deadline.
+    pub terminal_operations: usize,
+    /// Whether the deadline expired before worker join.
+    pub deadline_expired: bool,
+    /// Whether all worker threads were joined.
+    pub workers_joined: bool,
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
