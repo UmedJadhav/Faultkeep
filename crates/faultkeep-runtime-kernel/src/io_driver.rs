@@ -3,7 +3,7 @@
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use std::fmt;
 use std::future::Future;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -35,6 +35,46 @@ pub enum Operation {
         /// Service port included in returned socket addresses.
         port: u16,
     },
+    /// Opens a file with validated, owned options.
+    OpenFile {
+        /// File path owned by the operation.
+        path: PathBuf,
+        /// Access and creation behavior.
+        options: FileOpenOptions,
+    },
+    /// Reads into an owned buffer using the handle's serialized cursor.
+    ReadFileSequential {
+        /// Shared file resource.
+        file: Arc<SharedFile>,
+        /// Initialized storage whose length is the requested byte count.
+        buffer: Vec<u8>,
+    },
+    /// Writes an owned buffer using the handle's serialized cursor.
+    WriteFileSequential {
+        /// Shared file resource.
+        file: Arc<SharedFile>,
+        /// Bytes retained through terminal completion.
+        data: Vec<u8>,
+    },
+    /// Moves the handle's serialized cursor.
+    SeekFile {
+        /// Shared file resource.
+        file: Arc<SharedFile>,
+        /// Cursor movement relative to a stable origin.
+        position: FileSeek,
+    },
+    /// Reads metadata for an open file on a blocking worker.
+    FileMetadata {
+        /// Shared file resource.
+        file: Arc<SharedFile>,
+    },
+    /// Flushes file contents, and optionally metadata, to stable storage.
+    SyncFile {
+        /// Shared file resource.
+        file: Arc<SharedFile>,
+        /// Whether file metadata must also be synchronized.
+        metadata: bool,
+    },
 }
 
 /// Successful operation result.
@@ -46,6 +86,115 @@ pub enum OperationOutput {
     Written(usize),
     /// Addresses returned by name resolution.
     Addresses(Vec<SocketAddr>),
+    /// Newly opened shared file resource.
+    OpenedFile(Arc<SharedFile>),
+    /// Owned read storage and the prefix initialized by the operation.
+    Read {
+        /// Caller-owned storage returned at terminal completion.
+        buffer: Vec<u8>,
+        /// Valid prefix length within `buffer`.
+        initialized: usize,
+    },
+    /// New serialized cursor offset.
+    Position(u64),
+    /// Metadata returned from a blocking worker.
+    Metadata(std::fs::Metadata),
+    /// Synchronization completed successfully.
+    Synced,
+}
+
+/// Validated file access and creation flags.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileOpenOptions {
+    /// Permit reads.
+    pub read: bool,
+    /// Permit writes.
+    pub write: bool,
+    /// Place sequential writes at the current end of file.
+    pub append: bool,
+    /// Truncate an existing file during open.
+    pub truncate: bool,
+    /// Create the file when absent.
+    pub create: bool,
+    /// Atomically require creation of a previously absent file.
+    pub create_new: bool,
+}
+
+impl FileOpenOptions {
+    /// Creates read-only options.
+    pub const fn read_only() -> Self {
+        Self {
+            read: true,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false,
+        }
+    }
+
+    /// Creates read-write options without implicit creation or truncation.
+    pub const fn read_write() -> Self {
+        Self {
+            read: true,
+            write: true,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false,
+        }
+    }
+
+    fn validate(self) -> io::Result<Self> {
+        if !self.read && !self.write && !self.append {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file open requires read, write, or append access",
+            ))
+        } else if self.truncate && !self.write {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file truncation requires write access",
+            ))
+        } else {
+            Ok(self)
+        }
+    }
+}
+
+/// Cursor movement for a sequential file handle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileSeek {
+    /// Absolute byte offset from the start of the file.
+    Start(u64),
+    /// Signed offset from the end of the file.
+    End(i64),
+    /// Signed offset from the current serialized cursor.
+    Current(i64),
+}
+
+impl From<FileSeek> for SeekFrom {
+    fn from(value: FileSeek) -> Self {
+        match value {
+            FileSeek::Start(offset) => Self::Start(offset),
+            FileSeek::End(offset) => Self::End(offset),
+            FileSeek::Current(offset) => Self::Current(offset),
+        }
+    }
+}
+
+/// Open file ownership shared by operations with an explicitly serialized cursor.
+#[derive(Debug)]
+pub struct SharedFile {
+    file: std::fs::File,
+    cursor: Mutex<()>,
+}
+
+impl SharedFile {
+    /// Returns the underlying file by reference for descriptor registration or inspection.
+    pub fn file(&self) -> &std::fs::File {
+        &self.file
+    }
 }
 
 /// Slot and generation identity that prevents ABA reuse.
@@ -138,6 +287,57 @@ impl OperationExecutor for StandardOperationExecutor {
                 .to_socket_addrs()
                 .map(|addresses| OperationOutput::Addresses(addresses.collect()))
                 .map_err(OperationError::Io),
+            Operation::OpenFile { path, options } => {
+                let options = options.validate().map_err(OperationError::Io)?;
+                let file = std::fs::OpenOptions::new()
+                    .read(options.read)
+                    .write(options.write)
+                    .append(options.append)
+                    .truncate(options.truncate)
+                    .create(options.create)
+                    .create_new(options.create_new)
+                    .open(path)
+                    .map_err(OperationError::Io)?;
+                Ok(OperationOutput::OpenedFile(Arc::new(SharedFile {
+                    file,
+                    cursor: Mutex::new(()),
+                })))
+            }
+            Operation::ReadFileSequential { file, mut buffer } => {
+                let _cursor = lock(&file.cursor);
+                let initialized = (&file.file).read(&mut buffer).map_err(OperationError::Io)?;
+                Ok(OperationOutput::Read {
+                    buffer,
+                    initialized,
+                })
+            }
+            Operation::WriteFileSequential { file, data } => {
+                let _cursor = lock(&file.cursor);
+                let written = (&file.file).write(&data).map_err(OperationError::Io)?;
+                Ok(OperationOutput::Written(written))
+            }
+            Operation::SeekFile { file, position } => {
+                let _cursor = lock(&file.cursor);
+                let position = (&file.file)
+                    .seek(position.into())
+                    .map_err(OperationError::Io)?;
+                Ok(OperationOutput::Position(position))
+            }
+            Operation::FileMetadata { file } => file
+                .file
+                .metadata()
+                .map(OperationOutput::Metadata)
+                .map_err(OperationError::Io),
+            Operation::SyncFile { file, metadata } => {
+                let result = if metadata {
+                    file.file.sync_all()
+                } else {
+                    file.file.sync_data()
+                };
+                result
+                    .map(|()| OperationOutput::Synced)
+                    .map_err(OperationError::Io)
+            }
         }
     }
 }
