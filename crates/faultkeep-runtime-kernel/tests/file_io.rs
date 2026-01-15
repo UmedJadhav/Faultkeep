@@ -112,3 +112,57 @@ fn invalid_open_flags_are_rejected_before_touching_the_file() {
         assert_eq!(std::fs::read(&path).unwrap(), b"retain");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn positioned_operations_leave_the_shared_cursor_unchanged() {
+    let driver = driver();
+    let layout = TempLayout::new("file-positioned").unwrap();
+    let path = layout.write("state/data", b"abcdef").unwrap();
+    let OperationOutput::OpenedFile(file) = driver
+        .submit(Operation::OpenFile {
+            path,
+            options: FileOpenOptions::read_write(),
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+    else {
+        panic!("expected opened file");
+    };
+    let output = driver
+        .submit(Operation::ReadFileAt {
+            file: file.clone(),
+            buffer: vec![0; 8],
+            offset: 4,
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(
+        matches!(output, OperationOutput::Read { buffer, initialized: 2 }
+        if &buffer[..2] == b"ef")
+    );
+    let output = driver
+        .submit(Operation::WriteFileAt {
+            file: file.clone(),
+            data: b"XY".to_vec(),
+            offset: 2,
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(matches!(output, OperationOutput::Written(2)));
+    let output = driver
+        .submit(Operation::ReadFileSequential {
+            file,
+            buffer: vec![0; 6],
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(
+        matches!(output, OperationOutput::Read { buffer, initialized: 6 }
+        if buffer == b"abXYef")
+    );
+}

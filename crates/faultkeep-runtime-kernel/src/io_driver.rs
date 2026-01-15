@@ -63,6 +63,24 @@ pub enum Operation {
         /// Cursor movement relative to a stable origin.
         position: FileSeek,
     },
+    /// Reads at an explicit offset without changing the shared cursor.
+    ReadFileAt {
+        /// Shared file resource.
+        file: Arc<SharedFile>,
+        /// Initialized storage whose length is the requested byte count.
+        buffer: Vec<u8>,
+        /// Absolute byte offset.
+        offset: u64,
+    },
+    /// Writes at an explicit offset without changing the shared cursor.
+    WriteFileAt {
+        /// Shared file resource.
+        file: Arc<SharedFile>,
+        /// Bytes retained through terminal completion.
+        data: Vec<u8>,
+        /// Absolute byte offset.
+        offset: u64,
+    },
     /// Reads metadata for an open file on a blocking worker.
     FileMetadata {
         /// Shared file resource.
@@ -323,6 +341,23 @@ impl OperationExecutor for StandardOperationExecutor {
                     .map_err(OperationError::Io)?;
                 Ok(OperationOutput::Position(position))
             }
+            Operation::ReadFileAt {
+                file,
+                mut buffer,
+                offset,
+            } => {
+                let initialized =
+                    positioned_read(&file.file, &mut buffer, offset).map_err(OperationError::Io)?;
+                Ok(OperationOutput::Read {
+                    buffer,
+                    initialized,
+                })
+            }
+            Operation::WriteFileAt { file, data, offset } => {
+                let written =
+                    positioned_write(&file.file, &data, offset).map_err(OperationError::Io)?;
+                Ok(OperationOutput::Written(written))
+            }
             Operation::FileMetadata { file } => file
                 .file
                 .metadata()
@@ -340,6 +375,34 @@ impl OperationExecutor for StandardOperationExecutor {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn positioned_read(file: &std::fs::File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buffer, offset)
+}
+
+#[cfg(unix)]
+fn positioned_write(file: &std::fs::File, buffer: &[u8], offset: u64) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.write_at(buffer, offset)
+}
+
+#[cfg(not(unix))]
+fn positioned_read(_file: &std::fs::File, _buffer: &mut [u8], _offset: u64) -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "positioned file I/O is unavailable on this platform",
+    ))
+}
+
+#[cfg(not(unix))]
+fn positioned_write(_file: &std::fs::File, _buffer: &[u8], _offset: u64) -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "positioned file I/O is unavailable on this platform",
+    ))
 }
 
 /// Validated blocking backend limits.
