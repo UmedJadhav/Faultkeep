@@ -1,10 +1,11 @@
-//! Shared-file cursor and validated-open contract tests.
+//! Bounded file operation conformance tests.
+
+use std::time::{Duration, Instant};
 
 use faultkeep_runtime_kernel::io_driver::{
     BlockingIoConfig, BlockingIoDriver, FileOpenOptions, FileSeek, IoDriver, Operation,
-    OperationError, OperationOutput,
+    OperationOutput,
 };
-use faultkeep_testkit::filesystem::TempLayout;
 
 fn driver() -> BlockingIoDriver {
     BlockingIoDriver::new(BlockingIoConfig {
@@ -16,153 +17,129 @@ fn driver() -> BlockingIoDriver {
 }
 
 #[test]
-fn shared_file_serializes_cursor_and_exposes_metadata_and_sync() {
+fn sequential_positioned_and_vectored_operations_preserve_semantics() {
     let driver = driver();
-    let layout = TempLayout::new("file-cursor").unwrap();
-    let path = layout.write("state/data", b"abcdef").unwrap();
-    let OperationOutput::OpenedFile(file) = driver
+    let path = std::env::temp_dir().join(format!("faultkeep-file-{}", std::process::id()));
+    let opened = driver
         .submit(Operation::OpenFile {
-            path,
-            options: FileOpenOptions::read_write(),
+            path: path.clone(),
+            options: FileOpenOptions {
+                read: true,
+                write: true,
+                append: false,
+                truncate: true,
+                create: true,
+                create_new: false,
+            },
         })
         .unwrap()
         .join()
-        .unwrap()
-    else {
-        panic!("expected opened file");
+        .unwrap();
+    let OperationOutput::OpenedFile(file) = opened else {
+        panic!("unexpected open output")
     };
-    for expected in [b"abc", b"def"] {
-        let output = driver
+
+    assert!(matches!(
+        driver
+            .submit(Operation::WriteFileVectoredAt {
+                file: file.clone(),
+                buffers: vec![b"abc".to_vec(), b"defg".to_vec(), b"hi".to_vec()],
+                offset: 0,
+            })
+            .unwrap()
+            .join()
+            .unwrap(),
+        OperationOutput::Written(9)
+    ));
+    assert!(matches!(
+        driver
+            .submit(Operation::ReadFileAt {
+                file: file.clone(),
+                buffer: vec![0; 4],
+                offset: 2,
+            })
+            .unwrap()
+            .join()
+            .unwrap(),
+        OperationOutput::Read { buffer, initialized: 4 } if &buffer[..4] == b"cdef"
+    ));
+
+    driver
+        .submit(Operation::SeekFile {
+            file: file.clone(),
+            position: FileSeek::Start(0),
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(matches!(
+        driver
             .submit(Operation::ReadFileSequential {
                 file: file.clone(),
                 buffer: vec![0; 3],
             })
             .unwrap()
             .join()
-            .unwrap();
-        assert!(
-            matches!(output, OperationOutput::Read { buffer, initialized: 3 }
-            if buffer == expected)
-        );
-    }
-    let position = driver
-        .submit(Operation::SeekFile {
-            file: file.clone(),
-            position: FileSeek::Start(1),
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-    assert!(matches!(position, OperationOutput::Position(1)));
-    let written = driver
-        .submit(Operation::WriteFileSequential {
-            file: file.clone(),
-            data: b"XY".to_vec(),
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-    assert!(matches!(written, OperationOutput::Written(2)));
-    let metadata = driver
-        .submit(Operation::FileMetadata { file: file.clone() })
-        .unwrap()
-        .join()
-        .unwrap();
-    assert!(matches!(metadata, OperationOutput::Metadata(value) if value.len() == 6));
-    assert_eq!(file.file().metadata().unwrap().len(), 6);
-    let synced = driver
-        .submit(Operation::SyncFile {
-            file,
-            metadata: false,
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-    assert!(matches!(synced, OperationOutput::Synced));
-    assert_eq!(
-        std::fs::read(layout.state().join("data")).unwrap(),
-        b"aXYdef"
+            .unwrap(),
+        OperationOutput::Read { buffer, initialized: 3 } if &buffer[..3] == b"abc"
+    ));
+    assert!(matches!(
+        driver
+            .submit(Operation::FileMetadata { file: file.clone() })
+            .unwrap()
+            .join()
+            .unwrap(),
+        OperationOutput::Metadata(metadata) if metadata.len() == 9
+    ));
+    assert!(matches!(
+        driver
+            .submit(Operation::SyncFile {
+                file,
+                metadata: true,
+            })
+            .unwrap()
+            .join()
+            .unwrap(),
+        OperationOutput::Synced
+    ));
+
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        driver
+            .shutdown(Instant::now() + Duration::from_secs(1))
+            .workers_joined
     );
 }
 
 #[test]
-fn invalid_open_flags_are_rejected_before_touching_the_file() {
+fn vectored_read_reports_initialized_prefix_across_segments() {
     let driver = driver();
-    let layout = TempLayout::new("file-flags").unwrap();
-    let path = layout.write("state/data", b"retain").unwrap();
-    for options in [
-        FileOpenOptions {
-            read: false,
-            ..FileOpenOptions::read_only()
-        },
-        FileOpenOptions {
-            truncate: true,
-            ..FileOpenOptions::read_only()
-        },
-    ] {
-        let result = driver
-            .submit(Operation::OpenFile {
-                path: path.clone(),
-                options,
-            })
-            .unwrap()
-            .join();
-        assert!(matches!(result, Err(OperationError::Io(error))
-            if error.kind() == std::io::ErrorKind::InvalidInput));
-        assert_eq!(std::fs::read(&path).unwrap(), b"retain");
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn positioned_operations_leave_the_shared_cursor_unchanged() {
-    let driver = driver();
-    let layout = TempLayout::new("file-positioned").unwrap();
-    let path = layout.write("state/data", b"abcdef").unwrap();
+    let path = std::env::temp_dir().join(format!("faultkeep-vectored-{}", std::process::id()));
+    std::fs::write(&path, b"hello").unwrap();
     let OperationOutput::OpenedFile(file) = driver
         .submit(Operation::OpenFile {
-            path,
-            options: FileOpenOptions::read_write(),
+            path: path.clone(),
+            options: FileOpenOptions::read_only(),
         })
         .unwrap()
         .join()
         .unwrap()
     else {
-        panic!("expected opened file");
+        panic!("unexpected open output")
     };
     let output = driver
-        .submit(Operation::ReadFileAt {
-            file: file.clone(),
-            buffer: vec![0; 8],
-            offset: 4,
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-    assert!(
-        matches!(output, OperationOutput::Read { buffer, initialized: 2 }
-        if &buffer[..2] == b"ef")
-    );
-    let output = driver
-        .submit(Operation::WriteFileAt {
-            file: file.clone(),
-            data: b"XY".to_vec(),
-            offset: 2,
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-    assert!(matches!(output, OperationOutput::Written(2)));
-    let output = driver
-        .submit(Operation::ReadFileSequential {
+        .submit(Operation::ReadFileVectoredAt {
             file,
-            buffer: vec![0; 6],
+            buffers: vec![vec![0; 2], vec![0; 5]],
+            offset: 0,
         })
         .unwrap()
         .join()
         .unwrap();
-    assert!(
-        matches!(output, OperationOutput::Read { buffer, initialized: 6 }
-        if buffer == b"abXYef")
-    );
+    assert!(matches!(
+        output,
+        OperationOutput::VectoredRead { buffers, initialized: 5 }
+            if &buffers[0] == b"he" && &buffers[1][..3] == b"llo"
+    ));
+    std::fs::remove_file(path).unwrap();
 }

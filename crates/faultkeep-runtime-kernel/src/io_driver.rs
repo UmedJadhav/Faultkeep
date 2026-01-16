@@ -3,7 +3,7 @@
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use std::fmt;
 use std::future::Future;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -81,6 +81,24 @@ pub enum Operation {
         /// Absolute byte offset.
         offset: u64,
     },
+    /// Reads across owned buffers at an explicit offset.
+    ReadFileVectoredAt {
+        /// Shared file resource.
+        file: Arc<SharedFile>,
+        /// Initialized buffers whose lengths are the requested segment lengths.
+        buffers: Vec<Vec<u8>>,
+        /// Absolute byte offset.
+        offset: u64,
+    },
+    /// Writes all owned vector segments at an explicit offset.
+    WriteFileVectoredAt {
+        /// Shared file resource.
+        file: Arc<SharedFile>,
+        /// Byte segments retained through terminal completion.
+        buffers: Vec<Vec<u8>>,
+        /// Absolute byte offset.
+        offset: u64,
+    },
     /// Reads metadata for an open file on a blocking worker.
     FileMetadata {
         /// Shared file resource.
@@ -111,6 +129,13 @@ pub enum OperationOutput {
         /// Caller-owned storage returned at terminal completion.
         buffer: Vec<u8>,
         /// Valid prefix length within `buffer`.
+        initialized: usize,
+    },
+    /// Owned vectored read storage and total initialized bytes across segments.
+    VectoredRead {
+        /// Caller-owned segments returned at terminal completion.
+        buffers: Vec<Vec<u8>>,
+        /// Valid bytes distributed from the first segment onward.
         initialized: usize,
     },
     /// New serialized cursor offset.
@@ -358,6 +383,27 @@ impl OperationExecutor for StandardOperationExecutor {
                     positioned_write(&file.file, &data, offset).map_err(OperationError::Io)?;
                 Ok(OperationOutput::Written(written))
             }
+            Operation::ReadFileVectoredAt {
+                file,
+                mut buffers,
+                offset,
+            } => {
+                let initialized = positioned_read_vectored(&file.file, &mut buffers, offset)
+                    .map_err(OperationError::Io)?;
+                Ok(OperationOutput::VectoredRead {
+                    buffers,
+                    initialized,
+                })
+            }
+            Operation::WriteFileVectoredAt {
+                file,
+                buffers,
+                offset,
+            } => {
+                let written = positioned_write_vectored_all(&file.file, &buffers, offset)
+                    .map_err(OperationError::Io)?;
+                Ok(OperationOutput::Written(written))
+            }
             Operation::FileMetadata { file } => file
                 .file
                 .metadata()
@@ -389,6 +435,58 @@ fn positioned_write(file: &std::fs::File, buffer: &[u8], offset: u64) -> io::Res
     file.write_at(buffer, offset)
 }
 
+#[cfg(unix)]
+fn positioned_read_vectored(
+    file: &std::fs::File,
+    buffers: &mut [Vec<u8>],
+    offset: u64,
+) -> io::Result<usize> {
+    let mut slices = buffers
+        .iter_mut()
+        .map(|buffer| IoSliceMut::new(buffer))
+        .collect::<Vec<_>>();
+    rustix::io::preadv(file, &mut slices, offset).map_err(io::Error::from)
+}
+
+#[cfg(unix)]
+fn positioned_write_vectored_all(
+    file: &std::fs::File,
+    buffers: &[Vec<u8>],
+    mut offset: u64,
+) -> io::Result<usize> {
+    let mut segment = 0;
+    let mut consumed = 0;
+    let mut total = 0;
+    while segment < buffers.len() {
+        let mut slices = Vec::with_capacity(buffers.len() - segment);
+        slices.push(IoSlice::new(&buffers[segment][consumed..]));
+        slices.extend(
+            buffers[segment + 1..]
+                .iter()
+                .map(|buffer| IoSlice::new(buffer)),
+        );
+        let written = rustix::io::pwritev(file, &slices, offset).map_err(io::Error::from)?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "positioned vectored write made no progress",
+            ));
+        }
+        total += written;
+        offset = offset
+            .checked_add(u64::try_from(written).map_err(|_| io::Error::other("write overflow"))?)
+            .ok_or_else(|| io::Error::other("file offset overflow"))?;
+        let mut remaining = written;
+        while segment < buffers.len() && remaining >= buffers[segment].len() - consumed {
+            remaining -= buffers[segment].len() - consumed;
+            segment += 1;
+            consumed = 0;
+        }
+        consumed += remaining;
+    }
+    Ok(total)
+}
+
 #[cfg(not(unix))]
 fn positioned_read(_file: &std::fs::File, _buffer: &mut [u8], _offset: u64) -> io::Result<usize> {
     Err(io::Error::new(
@@ -402,6 +500,30 @@ fn positioned_write(_file: &std::fs::File, _buffer: &[u8], _offset: u64) -> io::
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "positioned file I/O is unavailable on this platform",
+    ))
+}
+
+#[cfg(not(unix))]
+fn positioned_read_vectored(
+    _file: &std::fs::File,
+    _buffers: &mut [Vec<u8>],
+    _offset: u64,
+) -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "positioned vectored I/O is unavailable on this platform",
+    ))
+}
+
+#[cfg(not(unix))]
+fn positioned_write_vectored_all(
+    _file: &std::fs::File,
+    _buffers: &[Vec<u8>],
+    _offset: u64,
+) -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "positioned vectored I/O is unavailable on this platform",
     ))
 }
 
