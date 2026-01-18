@@ -1,11 +1,25 @@
-//! Linux readiness event vocabulary and generation-fenced identities.
+//! Bounded Linux epoll owner-thread lifecycle.
 
 use std::fmt;
+use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
-use rustix::event::epoll;
+use rustix::buffer::spare_capacity;
+use rustix::event::{Timespec, epoll};
 use rustix::io::Errno;
 
-/// Fixed resource bounds for an the readiness reactor.
+use crate::linux_fd::EventNotifier;
+
+const WAKE_KEY: u64 = u64::MAX;
+const DRIVER_POLL_INTERVAL: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 100_000_000,
+};
+
+/// Fixed resource bounds for an [`EpollReactor`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EpollConfig {
     /// Maximum registration commands awaiting the driver thread.
@@ -109,6 +123,98 @@ impl ReadyEvent {
     }
 }
 
+/// Owner of the epoll descriptor and its single driver thread.
+pub struct EpollReactor {
+    shared: Arc<Shared>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct Shared {
+    notifier: Arc<EventNotifier>,
+    stopped: AtomicBool,
+    completed: Mutex<bool>,
+    completed_changed: Condvar,
+}
+
+/// Result of a deadline-bounded reactor shutdown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReactorShutdown {
+    /// Whether the driver stopped before the deadline.
+    pub driver_joined: bool,
+    /// Registrations still allocated at the deadline.
+    pub unfinished_registrations: usize,
+}
+
+impl EpollReactor {
+    /// Starts one epoll owner thread.
+    pub fn new(config: EpollConfig) -> Result<Self, ReactorBuildError> {
+        let config = config.validate()?;
+        let epoll_fd = epoll::create(epoll::CreateFlags::CLOEXEC).map_err(ReactorBuildError::Io)?;
+        let notifier = Arc::new(EventNotifier::new().map_err(ReactorBuildError::Io)?);
+        epoll::add(
+            &epoll_fd,
+            &*notifier,
+            epoll::EventData::new_u64(WAKE_KEY),
+            epoll::EventFlags::IN,
+        )
+        .map_err(ReactorBuildError::Io)?;
+        let shared = Arc::new(Shared {
+            notifier,
+            stopped: AtomicBool::new(false),
+            completed: Mutex::new(false),
+            completed_changed: Condvar::new(),
+        });
+        let driver_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("faultkeep-epoll".into())
+            .spawn(move || drive(epoll_fd, driver_shared, config.events_per_wait))
+            .map_err(ReactorBuildError::Thread)?;
+        Ok(Self {
+            shared,
+            worker: Mutex::new(Some(worker)),
+        })
+    }
+
+    /// Stops the idle driver and waits until `deadline`.
+    pub fn shutdown(&self, deadline: Instant) -> ReactorShutdown {
+        begin_shutdown(&self.shared);
+        let mut completed = lock(&self.shared.completed);
+        while !*completed {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let waited = self
+                .shared
+                .completed_changed
+                .wait_timeout(completed, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            completed = waited.0;
+            if waited.1.timed_out() {
+                break;
+            }
+        }
+        let driver_joined = *completed;
+        drop(completed);
+        if driver_joined && let Some(worker) = lock(&self.worker).take() {
+            let _ = worker.join();
+        }
+        ReactorShutdown {
+            driver_joined,
+            unfinished_registrations: 0,
+        }
+    }
+}
+
+impl Drop for EpollReactor {
+    fn drop(&mut self) {
+        begin_shutdown(&self.shared);
+        if let Some(worker) = lock(&self.worker).take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Registration rejection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RegisterError {
@@ -167,6 +273,41 @@ impl fmt::Display for ReactorBuildError {
 }
 
 impl std::error::Error for ReactorBuildError {}
+
+fn drive(epoll_fd: OwnedFd, shared: Arc<Shared>, events_per_wait: usize) {
+    let mut events = Vec::with_capacity(events_per_wait);
+    while !shared.stopped.load(Ordering::Acquire) {
+        events.clear();
+        match epoll::wait(
+            &epoll_fd,
+            spare_capacity(&mut events),
+            Some(&DRIVER_POLL_INTERVAL),
+        ) {
+            Ok(_) => {}
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
+        }
+        for event in events.drain(..) {
+            if event.data.u64() == WAKE_KEY {
+                let _ = shared.notifier.take_work();
+            }
+        }
+    }
+    shared.stopped.store(true, Ordering::Release);
+    *lock(&shared.completed) = true;
+    shared.completed_changed.notify_all();
+}
+
+fn begin_shutdown(shared: &Shared) {
+    shared.stopped.store(true, Ordering::Release);
+    let _ = shared.notifier.notify_work();
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[cfg(test)]
 mod vocabulary_tests {
