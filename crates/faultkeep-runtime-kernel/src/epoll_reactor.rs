@@ -1,9 +1,12 @@
 //! Bounded Linux epoll owner-thread lifecycle.
 
 use std::fmt;
+use std::future::Future;
 use std::os::fd::OwnedFd;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -130,10 +133,33 @@ pub struct EpollReactor {
 }
 
 struct Shared {
+    allocator: Mutex<Allocator>,
     notifier: Arc<EventNotifier>,
     stopped: AtomicBool,
     completed: Mutex<bool>,
     completed_changed: Condvar,
+}
+
+struct Allocator {
+    slots: Vec<AllocationSlot>,
+    free: Vec<usize>,
+}
+
+struct AllocationSlot {
+    generation: u32,
+    active: bool,
+}
+
+struct Waiter {
+    state: Mutex<WaiterState>,
+}
+
+enum WaiterState {
+    Pending(Option<Waker>),
+    Ready(ReadyEvent),
+    Cancelled,
+    Failed(ReactorError),
+    Consumed,
 }
 
 /// Result of a deadline-bounded reactor shutdown.
@@ -159,6 +185,15 @@ impl EpollReactor {
         )
         .map_err(ReactorBuildError::Io)?;
         let shared = Arc::new(Shared {
+            allocator: Mutex::new(Allocator {
+                slots: (0..config.maximum_registrations)
+                    .map(|_| AllocationSlot {
+                        generation: 1,
+                        active: false,
+                    })
+                    .collect(),
+                free: (0..config.maximum_registrations).rev().collect(),
+            }),
             notifier,
             stopped: AtomicBool::new(false),
             completed: Mutex::new(false),
@@ -211,6 +246,63 @@ impl Drop for EpollReactor {
         begin_shutdown(&self.shared);
         if let Some(worker) = lock(&self.worker).take() {
             let _ = worker.join();
+        }
+    }
+}
+
+/// One-shot future proving that a nonblocking operation may be retried.
+pub struct Readiness {
+    key: RegistrationKey,
+    waiter: Arc<Waiter>,
+    shared: Arc<Shared>,
+    consumed: bool,
+}
+
+impl Readiness {
+    /// Returns the generation-fenced registration identity.
+    pub const fn key(&self) -> RegistrationKey {
+        self.key
+    }
+}
+
+impl Future for Readiness {
+    type Output = Result<ReadyEvent, ReactorError>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let outcome = {
+            let mut state = lock(&self.waiter.state);
+            match &mut *state {
+                WaiterState::Pending(waker) => {
+                    if waker
+                        .as_ref()
+                        .is_none_or(|registered| !registered.will_wake(context.waker()))
+                    {
+                        *waker = Some(context.waker().clone());
+                    }
+                    return Poll::Pending;
+                }
+                WaiterState::Ready(event) => Ok(*event),
+                WaiterState::Cancelled => Err(ReactorError::Cancelled),
+                WaiterState::Failed(error) => Err(error.clone()),
+                WaiterState::Consumed => Err(ReactorError::Consumed),
+            }
+        };
+        *lock(&self.waiter.state) = WaiterState::Consumed;
+        self.consumed = true;
+        Poll::Ready(outcome)
+    }
+}
+
+impl Drop for Readiness {
+    fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
+        let mut state = lock(&self.waiter.state);
+        if matches!(*state, WaiterState::Pending(_)) {
+            *state = WaiterState::Cancelled;
+            drop(state);
+            let _ = self.shared.notifier.notify_work();
         }
     }
 }
@@ -303,10 +395,154 @@ fn begin_shutdown(shared: &Shared) {
     let _ = shared.notifier.notify_work();
 }
 
+fn fail_waiter(waiter: &Waiter, error: ReactorError) {
+    let waker = {
+        let mut state = lock(&waiter.state);
+        match std::mem::replace(&mut *state, WaiterState::Failed(error)) {
+            WaiterState::Pending(waker) => waker,
+            previous => {
+                *state = previous;
+                None
+            }
+        }
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+fn cancel_waiter(waiter: &Waiter) {
+    let mut state = lock(&waiter.state);
+    if matches!(*state, WaiterState::Pending(_)) {
+        *state = WaiterState::Cancelled;
+    }
+}
+
+fn allocate(shared: &Shared) -> Option<RegistrationKey> {
+    let mut allocator = lock(&shared.allocator);
+    let index = allocator.free.pop()?;
+    let slot = &mut allocator.slots[index];
+    slot.active = true;
+    Some(RegistrationKey {
+        slot: u32::try_from(index).ok()?,
+        generation: slot.generation,
+    })
+}
+
+fn release(shared: &Shared, key: RegistrationKey) {
+    let Ok(index) = usize::try_from(key.slot) else {
+        return;
+    };
+    let mut allocator = lock(&shared.allocator);
+    let Some(slot) = allocator.slots.get_mut(index) else {
+        return;
+    };
+    if !slot.active || slot.generation != key.generation {
+        return;
+    }
+    slot.active = false;
+    if let Some(next_generation) = slot.generation.checked_add(1) {
+        slot.generation = next_generation;
+        allocator.free.push(index);
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod waiter_tests {
+    use super::*;
+
+    fn reactor() -> EpollReactor {
+        EpollReactor::new(EpollConfig {
+            command_capacity: 1,
+            maximum_registrations: 1,
+            events_per_wait: 1,
+        })
+        .unwrap()
+    }
+
+    fn readiness(reactor: &EpollReactor) -> Readiness {
+        Readiness {
+            key: allocate(&reactor.shared).unwrap(),
+            waiter: Arc::new(Waiter {
+                state: Mutex::new(WaiterState::Pending(None)),
+            }),
+            shared: Arc::clone(&reactor.shared),
+            consumed: false,
+        }
+    }
+
+    #[test]
+    fn capacity_reuse_rejects_stale_release_and_retires_overflow() {
+        let reactor = reactor();
+        let first = allocate(&reactor.shared).unwrap();
+        assert!(allocate(&reactor.shared).is_none());
+        release(&reactor.shared, first);
+        let second = allocate(&reactor.shared).unwrap();
+        assert_eq!(first.slot(), second.slot());
+        assert_ne!(first.generation(), second.generation());
+        release(&reactor.shared, first);
+        assert!(allocate(&reactor.shared).is_none());
+        lock(&reactor.shared.allocator).slots[0].generation = u32::MAX;
+        release(
+            &reactor.shared,
+            RegistrationKey {
+                slot: 0,
+                generation: u32::MAX,
+            },
+        );
+        assert!(allocate(&reactor.shared).is_none());
+        assert!(!lock(&reactor.shared.allocator).slots[0].active);
+    }
+
+    #[test]
+    fn pending_poll_records_waker_and_failure_is_consumed_once() {
+        let reactor = reactor();
+        let mut future = Box::pin(readiness(&reactor));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(future.as_mut().poll(&mut context).is_pending());
+        assert!(matches!(
+            *lock(&future.waiter.state),
+            WaiterState::Pending(Some(_))
+        ));
+        fail_waiter(&future.waiter, ReactorError::Closed);
+        assert_eq!(
+            future.as_mut().poll(&mut context),
+            Poll::Ready(Err(ReactorError::Closed))
+        );
+        assert_eq!(
+            future.as_mut().poll(&mut context),
+            Poll::Ready(Err(ReactorError::Consumed))
+        );
+        release(&reactor.shared, future.key());
+    }
+
+    #[test]
+    fn dropping_pending_waiter_cancels_but_does_not_replace_ready() {
+        let reactor = reactor();
+        let future = readiness(&reactor);
+        let key = future.key();
+        let waiter = Arc::clone(&future.waiter);
+        drop(future);
+        assert!(matches!(*lock(&waiter.state), WaiterState::Cancelled));
+        fail_waiter(&waiter, ReactorError::Closed);
+        assert!(matches!(*lock(&waiter.state), WaiterState::Cancelled));
+        release(&reactor.shared, key);
+
+        let mut future = Box::pin(readiness(&reactor));
+        let event = ReadyEvent::from_flags(epoll::EventFlags::IN);
+        *lock(&future.waiter.state) = WaiterState::Ready(event);
+        cancel_waiter(&future.waiter);
+        fail_waiter(&future.waiter, ReactorError::Closed);
+        let mut context = Context::from_waker(Waker::noop());
+        assert_eq!(future.as_mut().poll(&mut context), Poll::Ready(Ok(event)));
+        release(&reactor.shared, future.key());
+    }
 }
 
 #[cfg(test)]
