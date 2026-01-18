@@ -1,8 +1,12 @@
 //! Linux descriptor conformance tests.
 #![cfg(target_os = "linux")]
 
+use std::sync::{Arc, Barrier};
+use std::thread;
+
 use faultkeep_runtime_kernel::linux_fd::{
-    NonblockingFd, ReadAttempt, RetryReason, WriteAttempt, read_once, retry_reason, write_once,
+    EventNotifier, NonblockingFd, NotifyOutcome, ReadAttempt, RetryReason, WriteAttempt, read_once,
+    retry_reason, write_once,
 };
 use rustix::io::Errno;
 use rustix::net::sockopt::{set_socket_recv_buffer_size, set_socket_send_buffer_size};
@@ -71,4 +75,31 @@ fn tiny_socket_buffers_expose_partial_io_and_readiness() {
         read_once(&right, &mut small).expect("read small chunk"),
         ReadAttempt::Progress(small.len())
     );
+}
+
+#[test]
+fn concurrent_notifications_coalesce_without_losing_work_state() {
+    let notifier = Arc::new(EventNotifier::new().expect("create notifier"));
+    let start = Arc::new(Barrier::new(9));
+    let mut producers = Vec::new();
+    for _ in 0..8 {
+        let notifier = Arc::clone(&notifier);
+        let start = Arc::clone(&start);
+        producers.push(thread::spawn(move || {
+            start.wait();
+            for _ in 0..1_000 {
+                notifier.notify_work().expect("publish work");
+            }
+        }));
+    }
+    start.wait();
+    for producer in producers {
+        producer.join().expect("producer panicked");
+    }
+
+    assert!(notifier.has_pending_work());
+    assert!(notifier.take_work().expect("take work").observed);
+    assert!(!notifier.has_pending_work());
+    assert_eq!(notifier.notify_work().unwrap(), NotifyOutcome::Signalled);
+    assert_eq!(notifier.notify_work().unwrap(), NotifyOutcome::Coalesced);
 }

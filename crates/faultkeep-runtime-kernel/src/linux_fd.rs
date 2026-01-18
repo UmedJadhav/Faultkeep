@@ -1,7 +1,9 @@
 //! Linux file-descriptor ownership and readiness primitives.
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use rustix::event::{EventfdFlags, eventfd};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::{Errno, FdFlags, fcntl_dupfd_cloexec, fcntl_getfd, fcntl_setfd, read, write};
 
@@ -104,5 +106,113 @@ pub fn write_once(fd: impl AsFd, buffer: &[u8]) -> Result<WriteAttempt, Errno> {
         Err(error) => {
             retry_reason(error).map_or(Err(error), |reason| Ok(WriteAttempt::Retry(reason)))
         }
+    }
+}
+
+/// The outcome of publishing work to an event notifier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NotifyOutcome {
+    /// The transition from idle to pending published a wakeup.
+    Signalled,
+    /// Work was already pending, so the existing wakeup covers this publication.
+    Coalesced,
+}
+
+/// The outcome of consuming the current eventfd state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TakeWork {
+    /// Work was pending either in the atomic state or in the eventfd counter.
+    pub observed: bool,
+    /// A producer raced with draining; the descriptor was re-armed for another pass.
+    pub still_pending: bool,
+}
+
+/// A nonblocking, close-on-exec eventfd paired with explicit pending-work state.
+#[derive(Debug)]
+pub struct EventNotifier {
+    fd: NonblockingFd,
+    pending: AtomicBool,
+}
+
+impl EventNotifier {
+    /// Creates an idle notifier.
+    pub fn new() -> Result<Self, Errno> {
+        let fd = eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)?;
+        Ok(Self {
+            fd: NonblockingFd::new(fd)?,
+            pending: AtomicBool::new(false),
+        })
+    }
+
+    /// Publishes work and wakes a waiter on the idle-to-pending transition.
+    pub fn notify_work(&self) -> Result<NotifyOutcome, Errno> {
+        if self
+            .pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(NotifyOutcome::Coalesced);
+        }
+
+        self.signal()?;
+        Ok(NotifyOutcome::Signalled)
+    }
+
+    /// Clears and drains the current notification, re-arming if a producer raced with the drain.
+    pub fn take_work(&self) -> Result<TakeWork, Errno> {
+        let mut observed = self.pending.swap(false, Ordering::AcqRel);
+        let mut value = [0_u8; 8];
+        loop {
+            match read_once(&self.fd, &mut value)? {
+                ReadAttempt::Progress(bytes) => {
+                    if bytes != value.len() {
+                        return Err(Errno::IO);
+                    }
+                    observed = true;
+                }
+                ReadAttempt::Retry(RetryReason::Interrupted) => continue,
+                ReadAttempt::Retry(RetryReason::WouldBlock) => break,
+                ReadAttempt::EndOfFile => return Err(Errno::IO),
+            }
+        }
+
+        let still_pending = self.pending.load(Ordering::Acquire);
+        if still_pending {
+            self.signal()?;
+        }
+        Ok(TakeWork {
+            observed,
+            still_pending,
+        })
+    }
+
+    /// Reports whether a producer has published work not yet claimed by a consumer.
+    #[must_use]
+    pub fn has_pending_work(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    /// Returns the descriptor for registration with a readiness poller.
+    #[must_use]
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    fn signal(&self) -> Result<(), Errno> {
+        let bytes = 1_u64.to_ne_bytes();
+        loop {
+            match write_once(&self.fd, &bytes)? {
+                WriteAttempt::Progress(written) if written == bytes.len() => return Ok(()),
+                WriteAttempt::Progress(_) => return Err(Errno::IO),
+                WriteAttempt::Retry(RetryReason::Interrupted) => continue,
+                WriteAttempt::Retry(RetryReason::WouldBlock) => return Ok(()),
+            }
+        }
+    }
+}
+
+impl AsFd for EventNotifier {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
     }
 }
