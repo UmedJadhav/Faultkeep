@@ -1,18 +1,20 @@
-//! Bounded Linux epoll owner-thread lifecycle.
+//! Bounded, generation-fenced Linux readiness reactor.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
 use rustix::buffer::spare_capacity;
 use rustix::event::{Timespec, epoll};
-use rustix::io::Errno;
+use rustix::io::{Errno, fcntl_dupfd_cloexec};
 
 use crate::linux_fd::EventNotifier;
 
@@ -126,6 +128,12 @@ impl ReadyEvent {
     }
 }
 
+/// Cloneable registration endpoint for the reactor.
+#[derive(Clone)]
+pub struct EpollHandle {
+    shared: Arc<Shared>,
+}
+
 /// Owner of the epoll descriptor and its single driver thread.
 pub struct EpollReactor {
     shared: Arc<Shared>,
@@ -133,11 +141,16 @@ pub struct EpollReactor {
 }
 
 struct Shared {
-    allocator: Mutex<Allocator>,
+    sender: Sender<RegisterCommand>,
     notifier: Arc<EventNotifier>,
+    admission: Mutex<()>,
+    allocator: Mutex<Allocator>,
     stopped: AtomicBool,
     completed: Mutex<bool>,
     completed_changed: Condvar,
+    dispatched: AtomicU64,
+    stale_events: AtomicU64,
+    cancelled: AtomicU64,
 }
 
 struct Allocator {
@@ -150,6 +163,18 @@ struct AllocationSlot {
     active: bool,
 }
 
+struct RegisterCommand {
+    key: RegistrationKey,
+    descriptor: OwnedFd,
+    interest: Interest,
+    waiter: Arc<Waiter>,
+}
+
+struct Registration {
+    descriptor: OwnedFd,
+    waiter: Arc<Waiter>,
+}
+
 struct Waiter {
     state: Mutex<WaiterState>,
 }
@@ -160,6 +185,17 @@ enum WaiterState {
     Cancelled,
     Failed(ReactorError),
     Consumed,
+}
+
+/// Snapshot of reactor dispatch behavior.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReactorMetrics {
+    /// Registrations woken by readiness.
+    pub dispatched: u64,
+    /// Kernel events rejected because their generation was no longer live.
+    pub stale_events: u64,
+    /// Pending registrations removed by cancellation.
+    pub cancelled: u64,
 }
 
 /// Result of a deadline-bounded reactor shutdown.
@@ -184,7 +220,11 @@ impl EpollReactor {
             epoll::EventFlags::IN,
         )
         .map_err(ReactorBuildError::Io)?;
+        let (sender, receiver) = bounded(config.command_capacity);
         let shared = Arc::new(Shared {
+            sender,
+            notifier,
+            admission: Mutex::new(()),
             allocator: Mutex::new(Allocator {
                 slots: (0..config.maximum_registrations)
                     .map(|_| AllocationSlot {
@@ -194,15 +234,17 @@ impl EpollReactor {
                     .collect(),
                 free: (0..config.maximum_registrations).rev().collect(),
             }),
-            notifier,
             stopped: AtomicBool::new(false),
             completed: Mutex::new(false),
             completed_changed: Condvar::new(),
+            dispatched: AtomicU64::new(0),
+            stale_events: AtomicU64::new(0),
+            cancelled: AtomicU64::new(0),
         });
         let driver_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("faultkeep-epoll".into())
-            .spawn(move || drive(epoll_fd, driver_shared, config.events_per_wait))
+            .spawn(move || drive(epoll_fd, receiver, driver_shared, config.events_per_wait))
             .map_err(ReactorBuildError::Thread)?;
         Ok(Self {
             shared,
@@ -210,7 +252,19 @@ impl EpollReactor {
         })
     }
 
-    /// Stops the idle driver and waits until `deadline`.
+    /// Returns a cloneable registration handle.
+    pub fn handle(&self) -> EpollHandle {
+        EpollHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Returns cumulative dispatch metrics.
+    pub fn metrics(&self) -> ReactorMetrics {
+        self.handle().metrics()
+    }
+
+    /// Stops admission, cancels registrations and waits until `deadline`.
     pub fn shutdown(&self, deadline: Instant) -> ReactorShutdown {
         begin_shutdown(&self.shared);
         let mut completed = lock(&self.shared.completed);
@@ -236,7 +290,11 @@ impl EpollReactor {
         }
         ReactorShutdown {
             driver_joined,
-            unfinished_registrations: 0,
+            unfinished_registrations: lock(&self.shared.allocator)
+                .slots
+                .iter()
+                .filter(|slot| slot.active)
+                .count(),
         }
     }
 }
@@ -246,6 +304,68 @@ impl Drop for EpollReactor {
         begin_shutdown(&self.shared);
         if let Some(worker) = lock(&self.worker).take() {
             let _ = worker.join();
+        }
+    }
+}
+
+impl EpollHandle {
+    /// Registers a duplicated descriptor for one level-triggered readiness delivery.
+    pub fn register(
+        &self,
+        descriptor: impl AsFd,
+        interest: Interest,
+    ) -> Result<Readiness, RegisterError> {
+        let _admission = lock(&self.shared.admission);
+        if self.shared.stopped.load(Ordering::Acquire) {
+            return Err(RegisterError::Closed);
+        }
+        let key = allocate(&self.shared).ok_or(RegisterError::Full)?;
+        let descriptor = match fcntl_dupfd_cloexec(descriptor, 0) {
+            Ok(descriptor) => descriptor,
+            Err(error) => {
+                release(&self.shared, key);
+                return Err(RegisterError::Io(error));
+            }
+        };
+        let waiter = Arc::new(Waiter {
+            state: Mutex::new(WaiterState::Pending(None)),
+        });
+        let command = RegisterCommand {
+            key,
+            descriptor,
+            interest,
+            waiter: Arc::clone(&waiter),
+        };
+        match self.shared.sender.try_send(command) {
+            Ok(()) => {
+                if let Err(error) = self.shared.notifier.notify_work() {
+                    cancel_waiter(&waiter);
+                    return Err(RegisterError::Io(error));
+                }
+                Ok(Readiness {
+                    key,
+                    waiter,
+                    shared: Arc::clone(&self.shared),
+                    consumed: false,
+                })
+            }
+            Err(TrySendError::Full(_)) => {
+                release(&self.shared, key);
+                Err(RegisterError::Full)
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                release(&self.shared, key);
+                Err(RegisterError::Closed)
+            }
+        }
+    }
+
+    /// Returns cumulative dispatch metrics.
+    pub fn metrics(&self) -> ReactorMetrics {
+        ReactorMetrics {
+            dispatched: self.shared.dispatched.load(Ordering::Relaxed),
+            stale_events: self.shared.stale_events.load(Ordering::Relaxed),
+            cancelled: self.shared.cancelled.load(Ordering::Relaxed),
         }
     }
 }
@@ -366,7 +486,13 @@ impl fmt::Display for ReactorBuildError {
 
 impl std::error::Error for ReactorBuildError {}
 
-fn drive(epoll_fd: OwnedFd, shared: Arc<Shared>, events_per_wait: usize) {
+fn drive(
+    epoll_fd: OwnedFd,
+    receiver: Receiver<RegisterCommand>,
+    shared: Arc<Shared>,
+    events_per_wait: usize,
+) {
+    let mut registrations = HashMap::<RegistrationKey, Registration>::new();
     let mut events = Vec::with_capacity(events_per_wait);
     while !shared.stopped.load(Ordering::Acquire) {
         events.clear();
@@ -377,22 +503,147 @@ fn drive(epoll_fd: OwnedFd, shared: Arc<Shared>, events_per_wait: usize) {
         ) {
             Ok(_) => {}
             Err(Errno::INTR) => continue,
-            Err(_) => break,
-        }
-        for event in events.drain(..) {
-            if event.data.u64() == WAKE_KEY {
-                let _ = shared.notifier.take_work();
+            Err(_) => {
+                shared.stopped.store(true, Ordering::Release);
+                break;
             }
         }
+        for event in events.drain(..) {
+            let encoded = event.data.u64();
+            if encoded == WAKE_KEY {
+                let _ = shared.notifier.take_work();
+            } else {
+                dispatch_ready(
+                    &epoll_fd,
+                    &shared,
+                    &mut registrations,
+                    RegistrationKey::decode(encoded),
+                    event.flags,
+                );
+            }
+        }
+        drain_commands(&epoll_fd, &receiver, &shared, &mut registrations);
+        sweep_cancelled(&epoll_fd, &shared, &mut registrations);
     }
+    // Serialize final draining with admission so no command can be published
+    // after the receiver has observed an empty queue.
+    let _admission = lock(&shared.admission);
     shared.stopped.store(true, Ordering::Release);
+    drain_commands(&epoll_fd, &receiver, &shared, &mut registrations);
+    for (key, registration) in registrations.drain() {
+        let _ = epoll::delete(&epoll_fd, &registration.descriptor);
+        fail_waiter(&registration.waiter, ReactorError::Closed);
+        release(&shared, key);
+    }
+    while let Ok(command) = receiver.try_recv() {
+        fail_waiter(&command.waiter, ReactorError::Closed);
+        release(&shared, command.key);
+    }
     *lock(&shared.completed) = true;
     shared.completed_changed.notify_all();
 }
 
-fn begin_shutdown(shared: &Shared) {
-    shared.stopped.store(true, Ordering::Release);
-    let _ = shared.notifier.notify_work();
+fn drain_commands(
+    epoll_fd: &OwnedFd,
+    receiver: &Receiver<RegisterCommand>,
+    shared: &Arc<Shared>,
+    registrations: &mut HashMap<RegistrationKey, Registration>,
+) {
+    loop {
+        let command = match receiver.try_recv() {
+            Ok(command) => command,
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
+        };
+        if shared.stopped.load(Ordering::Acquire) {
+            fail_waiter(&command.waiter, ReactorError::Closed);
+            release(shared, command.key);
+            continue;
+        }
+        if matches!(*lock(&command.waiter.state), WaiterState::Cancelled) {
+            release(shared, command.key);
+            shared.cancelled.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let result = epoll::add(
+            epoll_fd,
+            &command.descriptor,
+            epoll::EventData::new_u64(command.key.encode()),
+            command.interest.flags(),
+        );
+        match result {
+            Ok(()) => {
+                registrations.insert(
+                    command.key,
+                    Registration {
+                        descriptor: command.descriptor,
+                        waiter: command.waiter,
+                    },
+                );
+            }
+            Err(error) => {
+                fail_waiter(&command.waiter, ReactorError::Kernel(error));
+                release(shared, command.key);
+            }
+        }
+    }
+}
+
+fn dispatch_ready(
+    epoll_fd: &OwnedFd,
+    shared: &Arc<Shared>,
+    registrations: &mut HashMap<RegistrationKey, Registration>,
+    key: RegistrationKey,
+    flags: epoll::EventFlags,
+) {
+    let Some(registration) = registrations.remove(&key) else {
+        shared.stale_events.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let _ = epoll::delete(epoll_fd, &registration.descriptor);
+    let (waker, dispatched) = {
+        let mut state = lock(&registration.waiter.state);
+        match std::mem::replace(
+            &mut *state,
+            WaiterState::Ready(ReadyEvent::from_flags(flags)),
+        ) {
+            WaiterState::Pending(waker) => (waker, true),
+            previous => {
+                let cancelled = matches!(previous, WaiterState::Cancelled);
+                *state = previous;
+                (None, !cancelled)
+            }
+        }
+    };
+    release(shared, key);
+    if dispatched {
+        shared.dispatched.fetch_add(1, Ordering::Relaxed);
+    } else {
+        shared.cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+fn sweep_cancelled(
+    epoll_fd: &OwnedFd,
+    shared: &Arc<Shared>,
+    registrations: &mut HashMap<RegistrationKey, Registration>,
+) {
+    let keys = registrations
+        .iter()
+        .filter(|(_, registration)| {
+            matches!(*lock(&registration.waiter.state), WaiterState::Cancelled)
+        })
+        .map(|(key, _)| *key)
+        .collect::<Vec<_>>();
+    for key in keys {
+        if let Some(registration) = registrations.remove(&key) {
+            let _ = epoll::delete(epoll_fd, &registration.descriptor);
+            release(shared, key);
+            shared.cancelled.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 fn fail_waiter(waiter: &Waiter, error: ReactorError) {
@@ -416,6 +667,12 @@ fn cancel_waiter(waiter: &Waiter) {
     if matches!(*state, WaiterState::Pending(_)) {
         *state = WaiterState::Cancelled;
     }
+}
+
+fn begin_shutdown(shared: &Shared) {
+    let _admission = lock(&shared.admission);
+    shared.stopped.store(true, Ordering::Release);
+    let _ = shared.notifier.notify_work();
 }
 
 fn allocate(shared: &Shared) -> Option<RegistrationKey> {
