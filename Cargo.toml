@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/faultkeep-core",
+    "crates/faultkeep-io-uring",
     "crates/faultkeep-testkit",
     "crates/faultkeep-runtime-kernel",
     "examples/foundations",
@@ -13,6 +14,7 @@ edition = "2024"
 rust-version = "1.97.1"
 
 [workspace.dependencies]
+io-uring = "0.7.15"
 proptest = "1.7.0"
 loom = "0.7.2"
 crossbeam-channel = "0.5.15"
