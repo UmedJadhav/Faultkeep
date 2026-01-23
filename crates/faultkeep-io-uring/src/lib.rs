@@ -4,6 +4,9 @@
 #![deny(unsafe_code)]
 
 use io_uring::{IoUring, Probe, opcode};
+use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
+use std::time::Duration;
 
 /// Inclusive supported-kernel range used by explicit startup policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -146,6 +149,66 @@ pub fn probe(entries: u32, supported: KernelReleaseRange) -> CapabilityReport {
     }
 }
 
+/// Owned operation accepted by the ring.
+#[derive(Debug)]
+pub enum Submission {
+    /// Kernel no-op used for health and conformance checks.
+    Nop,
+    /// Read into an initialized owned buffer.
+    Read {
+        /// Owned descriptor retained through the CQE.
+        descriptor: OwnedFd,
+        /// Initialized destination storage retained through the CQE.
+        buffer: Vec<u8>,
+        /// Absolute file offset.
+        offset: u64,
+    },
+    /// Write from an owned immutable buffer.
+    Write {
+        /// Owned descriptor retained through the CQE.
+        descriptor: OwnedFd,
+        /// Source storage retained through the CQE.
+        buffer: Vec<u8>,
+        /// Absolute file offset.
+        offset: u64,
+    },
+    /// Relative kernel timeout with stable boxed timespec storage.
+    Timeout {
+        /// Duration before completion.
+        duration: Duration,
+    },
+    /// Accept one or many connections from an owned listener.
+    Accept {
+        /// Owned listener retained through every CQE.
+        descriptor: OwnedFd,
+        /// Whether one SQE may emit multiple accepted descriptors.
+        multishot: bool,
+    },
+    /// Connect an owned socket to a stable owned address.
+    Connect {
+        /// Owned socket retained through the CQE.
+        descriptor: OwnedFd,
+        /// Destination retained in kernel layout through the CQE.
+        address: SocketAddr,
+    },
+}
+
+/// Unique terminal result for one accepted operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompletionResult {
+    /// Operation completed with a nonnegative kernel result.
+    Completed(u32),
+    /// Cancellation won and the target emitted its terminal CQE.
+    Cancelled,
+    /// Operation completed with a negative errno result.
+    Failed(i32),
+    /// A multishot CQE exceeded the bounded userspace completion budget.
+    ///
+    /// The driver reports this only after a terminal CQE proves that fail-closed
+    /// cancellation ended the operation.
+    Overflow,
+}
+
 fn parse_kernel_release(release: &str) -> Option<(u32, u32)> {
     let mut components = release.split(['.', '-']);
     Some((
@@ -173,5 +236,65 @@ mod tests {
         assert!(range.contains("6.1.0"));
         assert!(range.contains("6.12.99-vendor"));
         assert!(!range.contains("6.13.0"));
+    }
+}
+
+// Temporary ownership lessons; removed when the complete ring suite lands.
+#[cfg(test)]
+mod ownership_tests {
+    use super::{CompletionResult, Submission};
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::time::Duration;
+
+    #[test]
+    fn owned_read_storage_moves_without_reallocating() {
+        let descriptor = OwnedFd::from(File::open("/dev/null").unwrap());
+        let raw = descriptor.as_raw_fd();
+        let buffer = vec![0; 32];
+        let pointer = buffer.as_ptr();
+        let request = Submission::Read {
+            descriptor,
+            buffer,
+            offset: 7,
+        };
+        let Submission::Read {
+            descriptor,
+            buffer,
+            offset,
+        } = request
+        else {
+            panic!("expected owned read");
+        };
+        assert_eq!(descriptor.as_raw_fd(), raw);
+        assert_eq!(buffer.as_ptr(), pointer);
+        assert_eq!(buffer, vec![0; 32]);
+        assert_eq!(offset, 7);
+    }
+
+    #[test]
+    fn owned_write_returns_source_when_matched() {
+        let request = Submission::Write {
+            descriptor: OwnedFd::from(File::open("/dev/null").unwrap()),
+            buffer: b"owned source".to_vec(),
+            offset: 9,
+        };
+        let Submission::Write { buffer, offset, .. } = request else {
+            panic!("expected owned write");
+        };
+        assert_eq!(buffer, b"owned source");
+        assert_eq!(offset, 9);
+    }
+
+    #[test]
+    fn timeout_and_results_are_distinct_values_not_kernel_evidence() {
+        let request = Submission::Timeout {
+            duration: Duration::from_secs(3),
+        };
+        assert!(matches!(request, Submission::Timeout { duration }
+            if duration == Duration::from_secs(3)));
+        assert_ne!(CompletionResult::Cancelled, CompletionResult::Failed(-125));
+        assert_ne!(CompletionResult::Overflow, CompletionResult::Completed(0));
+        assert!(matches!(Submission::Nop, Submission::Nop));
     }
 }
