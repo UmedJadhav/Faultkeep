@@ -1,18 +1,25 @@
-//! Capability evidence from a disposable Linux completion ring.
+//! Safe ownership boundary around one Linux completion ring.
+//!
+//! One mutable `RingDriver` owns the SQ, CQ, and every resource referenced by
+//! the kernel. The only unsafe operation is isolated in `push_owned_entry`; its
+//! preconditions are established by inserting the request into a stable slot
+//! before constructing and publishing its SQE. The second tiny unsafe boundary
+//! converts a successful accept CQE's freshly transferred descriptor to
+//! `OwnedFd`; stale generations are rejected before that conversion.
 
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
 
-use io_uring::{IoUring, Probe, opcode, squeue, types};
+use io_uring::{IoUring, Probe, cqueue, opcode, squeue, types};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::time::Duration;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::time::{Duration, Instant};
 use std::{fmt, io};
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
 const CANCEL_TAG: u64 = 1 << 63;
-#[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
 const MAX_GENERATION: u32 = i32::MAX as u32;
+const CANCELLED_RESULT: i32 = -125;
 
 /// Inclusive supported-kernel range used by explicit startup policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -169,7 +176,6 @@ pub struct RingConfig {
 }
 
 impl RingConfig {
-    #[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
     fn validate(self) -> Result<Self, BuildError> {
         if self.entries < 2
             || !self.entries.is_power_of_two()
@@ -201,12 +207,10 @@ impl OperationId {
         self.generation
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
     const fn encode(self) -> u64 {
         (self.generation as u64) << 32 | self.slot as u64
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
     const fn decode(value: u64) -> Self {
         Self {
             slot: value as u32,
@@ -260,7 +264,6 @@ pub enum Submission {
 }
 
 #[derive(Debug)]
-#[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
 enum KernelResource {
     Nop,
     Read {
@@ -387,7 +390,6 @@ struct AcceptAddress {
     length: Box<libc::socklen_t>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
 impl AcceptAddress {
     fn ipv6() -> Self {
         Self {
@@ -411,7 +413,6 @@ impl AcceptAddress {
 }
 
 #[derive(Debug)]
-#[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
 enum SocketAddressStorage {
     V4(Box<libc::sockaddr_in>),
     V6(Box<libc::sockaddr_in6>),
@@ -440,7 +441,6 @@ impl SocketAddressStorage {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
     fn pointer_and_length(&self) -> (*const libc::sockaddr, libc::socklen_t) {
         match self {
             Self::V4(address) => (
@@ -520,7 +520,6 @@ pub struct SubmitError {
 }
 
 impl SubmitError {
-    #[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
     fn new(kind: SubmitErrorKind, submission: Submission) -> Self {
         Self { kind, submission }
     }
@@ -570,10 +569,349 @@ pub struct ShutdownReport {
     pub unfinished: Vec<OperationId>,
 }
 
-// Temporary direct resource argument; the driver will supply ActiveOperation.
-#[cfg_attr(not(test), allow(dead_code))]
-fn build_entry(resource: &mut KernelResource, id: OperationId) -> squeue::Entry {
-    let entry = match resource {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OperationState {
+    Submitted,
+    CancelRequested,
+}
+
+#[derive(Debug)]
+struct Slot {
+    generation: u32,
+    operation: Option<ActiveOperation>,
+}
+
+#[derive(Debug)]
+struct ActiveOperation {
+    state: OperationState,
+    resource: KernelResource,
+    overflowed: bool,
+}
+
+/// Single-owner ring, resource table, and bounded CQ drain.
+///
+/// Active operations and queued completions share the configured operation
+/// budget, so a slow consumer backpressures new submission. When a multishot
+/// operation fills that budget, later nonterminal CQEs are discarded and their
+/// accepted descriptors are closed while cancellation is requested. The driver
+/// retains the operation resource until the target's terminal CQE and then emits
+/// one [`CompletionResult::Overflow`] result.
+pub struct RingDriver {
+    ring: IoUring,
+    slots: Vec<Slot>,
+    free: Vec<usize>,
+    completions: VecDeque<Completion>,
+    accepting: bool,
+    active: usize,
+}
+
+impl fmt::Debug for RingDriver {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RingDriver")
+            .field("capacity", &self.slots.len())
+            .field("active", &self.active)
+            .field("accepting", &self.accepting)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RingDriver {
+    /// Creates a real completion ring and its bounded ownership table.
+    pub fn new(config: RingConfig) -> Result<Self, BuildError> {
+        let config = config.validate()?;
+        let ring = IoUring::new(config.entries).map_err(BuildError::Io)?;
+        Ok(Self {
+            ring,
+            slots: (0..config.maximum_operations)
+                .map(|_| Slot {
+                    generation: 1,
+                    operation: None,
+                })
+                .collect(),
+            free: (0..config.maximum_operations).rev().collect(),
+            completions: VecDeque::with_capacity(config.maximum_operations),
+            accepting: true,
+            active: 0,
+        })
+    }
+
+    /// Publishes an operation to the SQ or returns it intact on backpressure.
+    pub fn submit(&mut self, submission: Submission) -> Result<OperationId, SubmitError> {
+        if !self.accepting {
+            return Err(SubmitError::new(SubmitErrorKind::Closed, submission));
+        }
+        if self.active.saturating_add(self.completions.len()) >= self.slots.len() {
+            return Err(SubmitError::new(SubmitErrorKind::Full, submission));
+        }
+        let Some(index) = self.free.pop() else {
+            return Err(SubmitError::new(SubmitErrorKind::Full, submission));
+        };
+        let slot = &mut self.slots[index];
+        let id = OperationId {
+            slot: u32::try_from(index).expect("validated table bound fits u32"),
+            generation: slot.generation,
+        };
+        slot.operation = Some(ActiveOperation {
+            state: OperationState::Submitted,
+            resource: submission.into(),
+            overflowed: false,
+        });
+        let entry = build_entry(
+            slot.operation
+                .as_mut()
+                .expect("operation was inserted before SQE construction"),
+            id,
+        );
+        if push_owned_entry(&mut self.ring, &entry).is_err() {
+            let operation = slot
+                .operation
+                .take()
+                .expect("operation remains owned on SQ full");
+            self.free.push(index);
+            return Err(SubmitError::new(
+                SubmitErrorKind::Full,
+                operation.resource.into(),
+            ));
+        }
+        self.active += 1;
+        Ok(id)
+    }
+
+    /// Flushes queued SQEs to the kernel without waiting for completion.
+    pub fn flush(&self) -> io::Result<usize> {
+        self.ring.submit()
+    }
+
+    /// Flushes queued SQEs and waits for at least one CQE.
+    pub fn wait(&self) -> io::Result<usize> {
+        self.ring.submit_and_wait(1)
+    }
+
+    /// Requests kernel cancellation while retaining the target resource.
+    pub fn cancel(&mut self, id: OperationId) -> Result<(), CancelError> {
+        let Some(operation) = operation_mut(&mut self.slots, id) else {
+            return Err(CancelError::Unknown);
+        };
+        if operation.state == OperationState::CancelRequested {
+            return Ok(());
+        }
+        let entry = opcode::AsyncCancel::new(id.encode())
+            .build()
+            .user_data(id.encode() | CANCEL_TAG);
+        push_owned_entry(&mut self.ring, &entry).map_err(|_| CancelError::Full)?;
+        operation.state = OperationState::CancelRequested;
+        Ok(())
+    }
+
+    /// Drains every currently visible CQE and returns the number processed.
+    pub fn drain_completions(&mut self) -> usize {
+        let mut count = 0_usize;
+        loop {
+            let event = {
+                let mut queue = self.ring.completion();
+                queue
+                    .next()
+                    .map(|entry| (entry.user_data(), entry.result(), entry.flags()))
+            };
+            let Some((user_data, result, flags)) = event else {
+                break;
+            };
+            self.apply_cqe(user_data, result, flags);
+            count = count.saturating_add(1);
+        }
+        self.retry_overflow_cancellations();
+        count
+    }
+
+    /// Returns the next exactly-once terminal completion.
+    pub fn pop_completion(&mut self) -> Option<Completion> {
+        self.completions.pop_front()
+    }
+
+    /// Returns the number of completions waiting for the caller.
+    #[must_use]
+    pub fn queued_completions(&self) -> usize {
+        self.completions.len()
+    }
+
+    /// Returns the shared active-operation and queued-completion budget.
+    #[must_use]
+    pub fn completion_capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns the number of kernel-owned operations.
+    pub const fn active(&self) -> usize {
+        self.active
+    }
+
+    /// Rejects admission, requests cancellation, and drains until `deadline`.
+    pub fn shutdown(&mut self, deadline: Instant) -> ShutdownReport {
+        self.accepting = false;
+        let _ = self.flush();
+        while self.active != 0 && Instant::now() < deadline {
+            let ids = self.active_ids();
+            for id in ids {
+                match self.cancel(id) {
+                    Ok(()) | Err(CancelError::Unknown) => {}
+                    Err(CancelError::Full) => break,
+                }
+            }
+            let _ = self.flush();
+            self.drain_completions();
+            std::thread::yield_now();
+        }
+        ShutdownReport {
+            drained: self.active == 0,
+            unfinished: self.active_ids(),
+        }
+    }
+
+    fn active_ids(&self) -> Vec<OperationId> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                slot.operation.as_ref().map(|_| OperationId {
+                    slot: u32::try_from(index).expect("validated table bound fits u32"),
+                    generation: slot.generation,
+                })
+            })
+            .collect()
+    }
+
+    fn retry_overflow_cancellations(&mut self) {
+        let pending = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                let slot_index = u32::try_from(index).ok()?;
+                slot.operation
+                    .as_ref()
+                    .filter(|operation| {
+                        operation.overflowed && operation.state == OperationState::Submitted
+                    })
+                    .map(|_| OperationId {
+                        slot: slot_index,
+                        generation: slot.generation,
+                    })
+            })
+            .collect::<Vec<_>>();
+        for id in pending {
+            if self.cancel(id) == Err(CancelError::Full) {
+                break;
+            }
+        }
+    }
+
+    fn apply_cqe(&mut self, user_data: u64, result: i32, flags: u32) {
+        if user_data & CANCEL_TAG != 0 {
+            return;
+        }
+        let id = OperationId::decode(user_data);
+        let Some(index) = live_index(&self.slots, id) else {
+            return;
+        };
+        let more = cqueue::more(flags);
+        let is_accept = matches!(
+            self.slots[index]
+                .operation
+                .as_ref()
+                .map(|operation| &operation.resource),
+            Some(KernelResource::Accept { .. })
+        );
+        let accepted_descriptor = (is_accept && result >= 0).then(|| own_accepted_fd(result));
+        if more {
+            if self.active.saturating_add(self.completions.len()) >= self.slots.len() {
+                if let Some(operation) = operation_mut(&mut self.slots, id) {
+                    operation.overflowed = true;
+                }
+                // SQ pressure can delay this cancellation. Later CQEs and the
+                // shutdown loop retry while the resource remains owned.
+                let _ = self.cancel(id);
+                return;
+            }
+            self.completions.push_back(Completion {
+                id,
+                result: if result >= 0 {
+                    CompletionResult::Completed(result as u32)
+                } else {
+                    CompletionResult::Failed(result)
+                },
+                submission: None,
+                accepted_descriptor,
+                more: true,
+            });
+            return;
+        }
+        let operation = self.slots[index]
+            .operation
+            .take()
+            .expect("live index contains an operation");
+        let completion_result = if operation.overflowed {
+            CompletionResult::Overflow
+        } else if result == CANCELLED_RESULT && operation.state == OperationState::CancelRequested {
+            CompletionResult::Cancelled
+        } else if result >= 0 {
+            CompletionResult::Completed(result as u32)
+        } else {
+            CompletionResult::Failed(result)
+        };
+        let accepted_descriptor = (!operation.overflowed)
+            .then_some(accepted_descriptor)
+            .flatten();
+        self.completions.push_back(Completion {
+            id,
+            result: completion_result,
+            submission: Some(operation.resource.into()),
+            accepted_descriptor,
+            more: false,
+        });
+        self.active = self.active.saturating_sub(1);
+        if self.slots[index].generation < MAX_GENERATION {
+            self.slots[index].generation += 1;
+            self.free.push(index);
+        }
+    }
+}
+
+impl Drop for RingDriver {
+    fn drop(&mut self) {
+        if self.active == 0 {
+            return;
+        }
+        self.accepting = false;
+        let _ = self.flush();
+        while self.active != 0 {
+            for id in self.active_ids() {
+                let _ = self.cancel(id);
+            }
+            if self.ring.submit_and_wait(1).is_err() {
+                self.leak_active_resources();
+                break;
+            }
+            self.drain_completions();
+        }
+    }
+}
+
+impl RingDriver {
+    fn leak_active_resources(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(operation) = slot.operation.take() {
+                // A fatal ring failure cannot prove that the kernel stopped borrowing
+                // pointers. Leaking is preferable to releasing potentially borrowed memory.
+                std::mem::forget(operation);
+            }
+        }
+        self.active = 0;
+    }
+}
+
+fn build_entry(operation: &mut ActiveOperation, id: OperationId) -> squeue::Entry {
+    let entry = match &mut operation.resource {
         KernelResource::Nop => opcode::Nop::new().build(),
         KernelResource::Read {
             descriptor,
@@ -620,6 +958,38 @@ fn build_entry(resource: &mut KernelResource, id: OperationId) -> squeue::Entry 
         }
     };
     entry.user_data(id.encode())
+}
+
+#[allow(unsafe_code)]
+fn push_owned_entry(ring: &mut IoUring, entry: &squeue::Entry) -> Result<(), squeue::PushError> {
+    let mut queue = ring.submission();
+    // SAFETY: Every pointer and descriptor referenced by `entry` belongs to an
+    // ActiveOperation already stored in RingDriver.slots. Slots never move, resize,
+    // or release that resource until its target CQE is drained. RingDriver's `&mut
+    // self` API also guarantees this is the sole SubmissionQueue producer.
+    unsafe { queue.push(entry) }
+}
+
+#[allow(unsafe_code)]
+fn own_accepted_fd(result: i32) -> OwnedFd {
+    // SAFETY: `apply_cqe` invokes this only for a nonnegative CQE belonging to a
+    // live Accept slot. Its generation check rejects stale CQEs before conversion.
+    // A one-shot slot is removed immediately, while each multishot CQE transfers a
+    // distinct fresh descriptor. OwnedFd is retained in Completion and closes once.
+    unsafe { OwnedFd::from_raw_fd(result) }
+}
+
+fn live_index(slots: &[Slot], id: OperationId) -> Option<usize> {
+    let index = usize::try_from(id.slot).ok()?;
+    slots
+        .get(index)
+        .filter(|slot| slot.generation == id.generation && slot.operation.is_some())?;
+    Some(index)
+}
+
+fn operation_mut(slots: &mut [Slot], id: OperationId) -> Option<&mut ActiveOperation> {
+    let index = live_index(slots, id)?;
+    slots[index].operation.as_mut()
 }
 
 fn parse_kernel_release(release: &str) -> Option<(u32, u32)> {
@@ -721,14 +1091,18 @@ mod entry_tests {
             ),
         ];
         for (request, expected) in cases {
-            let mut resource = KernelResource::from(request);
-            let entry = build_entry(&mut resource, id);
+            let mut operation = ActiveOperation {
+                state: OperationState::Submitted,
+                resource: request.into(),
+                overflowed: false,
+            };
+            let entry = build_entry(&mut operation, id);
             assert_eq!(entry.get_opcode(), u32::from(expected));
             assert_eq!(entry.get_user_data(), id.encode());
             assert_eq!(entry.get_user_data() & CANCEL_TAG, 0);
             // Only construction is tested: /dev/null is not a socket and no
             // entry is ever pushed, submitted, or executed by the kernel.
-            let _returned = Submission::from(resource);
+            let _returned = Submission::from(operation.resource);
         }
     }
 }
