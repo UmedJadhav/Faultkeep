@@ -12,6 +12,9 @@ crossbeam-channel.workspace = true
 crossbeam-deque.workspace = true
 faultkeep-core = { version = "=0.0.0", path = "../faultkeep-core" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+faultkeep-io-uring.workspace = true
+
 [dev-dependencies]
 proptest.workspace = true
 loom.workspace = true

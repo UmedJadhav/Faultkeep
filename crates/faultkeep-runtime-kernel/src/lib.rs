@@ -4,6 +4,8 @@ pub mod actor;
 pub mod async_actor;
 pub mod cancellation;
 #[cfg(target_os = "linux")]
+pub mod completion_io;
+#[cfg(target_os = "linux")]
 pub mod epoll_reactor;
 pub mod executor;
 pub mod group_restart;

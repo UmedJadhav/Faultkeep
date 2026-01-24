@@ -131,6 +131,7 @@ dependencies = [
  "crossbeam-channel",
  "crossbeam-deque",
  "faultkeep-core",
+ "faultkeep-io-uring",
  "faultkeep-testkit",
  "loom",
  "proptest",
