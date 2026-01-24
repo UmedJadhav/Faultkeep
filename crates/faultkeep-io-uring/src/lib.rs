@@ -10,12 +10,14 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
 
-use io_uring::{IoUring, Probe, cqueue, opcode, squeue, types};
 use std::collections::VecDeque;
+use std::fmt;
+use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
-use std::{fmt, io};
+
+use io_uring::{IoUring, Probe, cqueue, opcode, squeue, types};
 
 const CANCEL_TAG: u64 = 1 << 63;
 const MAX_GENERATION: u32 = i32::MAX as u32;
@@ -486,89 +488,6 @@ pub struct Completion {
     pub more: bool,
 }
 
-/// Ring construction failure.
-#[derive(Debug)]
-pub enum BuildError {
-    /// Invalid ring or operation-table bound.
-    InvalidConfig,
-    /// Kernel ring creation failed.
-    Io(io::Error),
-}
-
-impl fmt::Display for BuildError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-
-impl std::error::Error for BuildError {}
-
-/// Submission rejection category.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SubmitErrorKind {
-    /// Operation or SQ capacity is exhausted.
-    Full,
-    /// Shutdown has closed admission.
-    Closed,
-}
-
-/// Submission failure returning all caller-owned resources.
-#[derive(Debug)]
-pub struct SubmitError {
-    kind: SubmitErrorKind,
-    submission: Submission,
-}
-
-impl SubmitError {
-    fn new(kind: SubmitErrorKind, submission: Submission) -> Self {
-        Self { kind, submission }
-    }
-
-    /// Returns the rejection category.
-    pub const fn kind(&self) -> SubmitErrorKind {
-        self.kind
-    }
-
-    /// Returns the original owned operation.
-    pub fn into_submission(self) -> Submission {
-        self.submission
-    }
-}
-
-impl fmt::Display for SubmitError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "ring submission rejected: {:?}", self.kind)
-    }
-}
-
-impl std::error::Error for SubmitError {}
-
-/// Cancellation request failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CancelError {
-    /// Identity is stale or unknown.
-    Unknown,
-    /// SQ has no room for the cancellation request.
-    Full,
-}
-
-impl fmt::Display for CancelError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "ring cancellation rejected: {self:?}")
-    }
-}
-
-impl std::error::Error for CancelError {}
-
-/// Deadline-bounded shutdown evidence.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ShutdownReport {
-    /// Every submitted operation emitted its terminal CQE.
-    pub drained: bool,
-    /// Resources still retained because terminal proof is absent.
-    pub unfinished: Vec<OperationId>,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OperationState {
     Submitted,
@@ -998,6 +917,89 @@ fn parse_kernel_release(release: &str) -> Option<(u32, u32)> {
         components.next()?.parse().ok()?,
         components.next()?.parse().ok()?,
     ))
+}
+
+/// Ring construction failure.
+#[derive(Debug)]
+pub enum BuildError {
+    /// Invalid ring or operation-table bound.
+    InvalidConfig,
+    /// Kernel ring creation failed.
+    Io(io::Error),
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// Submission rejection category.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmitErrorKind {
+    /// Operation or SQ capacity is exhausted.
+    Full,
+    /// Shutdown has closed admission.
+    Closed,
+}
+
+/// Submission failure returning all caller-owned resources.
+#[derive(Debug)]
+pub struct SubmitError {
+    kind: SubmitErrorKind,
+    submission: Submission,
+}
+
+impl SubmitError {
+    fn new(kind: SubmitErrorKind, submission: Submission) -> Self {
+        Self { kind, submission }
+    }
+
+    /// Returns the rejection category.
+    pub const fn kind(&self) -> SubmitErrorKind {
+        self.kind
+    }
+
+    /// Returns the original owned operation.
+    pub fn into_submission(self) -> Submission {
+        self.submission
+    }
+}
+
+impl fmt::Display for SubmitError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "ring submission rejected: {:?}", self.kind)
+    }
+}
+
+impl std::error::Error for SubmitError {}
+
+/// Cancellation request failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CancelError {
+    /// Identity is stale or unknown.
+    Unknown,
+    /// SQ has no room for the cancellation request.
+    Full,
+}
+
+impl fmt::Display for CancelError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "ring cancellation rejected: {self:?}")
+    }
+}
+
+impl std::error::Error for CancelError {}
+
+/// Deadline-bounded shutdown evidence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShutdownReport {
+    /// Every submitted operation emitted its terminal CQE.
+    pub drained: bool,
+    /// Resources still retained because terminal proof is absent.
+    pub unfinished: Vec<OperationId>,
 }
 
 #[cfg(test)]
