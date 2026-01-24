@@ -10,6 +10,9 @@ publish = false
 io-uring.workspace = true
 libc = "0.2.189"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix.workspace = true
+
 [lints.rust]
 missing_docs = "warn"
 unsafe_code = "deny"

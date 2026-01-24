@@ -3,7 +3,8 @@
 #![cfg(target_os = "linux")]
 
 use std::fs::File;
-use std::os::fd::OwnedFd;
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use faultkeep_io_uring::{
@@ -132,4 +133,266 @@ fn shutdown_drains_submitted_timeout() {
         .unwrap();
     let report = driver.shutdown(Instant::now() + Duration::from_secs(2));
     assert!(report.drained, "unfinished: {:?}", report.unfinished);
+}
+
+#[test]
+fn accept_returns_one_owned_descriptor_that_closes_on_drop() {
+    let Some(mut driver) = driver(4, 1) else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let id = driver
+        .submit(Submission::Accept {
+            descriptor: OwnedFd::from(listener),
+            multishot: false,
+        })
+        .unwrap();
+    driver.flush().unwrap();
+    let client = TcpStream::connect(address).unwrap();
+    driver.wait().unwrap();
+    driver.drain_completions();
+    let completion = driver.pop_completion().unwrap();
+    assert_eq!(completion.id, id);
+    assert!(!completion.more);
+    let accepted = completion.accepted_descriptor.unwrap();
+    let accepted_raw = accepted.as_raw_fd();
+    assert!(std::path::Path::new(&format!("/proc/self/fd/{accepted_raw}")).exists());
+    drop(accepted);
+    assert!(!std::path::Path::new(&format!("/proc/self/fd/{accepted_raw}")).exists());
+    drop(client);
+}
+
+#[test]
+fn connect_retains_socket_and_address_until_terminal_cqe() {
+    let Some(mut driver) = driver(4, 1) else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let socket = rustix::net::socket(
+        rustix::net::AddressFamily::INET,
+        rustix::net::SocketType::STREAM,
+        None,
+    )
+    .unwrap();
+    let id = driver
+        .submit(Submission::Connect {
+            descriptor: socket,
+            address,
+        })
+        .unwrap();
+    driver.wait().unwrap();
+    driver.drain_completions();
+    let completion = driver.pop_completion().unwrap();
+    assert_eq!(completion.id, id);
+    assert_eq!(completion.result, CompletionResult::Completed(0));
+    assert!(matches!(
+        completion.submission,
+        Some(Submission::Connect { .. })
+    ));
+    let _accepted = listener.accept().unwrap();
+}
+
+#[test]
+fn multishot_accept_keeps_listener_until_terminal_cqe() {
+    let Some(mut driver) = driver(8, 2) else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let id = driver
+        .submit(Submission::Accept {
+            descriptor: OwnedFd::from(listener),
+            multishot: true,
+        })
+        .unwrap();
+    driver.flush().unwrap();
+    let clients = [
+        TcpStream::connect(address).unwrap(),
+        TcpStream::connect(address).unwrap(),
+    ];
+    let mut accepted = Vec::new();
+    while accepted.len() < 2 {
+        driver.wait().unwrap();
+        driver.drain_completions();
+        while let Some(completion) = driver.pop_completion() {
+            assert_eq!(completion.id, id);
+            assert!(completion.more);
+            accepted.push(completion.accepted_descriptor.unwrap());
+        }
+    }
+    assert_eq!(driver.active(), 1);
+    driver.cancel(id).unwrap();
+    while driver.active() != 0 {
+        driver.wait().unwrap();
+        driver.drain_completions();
+    }
+    let terminal = driver.pop_completion().unwrap();
+    assert!(!terminal.more);
+    assert_eq!(terminal.result, CompletionResult::Cancelled);
+    drop(accepted);
+    drop(clients);
+}
+
+#[test]
+fn refused_connect_surfaces_negative_errno() {
+    let Some(mut driver) = driver(4, 1) else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let socket = rustix::net::socket(
+        rustix::net::AddressFamily::INET,
+        rustix::net::SocketType::STREAM,
+        None,
+    )
+    .unwrap();
+    driver
+        .submit(Submission::Connect {
+            descriptor: socket,
+            address,
+        })
+        .unwrap();
+    driver.wait().unwrap();
+    driver.drain_completions();
+    assert!(matches!(
+        driver.pop_completion().unwrap().result,
+        CompletionResult::Failed(error) if error < 0
+    ));
+}
+
+#[test]
+fn tiny_cq_preserves_every_completion_during_overflow_pressure() {
+    let Some(mut driver) = driver(2, 16) else {
+        return;
+    };
+    let mut submitted = 0;
+    while submitted < 16 {
+        match driver.submit(Submission::Nop) {
+            Ok(_) => submitted += 1,
+            Err(error) if error.kind() == SubmitErrorKind::Full => {
+                driver.flush().unwrap();
+            }
+            Err(error) => panic!("unexpected submission error: {error}"),
+        }
+        if submitted % 2 == 0 {
+            driver.flush().unwrap();
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut completed = 0;
+    while completed < submitted && Instant::now() < deadline {
+        driver.flush().unwrap();
+        driver.drain_completions();
+        while driver.pop_completion().is_some() {
+            completed += 1;
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(completed, submitted);
+}
+
+#[test]
+fn multishot_completion_saturation_cancels_and_backpressures_submission() {
+    let Some(mut driver) = driver(8, 2) else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let id = driver
+        .submit(Submission::Accept {
+            descriptor: OwnedFd::from(listener),
+            multishot: true,
+        })
+        .unwrap();
+    driver.flush().unwrap();
+
+    let first_client = TcpStream::connect(address).unwrap();
+    driver.wait().unwrap();
+    driver.drain_completions();
+    assert_eq!(driver.queued_completions(), 1);
+    assert_eq!(driver.completion_capacity(), 2);
+
+    let second_client = TcpStream::connect(address).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while driver.active() != 0 && Instant::now() < deadline {
+        driver.flush().unwrap();
+        driver.wait().unwrap();
+        driver.drain_completions();
+        assert!(driver.queued_completions() <= driver.completion_capacity());
+    }
+    assert_eq!(driver.active(), 0);
+    assert_eq!(driver.queued_completions(), 2);
+    assert_eq!(
+        driver.submit(Submission::Nop).unwrap_err().kind(),
+        SubmitErrorKind::Full
+    );
+
+    let completions = [
+        driver.pop_completion().unwrap(),
+        driver.pop_completion().unwrap(),
+    ];
+    assert_eq!(
+        completions
+            .iter()
+            .filter(|completion| completion.id == id && completion.more)
+            .count(),
+        1
+    );
+    assert_eq!(
+        completions
+            .iter()
+            .filter(|completion| {
+                completion.id == id
+                    && !completion.more
+                    && completion.result == CompletionResult::Overflow
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        completions
+            .iter()
+            .filter(|completion| completion.accepted_descriptor.is_some())
+            .count(),
+        1
+    );
+    drop(first_client);
+    drop(second_client);
+}
+
+#[test]
+fn shutdown_preserves_the_bounded_completion_budget() {
+    let Some(mut driver) = driver(8, 2) else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    driver
+        .submit(Submission::Accept {
+            descriptor: OwnedFd::from(listener),
+            multishot: true,
+        })
+        .unwrap();
+    driver.flush().unwrap();
+    let client = TcpStream::connect(address).unwrap();
+    driver.wait().unwrap();
+    driver.drain_completions();
+    assert_eq!(driver.queued_completions(), 1);
+
+    let report = driver.shutdown(Instant::now() + Duration::from_secs(2));
+    assert!(report.drained, "unfinished: {:?}", report.unfinished);
+    assert!(driver.queued_completions() <= driver.completion_capacity());
+    let completions = std::iter::from_fn(|| driver.pop_completion()).collect::<Vec<_>>();
+    assert_eq!(completions.len(), 2);
+    assert_eq!(
+        completions
+            .iter()
+            .filter(|completion| !completion.more)
+            .count(),
+        1
+    );
+    drop(client);
 }
