@@ -8,6 +8,7 @@ publish = false
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring.workspace = true
+libc = "0.2.189"
 
 [lints.rust]
 missing_docs = "warn"

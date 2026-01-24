@@ -3,7 +3,7 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
 
-use io_uring::{IoUring, Probe, opcode};
+use io_uring::{IoUring, Probe, opcode, types};
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
@@ -259,6 +259,202 @@ pub enum Submission {
     },
 }
 
+#[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
+enum KernelResource {
+    Nop,
+    Read {
+        descriptor: OwnedFd,
+        buffer: Vec<u8>,
+        offset: u64,
+    },
+    Write {
+        descriptor: OwnedFd,
+        buffer: Vec<u8>,
+        offset: u64,
+    },
+    Timeout {
+        duration: Duration,
+        timespec: Box<types::Timespec>,
+    },
+    Accept {
+        descriptor: OwnedFd,
+        multishot: bool,
+        peer: AcceptAddress,
+    },
+    Connect {
+        descriptor: OwnedFd,
+        address: SocketAddr,
+        storage: SocketAddressStorage,
+    },
+}
+
+impl From<Submission> for KernelResource {
+    fn from(submission: Submission) -> Self {
+        match submission {
+            Submission::Nop => Self::Nop,
+            Submission::Read {
+                descriptor,
+                buffer,
+                offset,
+            } => Self::Read {
+                descriptor,
+                buffer,
+                offset,
+            },
+            Submission::Write {
+                descriptor,
+                buffer,
+                offset,
+            } => Self::Write {
+                descriptor,
+                buffer,
+                offset,
+            },
+            Submission::Timeout { duration } => Self::Timeout {
+                duration,
+                timespec: Box::new(duration.into()),
+            },
+            Submission::Accept {
+                descriptor,
+                multishot,
+            } => Self::Accept {
+                descriptor,
+                multishot,
+                peer: AcceptAddress::ipv6(),
+            },
+            Submission::Connect {
+                descriptor,
+                address,
+            } => Self::Connect {
+                descriptor,
+                address,
+                storage: SocketAddressStorage::new(address),
+            },
+        }
+    }
+}
+
+impl From<KernelResource> for Submission {
+    fn from(resource: KernelResource) -> Self {
+        match resource {
+            KernelResource::Nop => Self::Nop,
+            KernelResource::Read {
+                descriptor,
+                buffer,
+                offset,
+            } => Self::Read {
+                descriptor,
+                buffer,
+                offset,
+            },
+            KernelResource::Write {
+                descriptor,
+                buffer,
+                offset,
+            } => Self::Write {
+                descriptor,
+                buffer,
+                offset,
+            },
+            KernelResource::Timeout {
+                duration,
+                timespec: _,
+            } => Self::Timeout { duration },
+            KernelResource::Accept {
+                descriptor,
+                multishot,
+                peer: _,
+            } => Self::Accept {
+                descriptor,
+                multishot,
+            },
+            KernelResource::Connect {
+                descriptor,
+                address,
+                storage: _,
+            } => Self::Connect {
+                descriptor,
+                address,
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AcceptAddress {
+    address: Box<libc::sockaddr_in6>,
+    length: Box<libc::socklen_t>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
+impl AcceptAddress {
+    fn ipv6() -> Self {
+        Self {
+            address: Box::new(libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: 0,
+                sin6_flowinfo: 0,
+                sin6_addr: libc::in6_addr { s6_addr: [0; 16] },
+                sin6_scope_id: 0,
+            }),
+            length: Box::new(std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t),
+        }
+    }
+
+    fn pointers(&mut self) -> (*mut libc::sockaddr, *mut libc::socklen_t) {
+        (
+            std::ptr::from_mut(self.address.as_mut()).cast(),
+            self.length.as_mut(),
+        )
+    }
+}
+
+#[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
+enum SocketAddressStorage {
+    V4(Box<libc::sockaddr_in>),
+    V6(Box<libc::sockaddr_in6>),
+}
+
+impl SocketAddressStorage {
+    fn new(address: SocketAddr) -> Self {
+        match address {
+            SocketAddr::V4(address) => Self::V4(Box::new(libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: address.port().to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(address.ip().octets()),
+                },
+                sin_zero: [0; 8],
+            })),
+            SocketAddr::V6(address) => Self::V6(Box::new(libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: address.port().to_be(),
+                sin6_flowinfo: address.flowinfo(),
+                sin6_addr: libc::in6_addr {
+                    s6_addr: address.ip().octets(),
+                },
+                sin6_scope_id: address.scope_id(),
+            })),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
+    fn pointer_and_length(&self) -> (*const libc::sockaddr, libc::socklen_t) {
+        match self {
+            Self::V4(address) => (
+                std::ptr::from_ref(address.as_ref()).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ),
+            Self::V6(address) => (
+                std::ptr::from_ref(address.as_ref()).cast(),
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            ),
+        }
+    }
+}
+
 /// Unique terminal result for one accepted operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompletionResult {
@@ -469,6 +665,73 @@ mod identity_tests {
         );
     }
 }
+
+// Temporary stable-storage lessons; removed after frozen conformance lands.
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[test]
+    fn moved_timeout_keeps_boxed_kernel_storage_and_returns_duration() {
+        let resource = KernelResource::from(Submission::Timeout {
+            duration: Duration::from_secs(2),
+        });
+        let pointer = match &resource {
+            KernelResource::Timeout { timespec, .. } => std::ptr::from_ref(timespec.as_ref()),
+            _ => panic!("expected timeout storage"),
+        };
+        let moved = Box::new(resource);
+        let KernelResource::Timeout { timespec, .. } = moved.as_ref() else {
+            panic!("expected timeout storage");
+        };
+        assert_eq!(pointer, std::ptr::from_ref(timespec.as_ref()));
+        assert!(
+            matches!(Submission::from(*moved), Submission::Timeout { duration }
+            if duration == Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn address_storage_has_stable_layout_and_valid_lengths() {
+        let mut resource = KernelResource::from(Submission::Accept {
+            descriptor: OwnedFd::from(std::fs::File::open("/dev/null").unwrap()),
+            multishot: false,
+        });
+        let KernelResource::Accept { peer, .. } = &mut resource else {
+            panic!("expected accept storage");
+        };
+        let before = peer.pointers();
+        let mut moved_resource = Box::new(resource);
+        let KernelResource::Accept { peer: moved, .. } = moved_resource.as_mut() else {
+            panic!("expected accept storage");
+        };
+        assert_eq!(before, moved.pointers());
+        assert_eq!(
+            *moved.length as usize,
+            std::mem::size_of::<libc::sockaddr_in6>()
+        );
+        for (text, expected) in [
+            ("127.0.0.1:8000", std::mem::size_of::<libc::sockaddr_in>()),
+            ("[::1]:8000", std::mem::size_of::<libc::sockaddr_in6>()),
+        ] {
+            let resource = KernelResource::from(Submission::Connect {
+                descriptor: OwnedFd::from(std::fs::File::open("/dev/null").unwrap()),
+                address: text.parse().unwrap(),
+            });
+            let KernelResource::Connect { storage, .. } = &resource else {
+                panic!("expected connect storage");
+            };
+            let before = storage.pointer_and_length();
+            let moved = Box::new(resource);
+            let KernelResource::Connect { storage, .. } = moved.as_ref() else {
+                panic!("expected connect storage");
+            };
+            assert_eq!(before, storage.pointer_and_length());
+            assert_eq!(before.1 as usize, expected);
+        }
+    }
+}
+
 // Temporary ownership lessons; removed when the complete ring suite lands.
 #[cfg(test)]
 mod ownership_tests {
