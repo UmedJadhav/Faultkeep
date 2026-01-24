@@ -7,6 +7,12 @@ use io_uring::{IoUring, Probe, opcode};
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
+use std::{fmt, io};
+
+#[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
+const CANCEL_TAG: u64 = 1 << 63;
+#[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
+const MAX_GENERATION: u32 = i32::MAX as u32;
 
 /// Inclusive supported-kernel range used by explicit startup policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,6 +155,66 @@ pub fn probe(entries: u32, supported: KernelReleaseRange) -> CapabilityReport {
     }
 }
 
+/// Bounded ring and operation-table configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RingConfig {
+    /// Power-of-two SQ entry count.
+    pub entries: u32,
+    /// Maximum operations whose resources may be kernel-held.
+    ///
+    /// This is also the combined budget for active operations and queued
+    /// completions. Multishot CQEs beyond that budget are discarded, any
+    /// transferred descriptor is closed, and the operation is cancelled.
+    pub maximum_operations: usize,
+}
+
+impl RingConfig {
+    #[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
+    fn validate(self) -> Result<Self, BuildError> {
+        if self.entries < 2
+            || !self.entries.is_power_of_two()
+            || self.maximum_operations == 0
+            || self.maximum_operations > i32::MAX as usize
+        {
+            Err(BuildError::InvalidConfig)
+        } else {
+            Ok(self)
+        }
+    }
+}
+
+/// Generation-fenced operation identity stored in SQE/CQE user data.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct OperationId {
+    slot: u32,
+    generation: u32,
+}
+
+impl OperationId {
+    /// Returns the bounded table slot.
+    pub const fn slot(self) -> u32 {
+        self.slot
+    }
+
+    /// Returns the non-wrapping slot generation.
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
+    const fn encode(self) -> u64 {
+        (self.generation as u64) << 32 | self.slot as u64
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
+    const fn decode(value: u64) -> Self {
+        Self {
+            slot: value as u32,
+            generation: ((value >> 32) as u32) & MAX_GENERATION,
+        }
+    }
+}
+
 /// Owned operation accepted by the ring.
 #[derive(Debug)]
 pub enum Submission {
@@ -209,6 +275,105 @@ pub enum CompletionResult {
     Overflow,
 }
 
+/// Terminal completion and its returned owned resources.
+#[derive(Debug)]
+pub struct Completion {
+    /// Generation-fenced identity.
+    pub id: OperationId,
+    /// Exactly-once result.
+    pub result: CompletionResult,
+    /// Operation resources returned after terminal kernel proof.
+    pub submission: Option<Submission>,
+    /// Fresh accepted descriptor for an accept CQE.
+    pub accepted_descriptor: Option<OwnedFd>,
+    /// Whether a multishot operation remains active after this CQE.
+    pub more: bool,
+}
+
+/// Ring construction failure.
+#[derive(Debug)]
+pub enum BuildError {
+    /// Invalid ring or operation-table bound.
+    InvalidConfig,
+    /// Kernel ring creation failed.
+    Io(io::Error),
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// Submission rejection category.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmitErrorKind {
+    /// Operation or SQ capacity is exhausted.
+    Full,
+    /// Shutdown has closed admission.
+    Closed,
+}
+
+/// Submission failure returning all caller-owned resources.
+#[derive(Debug)]
+pub struct SubmitError {
+    kind: SubmitErrorKind,
+    submission: Submission,
+}
+
+impl SubmitError {
+    #[cfg_attr(not(test), allow(dead_code))] // Used by the later ring driver.
+    fn new(kind: SubmitErrorKind, submission: Submission) -> Self {
+        Self { kind, submission }
+    }
+
+    /// Returns the rejection category.
+    pub const fn kind(&self) -> SubmitErrorKind {
+        self.kind
+    }
+
+    /// Returns the original owned operation.
+    pub fn into_submission(self) -> Submission {
+        self.submission
+    }
+}
+
+impl fmt::Display for SubmitError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "ring submission rejected: {:?}", self.kind)
+    }
+}
+
+impl std::error::Error for SubmitError {}
+
+/// Cancellation request failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CancelError {
+    /// Identity is stale or unknown.
+    Unknown,
+    /// SQ has no room for the cancellation request.
+    Full,
+}
+
+impl fmt::Display for CancelError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "ring cancellation rejected: {self:?}")
+    }
+}
+
+impl std::error::Error for CancelError {}
+
+/// Deadline-bounded shutdown evidence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShutdownReport {
+    /// Every submitted operation emitted its terminal CQE.
+    pub drained: bool,
+    /// Resources still retained because terminal proof is absent.
+    pub unfinished: Vec<OperationId>,
+}
+
 fn parse_kernel_release(release: &str) -> Option<(u32, u32)> {
     let mut components = release.split(['.', '-']);
     Some((
@@ -239,6 +404,71 @@ mod tests {
     }
 }
 
+// Temporary boundary tests; removed after frozen driver conformance lands.
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_reserve_the_cancel_tag_and_reject_invalid_queues() {
+        let valid = RingConfig {
+            entries: 2,
+            maximum_operations: 1,
+        };
+        assert_eq!(valid.validate().unwrap(), valid);
+        for invalid in [
+            RingConfig {
+                entries: 1,
+                ..valid
+            },
+            RingConfig {
+                entries: 3,
+                ..valid
+            },
+            RingConfig {
+                maximum_operations: 0,
+                ..valid
+            },
+            RingConfig {
+                maximum_operations: i32::MAX as usize + 1,
+                ..valid
+            },
+        ] {
+            assert!(matches!(invalid.validate(), Err(BuildError::InvalidConfig)));
+        }
+        for id in [
+            OperationId {
+                slot: 0,
+                generation: 1,
+            },
+            OperationId {
+                slot: i32::MAX as u32 - 1,
+                generation: MAX_GENERATION,
+            },
+        ] {
+            assert_eq!(OperationId::decode(id.encode()), id);
+            assert_eq!(id.encode() & CANCEL_TAG, 0);
+            assert_eq!(OperationId::decode(id.encode() | CANCEL_TAG), id);
+            assert_eq!(id.slot(), id.slot);
+            assert_eq!(id.generation(), id.generation);
+        }
+    }
+
+    #[test]
+    fn rejection_returns_original_owned_request() {
+        let rejection = SubmitError::new(
+            SubmitErrorKind::Full,
+            Submission::Timeout {
+                duration: Duration::from_secs(5),
+            },
+        );
+        assert_eq!(rejection.kind(), SubmitErrorKind::Full);
+        assert!(
+            matches!(rejection.into_submission(), Submission::Timeout { duration }
+            if duration == Duration::from_secs(5))
+        );
+    }
+}
 // Temporary ownership lessons; removed when the complete ring suite lands.
 #[cfg(test)]
 mod ownership_tests {
