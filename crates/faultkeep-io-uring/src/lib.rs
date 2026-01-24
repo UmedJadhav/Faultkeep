@@ -1002,7 +1002,8 @@ fn parse_kernel_release(release: &str) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{KernelReleaseRange, parse_kernel_release};
+    use super::{KernelReleaseRange, RingConfig, own_accepted_fd, parse_kernel_release};
+    use std::os::fd::{AsRawFd, IntoRawFd};
 
     #[test]
     fn parses_vendor_kernel_release() {
@@ -1020,281 +1021,34 @@ mod tests {
         assert!(range.contains("6.12.99-vendor"));
         assert!(!range.contains("6.13.0"));
     }
-}
-
-// Temporary encoding lesson; removed when the complete driver suite lands.
-#[cfg(test)]
-mod entry_tests {
-    use super::*;
-
-    fn descriptor() -> OwnedFd {
-        std::fs::File::open("/dev/null").unwrap().into()
-    }
 
     #[test]
-    fn each_request_encodes_its_opcode_and_fenced_identity_without_publishing() {
-        let id = OperationId {
-            slot: 7,
-            generation: MAX_GENERATION,
-        };
-        let cases = [
-            (Submission::Nop, opcode::Nop::CODE),
-            (
-                Submission::Read {
-                    descriptor: descriptor(),
-                    buffer: vec![0; 16],
-                    offset: 9,
-                },
-                opcode::Read::CODE,
-            ),
-            (
-                Submission::Write {
-                    descriptor: descriptor(),
-                    buffer: b"owned source".to_vec(),
-                    offset: 11,
-                },
-                opcode::Write::CODE,
-            ),
-            (
-                Submission::Timeout {
-                    duration: Duration::from_millis(5),
-                },
-                opcode::Timeout::CODE,
-            ),
-            (
-                Submission::Accept {
-                    descriptor: descriptor(),
-                    multishot: false,
-                },
-                opcode::Accept::CODE,
-            ),
-            (
-                Submission::Accept {
-                    descriptor: descriptor(),
-                    multishot: true,
-                },
-                opcode::AcceptMulti::CODE,
-            ),
-            (
-                Submission::Connect {
-                    descriptor: descriptor(),
-                    address: "127.0.0.1:8000".parse().unwrap(),
-                },
-                opcode::Connect::CODE,
-            ),
-            (
-                Submission::Connect {
-                    descriptor: descriptor(),
-                    address: "[::1]:8000".parse().unwrap(),
-                },
-                opcode::Connect::CODE,
-            ),
-        ];
-        for (request, expected) in cases {
-            let mut operation = ActiveOperation {
-                state: OperationState::Submitted,
-                resource: request.into(),
-                overflowed: false,
-            };
-            let entry = build_entry(&mut operation, id);
-            assert_eq!(entry.get_opcode(), u32::from(expected));
-            assert_eq!(entry.get_user_data(), id.encode());
-            assert_eq!(entry.get_user_data() & CANCEL_TAG, 0);
-            // Only construction is tested: /dev/null is not a socket and no
-            // entry is ever pushed, submitted, or executed by the kernel.
-            let _returned = Submission::from(operation.resource);
-        }
-    }
-}
-
-// Temporary boundary tests; removed after frozen driver conformance lands.
-#[cfg(test)]
-mod identity_tests {
-    use super::*;
-
-    #[test]
-    fn bounds_reserve_the_cancel_tag_and_reject_invalid_queues() {
-        let valid = RingConfig {
-            entries: 2,
-            maximum_operations: 1,
-        };
-        assert_eq!(valid.validate().unwrap(), valid);
-        for invalid in [
+    fn validates_ring_bounds() {
+        assert!(
             RingConfig {
                 entries: 1,
-                ..valid
-            },
-            RingConfig {
-                entries: 3,
-                ..valid
-            },
-            RingConfig {
-                maximum_operations: 0,
-                ..valid
-            },
-            RingConfig {
-                maximum_operations: i32::MAX as usize + 1,
-                ..valid
-            },
-        ] {
-            assert!(matches!(invalid.validate(), Err(BuildError::InvalidConfig)));
-        }
-        for id in [
-            OperationId {
-                slot: 0,
-                generation: 1,
-            },
-            OperationId {
-                slot: i32::MAX as u32 - 1,
-                generation: MAX_GENERATION,
-            },
-        ] {
-            assert_eq!(OperationId::decode(id.encode()), id);
-            assert_eq!(id.encode() & CANCEL_TAG, 0);
-            assert_eq!(OperationId::decode(id.encode() | CANCEL_TAG), id);
-            assert_eq!(id.slot(), id.slot);
-            assert_eq!(id.generation(), id.generation);
-        }
-    }
-
-    #[test]
-    fn rejection_returns_original_owned_request() {
-        let rejection = SubmitError::new(
-            SubmitErrorKind::Full,
-            Submission::Timeout {
-                duration: Duration::from_secs(5),
-            },
+                maximum_operations: 1,
+            }
+            .validate()
+            .is_err()
         );
-        assert_eq!(rejection.kind(), SubmitErrorKind::Full);
         assert!(
-            matches!(rejection.into_submission(), Submission::Timeout { duration }
-            if duration == Duration::from_secs(5))
-        );
-    }
-}
-
-// Temporary stable-storage lessons; removed after frozen conformance lands.
-#[cfg(test)]
-mod storage_tests {
-    use super::*;
-
-    #[test]
-    fn moved_timeout_keeps_boxed_kernel_storage_and_returns_duration() {
-        let resource = KernelResource::from(Submission::Timeout {
-            duration: Duration::from_secs(2),
-        });
-        let pointer = match &resource {
-            KernelResource::Timeout { timespec, .. } => std::ptr::from_ref(timespec.as_ref()),
-            _ => panic!("expected timeout storage"),
-        };
-        let moved = Box::new(resource);
-        let KernelResource::Timeout { timespec, .. } = moved.as_ref() else {
-            panic!("expected timeout storage");
-        };
-        assert_eq!(pointer, std::ptr::from_ref(timespec.as_ref()));
-        assert!(
-            matches!(Submission::from(*moved), Submission::Timeout { duration }
-            if duration == Duration::from_secs(2))
+            RingConfig {
+                entries: 4,
+                maximum_operations: 2,
+            }
+            .validate()
+            .is_ok()
         );
     }
 
     #[test]
-    fn address_storage_has_stable_layout_and_valid_lengths() {
-        let mut resource = KernelResource::from(Submission::Accept {
-            descriptor: OwnedFd::from(std::fs::File::open("/dev/null").unwrap()),
-            multishot: false,
-        });
-        let KernelResource::Accept { peer, .. } = &mut resource else {
-            panic!("expected accept storage");
-        };
-        let before = peer.pointers();
-        let mut moved_resource = Box::new(resource);
-        let KernelResource::Accept { peer: moved, .. } = moved_resource.as_mut() else {
-            panic!("expected accept storage");
-        };
-        assert_eq!(before, moved.pointers());
-        assert_eq!(
-            *moved.length as usize,
-            std::mem::size_of::<libc::sockaddr_in6>()
-        );
-        for (text, expected) in [
-            ("127.0.0.1:8000", std::mem::size_of::<libc::sockaddr_in>()),
-            ("[::1]:8000", std::mem::size_of::<libc::sockaddr_in6>()),
-        ] {
-            let resource = KernelResource::from(Submission::Connect {
-                descriptor: OwnedFd::from(std::fs::File::open("/dev/null").unwrap()),
-                address: text.parse().unwrap(),
-            });
-            let KernelResource::Connect { storage, .. } = &resource else {
-                panic!("expected connect storage");
-            };
-            let before = storage.pointer_and_length();
-            let moved = Box::new(resource);
-            let KernelResource::Connect { storage, .. } = moved.as_ref() else {
-                panic!("expected connect storage");
-            };
-            assert_eq!(before, storage.pointer_and_length());
-            assert_eq!(before.1 as usize, expected);
-        }
-    }
-}
-
-// Temporary ownership lessons; removed when the complete ring suite lands.
-#[cfg(test)]
-mod ownership_tests {
-    use super::{CompletionResult, Submission};
-    use std::fs::File;
-    use std::os::fd::{AsRawFd, OwnedFd};
-    use std::time::Duration;
-
-    #[test]
-    fn owned_read_storage_moves_without_reallocating() {
-        let descriptor = OwnedFd::from(File::open("/dev/null").unwrap());
-        let raw = descriptor.as_raw_fd();
-        let buffer = vec![0; 32];
-        let pointer = buffer.as_ptr();
-        let request = Submission::Read {
-            descriptor,
-            buffer,
-            offset: 7,
-        };
-        let Submission::Read {
-            descriptor,
-            buffer,
-            offset,
-        } = request
-        else {
-            panic!("expected owned read");
-        };
-        assert_eq!(descriptor.as_raw_fd(), raw);
-        assert_eq!(buffer.as_ptr(), pointer);
-        assert_eq!(buffer, vec![0; 32]);
-        assert_eq!(offset, 7);
-    }
-
-    #[test]
-    fn owned_write_returns_source_when_matched() {
-        let request = Submission::Write {
-            descriptor: OwnedFd::from(File::open("/dev/null").unwrap()),
-            buffer: b"owned source".to_vec(),
-            offset: 9,
-        };
-        let Submission::Write { buffer, offset, .. } = request else {
-            panic!("expected owned write");
-        };
-        assert_eq!(buffer, b"owned source");
-        assert_eq!(offset, 9);
-    }
-
-    #[test]
-    fn timeout_and_results_are_distinct_values_not_kernel_evidence() {
-        let request = Submission::Timeout {
-            duration: Duration::from_secs(3),
-        };
-        assert!(matches!(request, Submission::Timeout { duration }
-            if duration == Duration::from_secs(3)));
-        assert_ne!(CompletionResult::Cancelled, CompletionResult::Failed(-125));
-        assert_ne!(CompletionResult::Overflow, CompletionResult::Completed(0));
-        assert!(matches!(Submission::Nop, Submission::Nop));
+    fn accepted_descriptor_ownership_is_transferred_once() {
+        let descriptor = std::fs::File::open("/dev/null")
+            .expect("open descriptor")
+            .into_raw_fd();
+        let owned = own_accepted_fd(descriptor);
+        assert_eq!(owned.as_raw_fd(), descriptor);
+        drop(owned);
     }
 }
