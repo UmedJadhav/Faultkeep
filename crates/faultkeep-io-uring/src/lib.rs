@@ -3,9 +3,9 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
 
-use io_uring::{IoUring, Probe, opcode, types};
+use io_uring::{IoUring, Probe, opcode, squeue, types};
 use std::net::SocketAddr;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 use std::{fmt, io};
 
@@ -570,6 +570,58 @@ pub struct ShutdownReport {
     pub unfinished: Vec<OperationId>,
 }
 
+// Temporary direct resource argument; the driver will supply ActiveOperation.
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_entry(resource: &mut KernelResource, id: OperationId) -> squeue::Entry {
+    let entry = match resource {
+        KernelResource::Nop => opcode::Nop::new().build(),
+        KernelResource::Read {
+            descriptor,
+            buffer,
+            offset,
+        } => opcode::Read::new(
+            types::Fd(descriptor.as_raw_fd()),
+            buffer.as_mut_ptr(),
+            u32::try_from(buffer.len()).unwrap_or(u32::MAX),
+        )
+        .offset(*offset)
+        .build(),
+        KernelResource::Write {
+            descriptor,
+            buffer,
+            offset,
+        } => opcode::Write::new(
+            types::Fd(descriptor.as_raw_fd()),
+            buffer.as_ptr(),
+            u32::try_from(buffer.len()).unwrap_or(u32::MAX),
+        )
+        .offset(*offset)
+        .build(),
+        KernelResource::Timeout { timespec, .. } => opcode::Timeout::new(timespec.as_ref()).build(),
+        KernelResource::Accept {
+            descriptor,
+            multishot,
+            peer,
+        } => {
+            if *multishot {
+                opcode::AcceptMulti::new(types::Fd(descriptor.as_raw_fd())).build()
+            } else {
+                let (address, length) = peer.pointers();
+                opcode::Accept::new(types::Fd(descriptor.as_raw_fd()), address, length).build()
+            }
+        }
+        KernelResource::Connect {
+            descriptor,
+            storage,
+            ..
+        } => {
+            let (address, length) = storage.pointer_and_length();
+            opcode::Connect::new(types::Fd(descriptor.as_raw_fd()), address, length).build()
+        }
+    };
+    entry.user_data(id.encode())
+}
+
 fn parse_kernel_release(release: &str) -> Option<(u32, u32)> {
     let mut components = release.split(['.', '-']);
     Some((
@@ -597,6 +649,87 @@ mod tests {
         assert!(range.contains("6.1.0"));
         assert!(range.contains("6.12.99-vendor"));
         assert!(!range.contains("6.13.0"));
+    }
+}
+
+// Temporary encoding lesson; removed when the complete driver suite lands.
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+
+    fn descriptor() -> OwnedFd {
+        std::fs::File::open("/dev/null").unwrap().into()
+    }
+
+    #[test]
+    fn each_request_encodes_its_opcode_and_fenced_identity_without_publishing() {
+        let id = OperationId {
+            slot: 7,
+            generation: MAX_GENERATION,
+        };
+        let cases = [
+            (Submission::Nop, opcode::Nop::CODE),
+            (
+                Submission::Read {
+                    descriptor: descriptor(),
+                    buffer: vec![0; 16],
+                    offset: 9,
+                },
+                opcode::Read::CODE,
+            ),
+            (
+                Submission::Write {
+                    descriptor: descriptor(),
+                    buffer: b"owned source".to_vec(),
+                    offset: 11,
+                },
+                opcode::Write::CODE,
+            ),
+            (
+                Submission::Timeout {
+                    duration: Duration::from_millis(5),
+                },
+                opcode::Timeout::CODE,
+            ),
+            (
+                Submission::Accept {
+                    descriptor: descriptor(),
+                    multishot: false,
+                },
+                opcode::Accept::CODE,
+            ),
+            (
+                Submission::Accept {
+                    descriptor: descriptor(),
+                    multishot: true,
+                },
+                opcode::AcceptMulti::CODE,
+            ),
+            (
+                Submission::Connect {
+                    descriptor: descriptor(),
+                    address: "127.0.0.1:8000".parse().unwrap(),
+                },
+                opcode::Connect::CODE,
+            ),
+            (
+                Submission::Connect {
+                    descriptor: descriptor(),
+                    address: "[::1]:8000".parse().unwrap(),
+                },
+                opcode::Connect::CODE,
+            ),
+        ];
+        for (request, expected) in cases {
+            let mut resource = KernelResource::from(request);
+            let entry = build_entry(&mut resource, id);
+            assert_eq!(entry.get_opcode(), u32::from(expected));
+            assert_eq!(entry.get_user_data(), id.encode());
+            assert_eq!(entry.get_user_data() & CANCEL_TAG, 0);
+            // Only construction is tested: /dev/null is not a socket and no
+            // entry is ever pushed, submitted, or executed by the kernel.
+            let _returned = Submission::from(resource);
+        }
     }
 }
 
