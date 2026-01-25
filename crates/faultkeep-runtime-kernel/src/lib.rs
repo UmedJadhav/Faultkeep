@@ -2,6 +2,8 @@
 
 pub mod actor;
 pub mod async_actor;
+#[cfg(target_os = "linux")]
+pub mod async_resource;
 pub mod cancellation;
 #[cfg(target_os = "linux")]
 pub mod completion_io;
