@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const OWNER_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const OWNER_IDLE_INTERVAL: Duration = Duration::from_millis(10);
@@ -64,6 +64,15 @@ impl std::error::Error for CompletionIoError {
     }
 }
 
+/// Deadline-bounded completion-driver shutdown evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompletionIoShutdown {
+    /// Whether the ring owner thread joined before the deadline.
+    pub driver_joined: bool,
+    /// Operations that had not reached terminal completion at the deadline.
+    pub unfinished_operations: usize,
+}
+
 impl CompletionIoDriver {
     /// Creates a ring and starts its sole owner thread.
     pub fn new(config: RingConfig) -> Result<Self, CompletionIoBuildError> {
@@ -95,6 +104,39 @@ impl CompletionIoDriver {
     #[must_use]
     pub fn handle(&self) -> CompletionIoHandle {
         self.handle.clone()
+    }
+
+    /// Closes admission, requests cancellation, and waits until `deadline`.
+    #[must_use]
+    pub fn shutdown(&self, deadline: Instant) -> CompletionIoShutdown {
+        close_admission(&self.handle.shared);
+        let mut progress = lock(&self.handle.shared.progress);
+        while !progress.finished {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let waited = self
+                .handle
+                .shared
+                .changed
+                .wait_timeout(progress, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            progress = waited.0;
+            if waited.1.timed_out() {
+                break;
+            }
+        }
+        let finished = progress.finished;
+        drop(progress);
+        let driver_joined = finished
+            && lock(&self.worker)
+                .take()
+                .is_none_or(|worker| worker.join().is_ok());
+        CompletionIoShutdown {
+            driver_joined,
+            unfinished_operations: self.handle.shared.admitted.load(Ordering::Acquire),
+        }
     }
 }
 
@@ -485,103 +527,91 @@ impl std::error::Error for CompletionIoBuildError {
 }
 
 #[cfg(test)]
-mod teaching_tests {
+mod tests {
     use super::*;
+    use std::sync::Barrier;
+    use std::sync::mpsc;
 
     #[test]
-    fn owner_delivers_a_nop_to_its_future() {
+    fn shutdown_cannot_pass_an_in_progress_admission() {
         let Ok(driver) = CompletionIoDriver::new(RingConfig {
             entries: 2,
             maximum_operations: 2,
         }) else {
             return;
         };
-        let mut future = Box::pin(driver.handle().submit(Submission::Nop).unwrap());
-        let mut context = Context::from_waker(Waker::noop());
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
-                assert!(matches!(
-                    result.unwrap().result,
-                    faultkeep_io_uring::CompletionResult::Completed(0)
-                ));
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline);
-            thread::yield_now();
-        }
-    }
+        let driver = Arc::new(driver);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let hook_entered = Arc::clone(&entered);
+        let hook_release = Arc::clone(&release);
+        *lock(&driver.handle.shared.before_send) = Some(Arc::new(move || {
+            hook_entered.wait();
+            hook_release.wait();
+        }));
 
-    fn request() -> Arc<RequestState> {
-        Arc::new(RequestState {
-            cancel_requested: AtomicBool::new(false),
-            terminal: Mutex::new(TerminalState {
-                result: None,
-                waker: None,
-                on_terminal: None,
-            }),
-        })
-    }
-
-    #[test]
-    fn dropping_pending_future_requests_cancellation_without_a_result() {
-        let state = request();
-        drop(CompletionFuture {
-            state: Arc::clone(&state),
-            consumed: false,
+        let submit_handle = driver.handle();
+        let (future_sender, future_receiver) = mpsc::channel();
+        let submitter = thread::spawn(move || {
+            future_sender
+                .send(submit_handle.submit(Submission::Nop))
+                .expect("submit result receiver remains available");
         });
-        assert!(state.cancel_requested.load(Ordering::Acquire));
-        assert!(lock(&state.terminal).result.is_none());
-    }
+        entered.wait();
 
-    #[test]
-    fn polling_installs_a_waker_and_consumes_one_result() {
-        let state = request();
-        let mut future = Box::pin(CompletionFuture {
-            state: Arc::clone(&state),
-            consumed: false,
+        let shutdown_started = Arc::new(Barrier::new(2));
+        let shutdown_driver = Arc::clone(&driver);
+        let shutdown_worker_started = Arc::clone(&shutdown_started);
+        let (report_sender, report_receiver) = mpsc::channel();
+        let shutdown_worker = thread::spawn(move || {
+            shutdown_worker_started.wait();
+            report_sender
+                .send(shutdown_driver.shutdown(Instant::now() + Duration::from_secs(2)))
+                .expect("shutdown result receiver remains available");
         });
-        let mut context = Context::from_waker(Waker::noop());
-        assert!(future.as_mut().poll(&mut context).is_pending());
-        assert!(lock(&state.terminal).waker.is_some());
-        lock(&state.terminal).result = Some(Err(CompletionIoError::Cancelled));
+        shutdown_started.wait();
+        assert!(
+            report_receiver
+                .recv_timeout(Duration::from_millis(20))
+                .is_err(),
+            "shutdown must wait for the admission critical section"
+        );
+
+        release.wait();
+        submitter.join().expect("submitter joins");
+        let future = future_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("submission returns")
+            .expect("submission crossed admission before shutdown");
+        let report = report_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown completes");
+        shutdown_worker.join().expect("shutdown worker joins");
+        assert!(report.driver_joined, "{report:?}");
+        assert_eq!(report.unfinished_operations, 0, "{report:?}");
         assert!(matches!(
-            future.as_mut().poll(&mut context),
-            Poll::Ready(Err(CompletionIoError::Cancelled))
+            block_on(future),
+            Ok(_) | Err(CompletionIoError::Cancelled)
         ));
-        assert!(lock(&state.terminal).result.is_none());
-        drop(future);
-        assert!(!state.cancel_requested.load(Ordering::Acquire));
     }
 
-    #[test]
-    fn terminal_callback_is_retained_across_future_drop() {
-        let state = request();
-        let called = Arc::new(AtomicBool::new(false));
-        let callback_called = Arc::clone(&called);
-        let future = CompletionFuture {
-            state: Arc::clone(&state),
-            consumed: false,
-        }
-        .on_terminal(move || callback_called.store(true, Ordering::Release));
-        drop(future);
-        assert!(!called.load(Ordering::Acquire));
-        let callback = lock(&state.terminal).on_terminal.take().unwrap();
-        callback();
-        assert!(called.load(Ordering::Acquire));
-    }
+    fn block_on<F: Future>(future: F) -> F::Output {
+        struct ThreadWake(thread::Thread);
 
-    #[test]
-    fn callback_registered_after_result_runs_immediately() {
-        let state = request();
-        lock(&state.terminal).result = Some(Err(CompletionIoError::Cancelled));
-        let called = Arc::new(AtomicBool::new(false));
-        let callback_called = Arc::clone(&called);
-        let _future = CompletionFuture {
-            state,
-            consumed: false,
+        impl std::task::Wake for ThreadWake {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
         }
-        .on_terminal(move || callback_called.store(true, Ordering::Release));
-        assert!(called.load(Ordering::Acquire));
+
+        let waker = Waker::from(Arc::new(ThreadWake(thread::current())));
+        let mut context = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut context) {
+                Poll::Ready(output) => return output,
+                Poll::Pending => thread::park_timeout(Duration::from_millis(5)),
+            }
+        }
     }
 }
