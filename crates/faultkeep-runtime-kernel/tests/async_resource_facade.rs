@@ -7,11 +7,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use faultkeep_runtime_kernel::async_resource::{ResourceContext, ResourceError};
+use faultkeep_runtime_kernel::async_resource::{File, ResourceContext, ResourceError};
 use faultkeep_runtime_kernel::epoll_reactor::{EpollConfig, EpollReactor};
 use faultkeep_runtime_kernel::io_driver::{
-    BlockingIoConfig, BlockingIoDriver, IoDriver, Operation, OperationError, OperationExecutor,
-    OperationOutput, SubmitErrorKind,
+    BlockingIoConfig, BlockingIoDriver, FileOpenOptions, FileSeek, IoDriver, Operation,
+    OperationError, OperationExecutor, OperationOutput, SubmitErrorKind,
 };
 use faultkeep_runtime_kernel::timer::TimerDriver;
 
@@ -131,4 +131,100 @@ fn bounded_operation_facade_times_out_without_releasing_driver_owned_work() {
     assert!(driver.shutdown(deadline).workers_joined);
     assert!(reactor.shutdown(deadline).driver_joined);
     timer.shutdown().unwrap();
+}
+
+struct Drivers {
+    reactor: EpollReactor,
+    timer: Option<TimerDriver>,
+    blocking: Arc<BlockingIoDriver>,
+    context: ResourceContext,
+}
+
+impl Drivers {
+    fn new() -> Self {
+        let reactor = EpollReactor::new(EpollConfig {
+            command_capacity: 32,
+            maximum_registrations: 32,
+            events_per_wait: 16,
+        })
+        .unwrap();
+        let timer = TimerDriver::new(32).unwrap();
+        let blocking = Arc::new(
+            BlockingIoDriver::new(BlockingIoConfig {
+                workers: 2,
+                queue_capacity: 16,
+                maximum_operations: 32,
+            })
+            .unwrap(),
+        );
+        let context = ResourceContext::new(
+            reactor.handle(),
+            timer.handle(),
+            Arc::clone(&blocking) as Arc<dyn IoDriver>,
+        );
+        Self {
+            reactor,
+            timer: Some(timer),
+            blocking,
+            context,
+        }
+    }
+}
+
+impl Drop for Drivers {
+    fn drop(&mut self) {
+        self.context.begin_shutdown();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(self.blocking.shutdown(deadline).workers_joined);
+        assert!(self.reactor.shutdown(deadline).driver_joined);
+        self.timer.take().unwrap().shutdown().unwrap();
+    }
+}
+
+#[test]
+fn positioned_and_sequential_file_operations_are_owned() {
+    let drivers = Drivers::new();
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "faultkeep-resource-{}-{unique}.bin",
+        std::process::id()
+    ));
+    let file = block_on(File::open(
+        &path,
+        FileOpenOptions {
+            read: true,
+            write: true,
+            append: false,
+            truncate: true,
+            create: true,
+            create_new: false,
+        },
+        drivers.context.clone(),
+    ))
+    .unwrap();
+
+    assert_eq!(
+        block_on(file.write_at(b"abcdefghi".to_vec(), 0)).unwrap(),
+        9
+    );
+    let read = block_on(file.read_at(vec![0; 6], 2)).unwrap();
+    assert_eq!(read.initialized(), b"cdefgh");
+
+    assert_eq!(block_on(file.seek(FileSeek::Start(0))).unwrap(), 0);
+    let sequential = block_on(file.read(vec![0; 3])).unwrap();
+    assert_eq!(sequential.initialized(), b"abc");
+    assert_eq!(block_on(file.metadata()).unwrap().len(), 9);
+    block_on(file.sync(true)).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn shutdown_rejects_operations_before_driver_teardown() {
+    let drivers = Drivers::new();
+    drivers.context.begin_shutdown();
+    let result = block_on(drivers.context.resolve("localhost".to_owned(), 80));
+    assert!(matches!(result, Err(ResourceError::ShuttingDown)));
 }

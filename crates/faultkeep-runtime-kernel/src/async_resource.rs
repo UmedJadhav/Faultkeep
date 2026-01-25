@@ -4,6 +4,7 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
@@ -11,7 +12,10 @@ use std::time::Instant;
 
 use crate::completion_io::CompletionIoError;
 use crate::epoll_reactor::{EpollHandle, Interest, ReactorError, RegisterError};
-use crate::io_driver::{IoDriver, Operation, OperationError, OperationOutput, SubmitErrorKind};
+use crate::io_driver::{
+    FileOpenOptions, FileSeek, IoDriver, Operation, OperationError, OperationOutput, SharedFile,
+    SubmitErrorKind,
+};
 use crate::timer::{TimerError, TimerHandle};
 
 /// Shared driver access used by every resource.
@@ -228,5 +232,200 @@ impl ResourceError {
 impl From<io::Error> for ResourceError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+struct DirectionGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> DirectionGuard<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Result<Self, ResourceError> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self { flag })
+            .map_err(|_| ResourceError::ConcurrentOperation)
+    }
+}
+
+impl Drop for DirectionGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
+/// An asynchronous path-based file facade.
+///
+/// Whole-file operations run on the bounded blocking driver. Positioned and
+/// vectored operations are represented as owned regions and serialized per
+/// facade, preserving buffer ownership even when a future is cancelled.
+pub struct File {
+    file: Arc<SharedFile>,
+    context: ResourceContext,
+    reading: AtomicBool,
+    writing: AtomicBool,
+}
+
+impl File {
+    /// Opens a file on the bounded blocking driver.
+    pub async fn open(
+        path: impl AsRef<Path>,
+        options: FileOpenOptions,
+        context: ResourceContext,
+    ) -> Result<Self, ResourceError> {
+        let output = context
+            .execute(Operation::OpenFile {
+                path: path.as_ref().to_path_buf(),
+                options,
+            })
+            .await?;
+        let OperationOutput::OpenedFile(file) = output else {
+            return Err(ResourceError::UnexpectedOutput);
+        };
+        Ok(Self {
+            file,
+            context,
+            reading: AtomicBool::new(false),
+            writing: AtomicBool::new(false),
+        })
+    }
+
+    /// Reads once at the serialized cursor and returns the caller-owned buffer.
+    pub async fn read(&self, buffer: Vec<u8>) -> Result<OwnedRead, ResourceError> {
+        let _guard = DirectionGuard::acquire(&self.reading)?;
+        match self
+            .context
+            .execute(Operation::ReadFileSequential {
+                file: Arc::clone(&self.file),
+                buffer,
+            })
+            .await?
+        {
+            OperationOutput::Read {
+                buffer,
+                initialized,
+            } => Ok(OwnedRead {
+                buffer,
+                initialized,
+            }),
+            _ => Err(ResourceError::UnexpectedOutput),
+        }
+    }
+
+    /// Writes once at the serialized cursor.
+    pub async fn write(&self, data: Vec<u8>) -> Result<usize, ResourceError> {
+        let _guard = DirectionGuard::acquire(&self.writing)?;
+        match self
+            .context
+            .execute(Operation::WriteFileSequential {
+                file: Arc::clone(&self.file),
+                data,
+            })
+            .await?
+        {
+            OperationOutput::Written(length) => Ok(length),
+            _ => Err(ResourceError::UnexpectedOutput),
+        }
+    }
+
+    /// Moves the serialized cursor. No sequential read or write may overlap it.
+    pub async fn seek(&self, position: FileSeek) -> Result<u64, ResourceError> {
+        let _read = DirectionGuard::acquire(&self.reading)?;
+        let _write = DirectionGuard::acquire(&self.writing)?;
+        match self
+            .context
+            .execute(Operation::SeekFile {
+                file: Arc::clone(&self.file),
+                position,
+            })
+            .await?
+        {
+            OperationOutput::Position(position) => Ok(position),
+            _ => Err(ResourceError::UnexpectedOutput),
+        }
+    }
+
+    /// Reads at an absolute offset without changing the serialized cursor.
+    pub async fn read_at(&self, buffer: Vec<u8>, offset: u64) -> Result<OwnedRead, ResourceError> {
+        let _guard = DirectionGuard::acquire(&self.reading)?;
+        match self
+            .context
+            .execute(Operation::ReadFileAt {
+                file: Arc::clone(&self.file),
+                buffer,
+                offset,
+            })
+            .await?
+        {
+            OperationOutput::Read {
+                buffer,
+                initialized,
+            } => Ok(OwnedRead {
+                buffer,
+                initialized,
+            }),
+            _ => Err(ResourceError::UnexpectedOutput),
+        }
+    }
+
+    /// Writes at an absolute offset without changing the serialized cursor.
+    pub async fn write_at(&self, data: Vec<u8>, offset: u64) -> Result<usize, ResourceError> {
+        let _guard = DirectionGuard::acquire(&self.writing)?;
+        match self
+            .context
+            .execute(Operation::WriteFileAt {
+                file: Arc::clone(&self.file),
+                data,
+                offset,
+            })
+            .await?
+        {
+            OperationOutput::Written(length) => Ok(length),
+            _ => Err(ResourceError::UnexpectedOutput),
+        }
+    }
+
+    /// Reads metadata on a blocking worker.
+    pub async fn metadata(&self) -> Result<std::fs::Metadata, ResourceError> {
+        match self
+            .context
+            .execute(Operation::FileMetadata {
+                file: Arc::clone(&self.file),
+            })
+            .await?
+        {
+            OperationOutput::Metadata(metadata) => Ok(metadata),
+            _ => Err(ResourceError::UnexpectedOutput),
+        }
+    }
+
+    /// Synchronizes contents and, when requested, metadata.
+    pub async fn sync(&self, metadata: bool) -> Result<(), ResourceError> {
+        match self
+            .context
+            .execute(Operation::SyncFile {
+                file: Arc::clone(&self.file),
+                metadata,
+            })
+            .await?
+        {
+            OperationOutput::Synced => Ok(()),
+            _ => Err(ResourceError::UnexpectedOutput),
+        }
+    }
+}
+
+/// Owned buffer returned by positioned or sequential file reads.
+#[derive(Debug, Eq, PartialEq)]
+pub struct OwnedRead {
+    /// Storage originally submitted by the caller.
+    pub buffer: Vec<u8>,
+    /// Valid prefix length.
+    pub initialized: usize,
+}
+
+impl OwnedRead {
+    /// Returns only the initialized prefix.
+    pub fn initialized(&self) -> &[u8] {
+        &self.buffer[..self.initialized.min(self.buffer.len())]
     }
 }
