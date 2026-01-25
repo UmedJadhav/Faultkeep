@@ -182,7 +182,7 @@ impl Drop for Drivers {
 }
 
 #[test]
-fn positioned_and_sequential_file_operations_are_owned() {
+fn positioned_vectored_and_sequential_file_operations_are_owned() {
     let drivers = Drivers::new();
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -207,11 +207,18 @@ fn positioned_and_sequential_file_operations_are_owned() {
     .unwrap();
 
     assert_eq!(
-        block_on(file.write_at(b"abcdefghi".to_vec(), 0)).unwrap(),
+        block_on(
+            file.write_vectored_at(vec![b"abc".to_vec(), b"def".to_vec(), b"ghi".to_vec()], 0)
+        )
+        .unwrap(),
         9
     );
-    let read = block_on(file.read_at(vec![0; 6], 2)).unwrap();
-    assert_eq!(read.initialized(), b"cdefgh");
+    let read = block_on(file.read_vectored_at(vec![vec![0; 2], vec![0; 4]], 2)).unwrap();
+    assert_eq!(read.initialized, 6);
+    assert_eq!(read.initialized_in(0), Some(2));
+    assert_eq!(read.initialized_in(1), Some(4));
+    assert_eq!(&read.buffers[0], b"cd");
+    assert_eq!(&read.buffers[1], b"efgh");
 
     assert_eq!(block_on(file.seek(FileSeek::Start(0))).unwrap(), 0);
     let sequential = block_on(file.read(vec![0; 3])).unwrap();

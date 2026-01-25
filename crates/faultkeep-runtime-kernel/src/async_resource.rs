@@ -5,6 +5,7 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
@@ -384,6 +385,54 @@ impl File {
         }
     }
 
+    /// Reads across owned buffers at an absolute offset.
+    pub async fn read_vectored_at(
+        &self,
+        buffers: Vec<Vec<u8>>,
+        offset: u64,
+    ) -> Result<OwnedVectoredRead, ResourceError> {
+        let _guard = DirectionGuard::acquire(&self.reading)?;
+        match self
+            .context
+            .execute(Operation::ReadFileVectoredAt {
+                file: Arc::clone(&self.file),
+                buffers,
+                offset,
+            })
+            .await?
+        {
+            OperationOutput::VectoredRead {
+                buffers,
+                initialized,
+            } => Ok(OwnedVectoredRead {
+                buffers,
+                initialized,
+            }),
+            _ => Err(ResourceError::UnexpectedOutput),
+        }
+    }
+
+    /// Writes owned segments at an absolute offset.
+    pub async fn write_vectored_at(
+        &self,
+        buffers: Vec<Vec<u8>>,
+        offset: u64,
+    ) -> Result<usize, ResourceError> {
+        let _guard = DirectionGuard::acquire(&self.writing)?;
+        match self
+            .context
+            .execute(Operation::WriteFileVectoredAt {
+                file: Arc::clone(&self.file),
+                buffers,
+                offset,
+            })
+            .await?
+        {
+            OperationOutput::Written(length) => Ok(length),
+            _ => Err(ResourceError::UnexpectedOutput),
+        }
+    }
+
     /// Reads metadata on a blocking worker.
     pub async fn metadata(&self) -> Result<std::fs::Metadata, ResourceError> {
         match self
@@ -429,3 +478,26 @@ impl OwnedRead {
         &self.buffer[..self.initialized.min(self.buffer.len())]
     }
 }
+
+/// Owned segments returned by a vectored file read.
+#[derive(Debug, Eq, PartialEq)]
+pub struct OwnedVectoredRead {
+    /// Storage originally submitted by the caller.
+    pub buffers: Vec<Vec<u8>>,
+    /// Total initialized bytes, distributed from the first segment onward.
+    pub initialized: usize,
+}
+
+impl OwnedVectoredRead {
+    /// Returns the valid prefix length for one segment.
+    pub fn initialized_in(&self, index: usize) -> Option<usize> {
+        let before = self.buffers.iter().take(index).map(Vec::len).sum::<usize>();
+        self.buffers
+            .get(index)
+            .map(|buffer| self.initialized.saturating_sub(before).min(buffer.len()))
+    }
+}
+
+/// Boxes a future for adapters that require a named, sendable operation type.
+pub type ResourceFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, ResourceError>> + Send + 'a>>;
