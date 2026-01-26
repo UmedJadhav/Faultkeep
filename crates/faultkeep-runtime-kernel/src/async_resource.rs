@@ -11,13 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Instant;
 
-use crate::completion_io::CompletionIoError;
+use crate::completion_io::{CompletionFuture, CompletionIoError, CompletionIoHandle};
 use crate::epoll_reactor::{EpollHandle, Interest, ReactorError, RegisterError};
 use crate::io_driver::{
     FileOpenOptions, FileSeek, IoDriver, Operation, OperationError, OperationOutput, SharedFile,
     SubmitErrorKind,
 };
 use crate::timer::{TimerError, TimerHandle};
+use faultkeep_io_uring::{Completion, CompletionResult, Submission};
+use rustix::io::Errno;
 
 /// Shared driver access used by every resource.
 ///
@@ -33,6 +35,7 @@ struct ContextInner {
     reactor: EpollHandle,
     timer: TimerHandle,
     operations: Arc<dyn IoDriver>,
+    completion: Option<CompletionIoHandle>,
     accepting: AtomicBool,
 }
 
@@ -44,9 +47,35 @@ impl ResourceContext {
                 reactor,
                 timer,
                 operations,
+                completion: None,
                 accepting: AtomicBool::new(true),
             }),
         }
+    }
+
+    /// Creates a resource context that prefers completion I/O for supported
+    /// socket and positioned-file operations.
+    pub fn with_completion(
+        reactor: EpollHandle,
+        timer: TimerHandle,
+        operations: Arc<dyn IoDriver>,
+        completion: CompletionIoHandle,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ContextInner {
+                reactor,
+                timer,
+                operations,
+                completion: Some(completion),
+                accepting: AtomicBool::new(true),
+            }),
+        }
+    }
+
+    /// Reports whether supported resource operations use completion I/O.
+    #[must_use]
+    pub fn uses_completion_backend(&self) -> bool {
+        self.inner.completion.is_some()
     }
 
     /// Rejects future operations. Existing futures remain owned by their drivers.
@@ -97,7 +126,7 @@ impl ResourceContext {
         .await
     }
 
-    /// Executes owned I/O through the bounded blocking driver.
+    /// Executes owned I/O through the configured completion driver.
     ///
     /// Admission is bounded by that driver. If this future is dropped after
     /// admission, its operation handle requests cancellation while the driver
@@ -124,6 +153,19 @@ impl ResourceContext {
         deadline: Option<Instant>,
     ) -> Result<OperationOutput, ResourceError> {
         self.ensure_accepting()?;
+        if self.inner.completion.is_some() {
+            match operation {
+                Operation::ReadFileAt {
+                    file,
+                    buffer,
+                    offset,
+                } => return self.completion_read(file, buffer, offset, deadline).await,
+                Operation::WriteFileAt { file, data, offset } => {
+                    return self.completion_write(file, data, offset, deadline).await;
+                }
+                operation => return self.execute_blocking(operation, deadline).await,
+            }
+        }
         self.execute_blocking(operation, deadline).await
     }
 
@@ -149,6 +191,92 @@ impl ResourceContext {
         poll_fn(move |context| {
             if let Poll::Ready(result) = handle.as_mut().poll(context) {
                 return Poll::Ready(result.map_err(ResourceError::Blocking));
+            }
+            match timer.as_mut().poll(context) {
+                Poll::Ready(Ok(())) => Poll::Ready(Err(ResourceError::TimedOut)),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(ResourceError::Timer(error))),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    async fn completion_read(
+        &self,
+        file: Arc<SharedFile>,
+        buffer: Vec<u8>,
+        offset: u64,
+        deadline: Option<Instant>,
+    ) -> Result<OperationOutput, ResourceError> {
+        let descriptor = rustix::io::dup(file.file()).map_err(errno_error)?;
+        let submission = Submission::Read {
+            descriptor,
+            buffer,
+            offset,
+        };
+        let completion = match self.submit_completion(submission) {
+            Ok(future) => self.await_completion(future, deadline).await?,
+            Err(error) => {
+                return Err(rejected_file_read(error, file, offset));
+            }
+        };
+        let initialized = completed_length(&completion)?;
+        let Some(Submission::Read { buffer, .. }) = completion.submission else {
+            return Err(ResourceError::UnexpectedOutput);
+        };
+        Ok(OperationOutput::Read {
+            buffer,
+            initialized,
+        })
+    }
+
+    async fn completion_write(
+        &self,
+        file: Arc<SharedFile>,
+        data: Vec<u8>,
+        offset: u64,
+        deadline: Option<Instant>,
+    ) -> Result<OperationOutput, ResourceError> {
+        let descriptor = rustix::io::dup(file.file()).map_err(errno_error)?;
+        let submission = Submission::Write {
+            descriptor,
+            buffer: data,
+            offset,
+        };
+        let completion = match self.submit_completion(submission) {
+            Ok(future) => self.await_completion(future, deadline).await?,
+            Err(error) => {
+                return Err(rejected_file_write(error, file, offset));
+            }
+        };
+        Ok(OperationOutput::Written(completed_length(&completion)?))
+    }
+
+    fn submit_completion(
+        &self,
+        submission: Submission,
+    ) -> Result<CompletionFuture, CompletionIoError> {
+        self.inner
+            .completion
+            .as_ref()
+            .expect("completion submission requires an activated backend")
+            .submit(submission)
+    }
+
+    async fn await_completion(
+        &self,
+        future: CompletionFuture,
+        deadline: Option<Instant>,
+    ) -> Result<Completion, ResourceError> {
+        let Some(deadline) = deadline else {
+            return future.await.map_err(ResourceError::Completion);
+        };
+        let timer = self.inner.timer.sleep_until(deadline);
+        let mut future = Box::pin(future);
+        let mut timer = Box::pin(timer);
+        poll_fn(move |context| {
+            if let Poll::Ready(result) = future.as_mut().poll(context) {
+                return Poll::Ready(result.map_err(ResourceError::Completion));
             }
             match timer.as_mut().poll(context) {
                 Poll::Ready(Ok(())) => Poll::Ready(Err(ResourceError::TimedOut)),
@@ -501,3 +629,164 @@ impl OwnedVectoredRead {
 /// Boxes a future for adapters that require a named, sendable operation type.
 pub type ResourceFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, ResourceError>> + Send + 'a>>;
+
+fn completed_length(completion: &Completion) -> Result<usize, ResourceError> {
+    match completion.result {
+        CompletionResult::Completed(length) => Ok(length as usize),
+        CompletionResult::Failed(result) => {
+            let errno = result
+                .checked_neg()
+                .ok_or_else(|| io::Error::other("completion result overflow"))?;
+            Err(ResourceError::Io(io::Error::from_raw_os_error(errno)))
+        }
+        CompletionResult::Cancelled => Err(ResourceError::Completion(CompletionIoError::Cancelled)),
+        CompletionResult::Overflow => Err(ResourceError::Io(io::Error::other(
+            "completion result capacity overflow",
+        ))),
+    }
+}
+
+fn rejected_file_read(
+    error: CompletionIoError,
+    file: Arc<SharedFile>,
+    offset: u64,
+) -> ResourceError {
+    match error {
+        CompletionIoError::Full(Submission::Read { buffer, .. }) => ResourceError::Submission {
+            kind: SubmitErrorKind::Full,
+            operation: Box::new(Operation::ReadFileAt {
+                file,
+                buffer,
+                offset,
+            }),
+        },
+        CompletionIoError::Closed(Submission::Read { buffer, .. }) => ResourceError::Submission {
+            kind: SubmitErrorKind::Closed,
+            operation: Box::new(Operation::ReadFileAt {
+                file,
+                buffer,
+                offset,
+            }),
+        },
+        error => ResourceError::Completion(error),
+    }
+}
+
+fn rejected_file_write(
+    error: CompletionIoError,
+    file: Arc<SharedFile>,
+    offset: u64,
+) -> ResourceError {
+    match error {
+        CompletionIoError::Full(Submission::Write { buffer, .. }) => ResourceError::Submission {
+            kind: SubmitErrorKind::Full,
+            operation: Box::new(Operation::WriteFileAt {
+                file,
+                data: buffer,
+                offset,
+            }),
+        },
+        CompletionIoError::Closed(Submission::Write { buffer, .. }) => ResourceError::Submission {
+            kind: SubmitErrorKind::Closed,
+            operation: Box::new(Operation::WriteFileAt {
+                file,
+                data: buffer,
+                offset,
+            }),
+        },
+        error => ResourceError::Completion(error),
+    }
+}
+
+fn errno_error(error: Errno) -> io::Error {
+    io::Error::from_raw_os_error(error.raw_os_error())
+}
+
+#[cfg(test)]
+mod completion_file_teaching_tests {
+    use super::*;
+    use crate::io_driver::{OperationExecutor, StandardOperationExecutor};
+
+    fn executable_file() -> Arc<SharedFile> {
+        let output = StandardOperationExecutor
+            .execute(Operation::OpenFile {
+                path: std::env::current_exe().unwrap(),
+                options: FileOpenOptions::read_only(),
+            })
+            .unwrap();
+        let OperationOutput::OpenedFile(file) = output else {
+            panic!("open must return an owned file");
+        };
+        file
+    }
+
+    #[test]
+    fn full_read_restores_original_file_buffer_and_offset() {
+        let file = executable_file();
+        let buffer = vec![7; 8];
+        let allocation = buffer.as_ptr();
+        let error = rejected_file_read(
+            CompletionIoError::Full(Submission::Read {
+                descriptor: rustix::io::dup(file.file()).unwrap(),
+                buffer,
+                offset: 19,
+            }),
+            Arc::clone(&file),
+            19,
+        );
+        assert!(matches!(
+            &error,
+            ResourceError::Submission {
+                kind: SubmitErrorKind::Full,
+                ..
+            }
+        ));
+        let Some(Operation::ReadFileAt {
+            file: returned,
+            buffer,
+            offset,
+        }) = error.into_rejected_operation()
+        else {
+            panic!("read ownership lost")
+        };
+        assert!(Arc::ptr_eq(&file, &returned));
+        assert_eq!(buffer.as_ptr(), allocation);
+        assert_eq!(buffer, vec![7; 8]);
+        assert_eq!(offset, 19);
+    }
+
+    #[test]
+    fn closed_write_restores_original_file_data_and_offset() {
+        let file = executable_file();
+        let data = b"owned".to_vec();
+        let allocation = data.as_ptr();
+        let error = rejected_file_write(
+            CompletionIoError::Closed(Submission::Write {
+                descriptor: rustix::io::dup(file.file()).unwrap(),
+                buffer: data,
+                offset: 23,
+            }),
+            Arc::clone(&file),
+            23,
+        );
+        assert!(matches!(
+            &error,
+            ResourceError::Submission {
+                kind: SubmitErrorKind::Closed,
+                ..
+            }
+        ));
+        let Some(Operation::WriteFileAt {
+            file: returned,
+            data,
+            offset,
+        }) = error.into_rejected_operation()
+        else {
+            panic!("write ownership lost")
+        };
+        assert!(Arc::ptr_eq(&file, &returned));
+        assert_eq!(data.as_ptr(), allocation);
+        assert_eq!(data, b"owned");
+        assert_eq!(offset, 23);
+    }
+}
