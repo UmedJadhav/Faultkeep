@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use faultkeep_runtime_kernel::async_resource::{File, ResourceContext, ResourceError};
+use faultkeep_runtime_kernel::async_resource::{File, ResourceContext, ResourceError, TcpStream};
 use faultkeep_runtime_kernel::epoll_reactor::{EpollConfig, EpollReactor};
 use faultkeep_runtime_kernel::io_driver::{
     BlockingIoConfig, BlockingIoDriver, FileOpenOptions, FileSeek, IoDriver, Operation,
@@ -234,4 +234,57 @@ fn shutdown_rejects_operations_before_driver_teardown() {
     drivers.context.begin_shutdown();
     let result = block_on(drivers.context.resolve("localhost".to_owned(), 80));
     assert!(matches!(result, Err(ResourceError::ShuttingDown)));
+}
+
+// Teaching scaffold: replaced by frozen TCP facade tests with listener/connect.
+#[test]
+fn adopted_stream_halves_share_direction_and_release_cancelled_reads() {
+    let drivers = Drivers::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let mut socket = std::net::TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = [0; 1];
+        socket.read_exact(&mut request).unwrap();
+        assert_eq!(&request, b"!");
+        socket.write_all(b"hi").unwrap();
+    });
+    let (socket, _) = listener.accept().unwrap();
+    let stream = TcpStream::from_std(socket, drivers.context.clone()).unwrap();
+    stream.set_nodelay(true).unwrap();
+    assert_eq!(stream.local_addr().unwrap(), address);
+    assert!(stream.peer_addr().unwrap().port() != 0);
+    let (reader, writer) = stream.into_split();
+    let other_reader = reader.clone();
+    let mut buffer = [0; 2];
+    let mut pending = Box::pin(reader.read(&mut buffer, None));
+    assert!(
+        pending
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert!(matches!(
+        block_on(other_reader.read(&mut [0; 1], None)),
+        Err(ResourceError::ConcurrentOperation)
+    ));
+    drop(pending);
+    assert_eq!(block_on(writer.write(b"!", None)).unwrap(), 1);
+    let mut received = 0;
+    while received < buffer.len() {
+        let count = block_on(other_reader.read(
+            &mut buffer[received..],
+            Some(Instant::now() + Duration::from_secs(2)),
+        ))
+        .unwrap();
+        assert!(count > 0);
+        received += count;
+    }
+    assert_eq!(&buffer, b"hi");
+    peer.join().unwrap();
+    assert_eq!(block_on(reader.read(&mut buffer, None)).unwrap(), 0);
 }

@@ -2,8 +2,8 @@
 
 use std::fmt;
 use std::future::{Future, poll_fn};
-use std::io;
-use std::net::SocketAddr;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream as StdTcpStream};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -94,8 +94,7 @@ impl ResourceContext {
             .ok_or(ResourceError::ShuttingDown)
     }
 
-    /// Waits for readiness with an optional common-timer deadline.
-    pub async fn ready_until(
+    async fn ready_until(
         &self,
         descriptor: &impl std::os::fd::AsFd,
         interest: Interest,
@@ -364,21 +363,230 @@ impl From<io::Error> for ResourceError {
     }
 }
 
+enum DirectionFlag<'a> {
+    Borrowed(&'a AtomicBool),
+    Shared(Arc<AtomicBool>),
+}
+
+impl DirectionFlag<'_> {
+    fn get(&self) -> &AtomicBool {
+        match self {
+            Self::Borrowed(flag) => flag,
+            Self::Shared(flag) => flag,
+        }
+    }
+}
+
 struct DirectionGuard<'a> {
-    flag: &'a AtomicBool,
+    flag: Option<DirectionFlag<'a>>,
 }
 
 impl<'a> DirectionGuard<'a> {
     fn acquire(flag: &'a AtomicBool) -> Result<Self, ResourceError> {
         flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self { flag })
+            .map(|_| Self {
+                flag: Some(DirectionFlag::Borrowed(flag)),
+            })
+            .map_err(|_| ResourceError::ConcurrentOperation)
+    }
+}
+
+impl DirectionGuard<'static> {
+    fn acquire_shared(flag: &Arc<AtomicBool>) -> Result<Self, ResourceError> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self {
+                flag: Some(DirectionFlag::Shared(Arc::clone(flag))),
+            })
             .map_err(|_| ResourceError::ConcurrentOperation)
     }
 }
 
 impl Drop for DirectionGuard<'_> {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
+        if let Some(flag) = self.flag.take() {
+            flag.get().store(false, Ordering::Release);
+        }
+    }
+}
+
+struct StreamState<S> {
+    socket: S,
+    reading: Arc<AtomicBool>,
+    writing: Arc<AtomicBool>,
+    context: ResourceContext,
+}
+
+impl<S> StreamState<S> {
+    fn new(socket: S, context: ResourceContext) -> Self {
+        Self {
+            socket,
+            reading: Arc::new(AtomicBool::new(false)),
+            writing: Arc::new(AtomicBool::new(false)),
+            context,
+        }
+    }
+}
+
+macro_rules! stream_api {
+    ($stream:ident, $read_half:ident, $write_half:ident, $socket:ty) => {
+        /// An owned, nonblocking byte stream.
+        pub struct $stream {
+            inner: Arc<StreamState<$socket>>,
+        }
+
+        /// Owned read capability. Only one read may be in flight per stream.
+        #[derive(Clone)]
+        pub struct $read_half {
+            inner: Arc<StreamState<$socket>>,
+        }
+
+        /// Owned write capability. Only one write may be in flight per stream.
+        #[derive(Clone)]
+        pub struct $write_half {
+            inner: Arc<StreamState<$socket>>,
+        }
+
+        impl $stream {
+            fn from_socket(socket: $socket, context: ResourceContext) -> io::Result<Self> {
+                socket.set_nonblocking(true)?;
+                Ok(Self {
+                    inner: Arc::new(StreamState::new(socket, context)),
+                })
+            }
+
+            /// Splits ownership into independently movable read and write capabilities.
+            pub fn into_split(self) -> ($read_half, $write_half) {
+                (
+                    $read_half {
+                        inner: Arc::clone(&self.inner),
+                    },
+                    $write_half { inner: self.inner },
+                )
+            }
+
+            /// Reads once, surfacing partial progress and EOF.
+            pub async fn read(
+                &self,
+                buffer: &mut [u8],
+                deadline: Option<Instant>,
+            ) -> Result<usize, ResourceError> {
+                read_stream(&self.inner, buffer, deadline).await
+            }
+
+            /// Writes once, surfacing partial progress.
+            pub async fn write(
+                &self,
+                buffer: &[u8],
+                deadline: Option<Instant>,
+            ) -> Result<usize, ResourceError> {
+                write_stream(&self.inner, buffer, deadline).await
+            }
+        }
+
+        impl $read_half {
+            /// Reads once, surfacing partial progress and EOF.
+            pub async fn read(
+                &self,
+                buffer: &mut [u8],
+                deadline: Option<Instant>,
+            ) -> Result<usize, ResourceError> {
+                read_stream(&self.inner, buffer, deadline).await
+            }
+        }
+
+        impl $write_half {
+            /// Writes once, surfacing partial progress.
+            pub async fn write(
+                &self,
+                buffer: &[u8],
+                deadline: Option<Instant>,
+            ) -> Result<usize, ResourceError> {
+                write_stream(&self.inner, buffer, deadline).await
+            }
+        }
+    };
+}
+
+async fn read_stream<S>(
+    inner: &Arc<StreamState<S>>,
+    buffer: &mut [u8],
+    deadline: Option<Instant>,
+) -> Result<usize, ResourceError>
+where
+    for<'a> &'a S: Read,
+    S: std::os::fd::AsFd,
+{
+    let _guard = DirectionGuard::acquire_shared(&inner.reading)?;
+    loop {
+        inner.context.ensure_accepting()?;
+        let mut socket = &inner.socket;
+        match socket.read(buffer) {
+            Ok(length) => return Ok(length),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                inner
+                    .context
+                    .ready_until(&inner.socket, Interest::Readable, deadline)
+                    .await?;
+            }
+            Err(error) => return Err(ResourceError::Io(error)),
+        }
+    }
+}
+
+async fn write_stream<S>(
+    inner: &Arc<StreamState<S>>,
+    buffer: &[u8],
+    deadline: Option<Instant>,
+) -> Result<usize, ResourceError>
+where
+    for<'a> &'a S: Write,
+    S: std::os::fd::AsFd,
+{
+    let _guard = DirectionGuard::acquire_shared(&inner.writing)?;
+    loop {
+        inner.context.ensure_accepting()?;
+        let mut socket = &inner.socket;
+        match socket.write(buffer) {
+            Ok(length) => return Ok(length),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                inner
+                    .context
+                    .ready_until(&inner.socket, Interest::Writable, deadline)
+                    .await?;
+            }
+            Err(error) => return Err(ResourceError::Io(error)),
+        }
+    }
+}
+
+stream_api!(TcpStream, TcpReadHalf, TcpWriteHalf, StdTcpStream);
+
+impl TcpStream {
+    /// Adopts a standard stream and enables nonblocking mode.
+    pub fn from_std(socket: StdTcpStream, context: ResourceContext) -> io::Result<Self> {
+        Self::from_socket(socket, context)
+    }
+
+    /// Returns the peer address.
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.socket.peer_addr()
+    }
+
+    /// Returns the local socket address.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.socket.local_addr()
+    }
+
+    /// Shuts down the selected stream direction without changing shared ownership.
+    pub fn shutdown(&self, direction: Shutdown) -> io::Result<()> {
+        self.inner.socket.shutdown(direction)
+    }
+
+    /// Enables or disables Nagle's algorithm through a typed option.
+    pub fn set_nodelay(&self, enabled: bool) -> io::Result<()> {
+        self.inner.socket.set_nodelay(enabled)
     }
 }
 
