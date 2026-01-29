@@ -3,7 +3,7 @@
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream as StdTcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -20,6 +20,7 @@ use crate::io_driver::{
 use crate::timer::{TimerError, TimerHandle};
 use faultkeep_io_uring::{Completion, CompletionResult, Submission};
 use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketFlags, SocketType, connect, socket_with};
 
 /// Shared driver access used by every resource.
 ///
@@ -564,6 +565,37 @@ where
 stream_api!(TcpStream, TcpReadHalf, TcpWriteHalf, StdTcpStream);
 
 impl TcpStream {
+    /// Starts a nonblocking connect. Dropping the future closes the in-progress socket.
+    pub async fn connect(
+        address: SocketAddr,
+        context: ResourceContext,
+        deadline: Option<Instant>,
+    ) -> Result<Self, ResourceError> {
+        context.ensure_accepting()?;
+        let family = if address.is_ipv4() {
+            AddressFamily::INET
+        } else {
+            AddressFamily::INET6
+        };
+        let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
+        let descriptor =
+            socket_with(family, SocketType::STREAM, flags, None).map_err(errno_error)?;
+        match connect(&descriptor, &address) {
+            Ok(()) => {}
+            Err(Errno::INPROGRESS | Errno::AGAIN) => {
+                context
+                    .ready_until(&descriptor, Interest::Writable, deadline)
+                    .await?;
+                match rustix::net::sockopt::socket_error(&descriptor).map_err(errno_error)? {
+                    Ok(()) => {}
+                    Err(error) => return Err(ResourceError::Io(errno_error(error))),
+                }
+            }
+            Err(error) => return Err(ResourceError::Io(errno_error(error))),
+        }
+        Self::from_socket(StdTcpStream::from(descriptor), context).map_err(ResourceError::Io)
+    }
+
     /// Adopts a standard stream and enables nonblocking mode.
     pub fn from_std(socket: StdTcpStream, context: ResourceContext) -> io::Result<Self> {
         Self::from_socket(socket, context)
@@ -587,6 +619,60 @@ impl TcpStream {
     /// Enables or disables Nagle's algorithm through a typed option.
     pub fn set_nodelay(&self, enabled: bool) -> io::Result<()> {
         self.inner.socket.set_nodelay(enabled)
+    }
+}
+
+/// A TCP listener with cancellation-safe accept operations.
+pub struct TcpListener {
+    socket: StdTcpListener,
+    accepting: AtomicBool,
+    context: ResourceContext,
+}
+
+impl TcpListener {
+    /// Binds a nonblocking listener without performing name resolution.
+    pub fn bind(address: SocketAddr, context: ResourceContext) -> io::Result<Self> {
+        Self::from_std(StdTcpListener::bind(address)?, context)
+    }
+
+    /// Adopts a standard listener and enables nonblocking mode.
+    pub fn from_std(socket: StdTcpListener, context: ResourceContext) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            accepting: AtomicBool::new(false),
+            context,
+        })
+    }
+
+    /// Returns the bound address.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    /// Accepts one connection. Dropping the future drops its one-shot registration.
+    pub async fn accept(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<(TcpStream, SocketAddr), ResourceError> {
+        let _guard = DirectionGuard::acquire(&self.accepting)?;
+        loop {
+            self.context.ensure_accepting()?;
+            match self.socket.accept() {
+                Ok((socket, address)) => {
+                    return TcpStream::from_socket(socket, self.context.clone())
+                        .map(|stream| (stream, address))
+                        .map_err(ResourceError::Io);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.context
+                        .ready_until(&self.socket, Interest::Readable, deadline)
+                        .await?;
+                }
+                Err(error) => return Err(ResourceError::Io(error)),
+            }
+        }
     }
 }
 

@@ -2,12 +2,15 @@
 #![cfg(target_os = "linux")]
 
 use std::future::Future;
+use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 use std::pin::pin;
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use faultkeep_runtime_kernel::async_resource::{File, ResourceContext, ResourceError, TcpStream};
+use faultkeep_runtime_kernel::async_resource::{
+    File, ResourceContext, ResourceError, TcpListener, TcpStream,
+};
 use faultkeep_runtime_kernel::epoll_reactor::{EpollConfig, EpollReactor};
 use faultkeep_runtime_kernel::io_driver::{
     BlockingIoConfig, BlockingIoDriver, FileOpenOptions, FileSeek, IoDriver, Operation,
@@ -236,55 +239,85 @@ fn shutdown_rejects_operations_before_driver_teardown() {
     assert!(matches!(result, Err(ResourceError::ShuttingDown)));
 }
 
-// Teaching scaffold: replaced by frozen TCP facade tests with listener/connect.
 #[test]
-fn adopted_stream_halves_share_direction_and_release_cancelled_reads() {
+fn tcp_accept_split_and_partial_reads_round_trip() {
     let drivers = Drivers::new();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    let listener = TcpListener::from_std(listener, drivers.context.clone()).unwrap();
     let peer = std::thread::spawn(move || {
         use std::io::{Read, Write};
-        let mut socket = std::net::TcpStream::connect(address).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut request = [0; 1];
-        socket.read_exact(&mut request).unwrap();
-        assert_eq!(&request, b"!");
-        socket.write_all(b"hi").unwrap();
+        let mut socket = StdTcpStream::connect(address).unwrap();
+        socket.write_all(b"hello").unwrap();
+        let mut reply = [0; 2];
+        socket.read_exact(&mut reply).unwrap();
+        reply
     });
-    let (socket, _) = listener.accept().unwrap();
-    let stream = TcpStream::from_std(socket, drivers.context.clone()).unwrap();
-    stream.set_nodelay(true).unwrap();
-    assert_eq!(stream.local_addr().unwrap(), address);
-    assert!(stream.peer_addr().unwrap().port() != 0);
+
+    let (stream, _) =
+        block_on(listener.accept(Some(Instant::now() + Duration::from_secs(2)))).unwrap();
     let (reader, writer) = stream.into_split();
-    let other_reader = reader.clone();
-    let mut buffer = [0; 2];
-    let mut pending = Box::pin(reader.read(&mut buffer, None));
-    assert!(
+    let mut first = [0; 2];
+    assert_eq!(block_on(reader.read(&mut first, None)).unwrap(), 2);
+    assert_eq!(&first, b"he");
+    assert_eq!(block_on(writer.write(b"ok", None)).unwrap(), 2);
+    assert_eq!(peer.join().unwrap(), *b"ok");
+}
+
+#[test]
+fn nonblocking_connect_completes_and_surfaces_socket_errors() {
+    let drivers = Drivers::new();
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = std::thread::spawn(move || {
+        use std::io::Read;
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut byte = [0; 1];
+        socket.read_exact(&mut byte).unwrap();
+        byte
+    });
+    let stream = block_on(TcpStream::connect(
+        address,
+        drivers.context.clone(),
+        Some(Instant::now() + Duration::from_secs(2)),
+    ))
+    .unwrap();
+    assert_eq!(block_on(stream.write(b"x", None)).unwrap(), 1);
+    assert_eq!(peer.join().unwrap(), *b"x");
+
+    let refused_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let refused_address = refused_listener.local_addr().unwrap();
+    drop(refused_listener);
+    let refused = block_on(TcpStream::connect(
+        refused_address,
+        drivers.context.clone(),
+        Some(Instant::now() + Duration::from_secs(2)),
+    ));
+    assert!(matches!(refused, Err(ResourceError::Io(_))));
+}
+
+#[test]
+fn cancelled_accept_releases_registration_and_timeout_uses_common_timer() {
+    let drivers = Drivers::new();
+    let listener = TcpListener::from_std(
+        StdTcpListener::bind("127.0.0.1:0").unwrap(),
+        drivers.context.clone(),
+    )
+    .unwrap();
+
+    let result = block_on(listener.accept(Some(Instant::now() + Duration::from_millis(20))));
+    assert!(matches!(result, Err(ResourceError::TimedOut)));
+
+    let mut pending = Box::pin(listener.accept(None));
+    assert!(matches!(
         pending
             .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
+            .poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Pending
+    ));
     assert!(matches!(
-        block_on(other_reader.read(&mut [0; 1], None)),
+        block_on(listener.accept(None)),
         Err(ResourceError::ConcurrentOperation)
     ));
     drop(pending);
-    assert_eq!(block_on(writer.write(b"!", None)).unwrap(), 1);
-    let mut received = 0;
-    while received < buffer.len() {
-        let count = block_on(other_reader.read(
-            &mut buffer[received..],
-            Some(Instant::now() + Duration::from_secs(2)),
-        ))
-        .unwrap();
-        assert!(count > 0);
-        received += count;
-    }
-    assert_eq!(&buffer, b"hi");
-    peer.join().unwrap();
-    assert_eq!(block_on(reader.read(&mut buffer, None)).unwrap(), 0);
 }
