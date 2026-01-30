@@ -4,7 +4,7 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -672,6 +672,175 @@ impl TcpListener {
                 }
                 Err(error) => return Err(ResourceError::Io(error)),
             }
+        }
+    }
+}
+
+/// A nonblocking UDP socket. One receive and one send may run concurrently.
+pub struct UdpSocket {
+    socket: std::net::UdpSocket,
+    receiving: AtomicBool,
+    sending: AtomicBool,
+    context: ResourceContext,
+}
+
+impl UdpSocket {
+    /// Binds a nonblocking datagram socket without performing name resolution.
+    pub fn bind(address: SocketAddr, context: ResourceContext) -> io::Result<Self> {
+        Self::from_std(std::net::UdpSocket::bind(address)?, context)
+    }
+
+    /// Adopts a standard datagram socket and enables nonblocking mode.
+    pub fn from_std(socket: std::net::UdpSocket, context: ResourceContext) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            receiving: AtomicBool::new(false),
+            sending: AtomicBool::new(false),
+            context,
+        })
+    }
+
+    /// Returns the bound address.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    /// Receives one complete datagram, truncating only as the OS specifies.
+    pub async fn recv_from(
+        &self,
+        buffer: &mut [u8],
+        deadline: Option<Instant>,
+    ) -> Result<(usize, SocketAddr), ResourceError> {
+        let _guard = DirectionGuard::acquire(&self.receiving)?;
+        loop {
+            self.context.ensure_accepting()?;
+            match self.socket.recv_from(buffer) {
+                Ok(result) => return Ok(result),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.context
+                        .ready_until(&self.socket, Interest::Readable, deadline)
+                        .await?;
+                }
+                Err(error) => return Err(ResourceError::Io(error)),
+            }
+        }
+    }
+
+    /// Sends one datagram; a short successful result is returned unchanged.
+    pub async fn send_to(
+        &self,
+        buffer: &[u8],
+        target: SocketAddr,
+        deadline: Option<Instant>,
+    ) -> Result<usize, ResourceError> {
+        let _guard = DirectionGuard::acquire(&self.sending)?;
+        loop {
+            self.context.ensure_accepting()?;
+            match self.socket.send_to(buffer, target) {
+                Ok(length) => return Ok(length),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.context
+                        .ready_until(&self.socket, Interest::Writable, deadline)
+                        .await?;
+                }
+                Err(error) => return Err(ResourceError::Io(error)),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+stream_api!(
+    UnixStream,
+    UnixReadHalf,
+    UnixWriteHalf,
+    std::os::unix::net::UnixStream
+);
+
+#[cfg(unix)]
+impl UnixStream {
+    /// Connects to a local path and exposes the socket in nonblocking mode.
+    pub fn connect(path: impl AsRef<Path>, context: ResourceContext) -> io::Result<Self> {
+        Self::from_socket(std::os::unix::net::UnixStream::connect(path)?, context)
+    }
+
+    /// Adopts a standard Unix stream and enables nonblocking mode.
+    pub fn from_std(
+        socket: std::os::unix::net::UnixStream,
+        context: ResourceContext,
+    ) -> io::Result<Self> {
+        Self::from_socket(socket, context)
+    }
+}
+
+/// A nonblocking Unix-domain listener.
+#[cfg(unix)]
+pub struct UnixListener {
+    socket: std::os::unix::net::UnixListener,
+    owned_path: Option<PathBuf>,
+    accepting: AtomicBool,
+    context: ResourceContext,
+}
+
+#[cfg(unix)]
+impl UnixListener {
+    /// Binds a local socket path which is removed when this listener is dropped.
+    pub fn bind(path: impl AsRef<Path>, context: ResourceContext) -> io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let socket = std::os::unix::net::UnixListener::bind(&path)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            owned_path: Some(path),
+            accepting: AtomicBool::new(false),
+            context,
+        })
+    }
+
+    /// Adopts a standard listener and enables nonblocking mode.
+    pub fn from_std(
+        socket: std::os::unix::net::UnixListener,
+        context: ResourceContext,
+    ) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            owned_path: None,
+            accepting: AtomicBool::new(false),
+            context,
+        })
+    }
+
+    /// Accepts one connection without retaining readiness after cancellation.
+    pub async fn accept(&self, deadline: Option<Instant>) -> Result<UnixStream, ResourceError> {
+        let _guard = DirectionGuard::acquire(&self.accepting)?;
+        loop {
+            self.context.ensure_accepting()?;
+            match self.socket.accept() {
+                Ok((socket, _)) => {
+                    return UnixStream::from_socket(socket, self.context.clone())
+                        .map_err(ResourceError::Io);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.context
+                        .ready_until(&self.socket, Interest::Readable, deadline)
+                        .await?;
+                }
+                Err(error) => return Err(ResourceError::Io(error)),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixListener {
+    fn drop(&mut self) {
+        if let Some(path) = self.owned_path.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }

@@ -9,7 +9,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use faultkeep_runtime_kernel::async_resource::{
-    File, ResourceContext, ResourceError, TcpListener, TcpStream,
+    File, ResourceContext, ResourceError, TcpListener, TcpStream, UdpSocket, UnixListener,
+    UnixStream,
 };
 use faultkeep_runtime_kernel::epoll_reactor::{EpollConfig, EpollReactor};
 use faultkeep_runtime_kernel::io_driver::{
@@ -320,4 +321,71 @@ fn cancelled_accept_releases_registration_and_timeout_uses_common_timer() {
         Err(ResourceError::ConcurrentOperation)
     ));
     drop(pending);
+}
+
+#[test]
+fn unix_split_and_udp_datagrams_preserve_message_boundaries() {
+    let drivers = Drivers::new();
+    let (left, mut right) = std::os::unix::net::UnixStream::pair().unwrap();
+    let stream = UnixStream::from_std(left, drivers.context.clone()).unwrap();
+    let peer = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        right.write_all(b"unix").unwrap();
+        let mut reply = [0; 1];
+        right.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, *b"!");
+    });
+    let (reader, writer) = stream.into_split();
+    let mut buffer = [0; 4];
+    assert_eq!(block_on(reader.read(&mut buffer, None)).unwrap(), 4);
+    assert_eq!(&buffer, b"unix");
+    assert_eq!(block_on(writer.write(b"!", None)).unwrap(), 1);
+    peer.join().unwrap();
+
+    let first = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let second = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target = second.local_addr().unwrap();
+    let sender = UdpSocket::from_std(first, drivers.context.clone()).unwrap();
+    let receiver = UdpSocket::from_std(second, drivers.context.clone()).unwrap();
+    assert_eq!(
+        block_on(sender.send_to(b"packet", target, None)).unwrap(),
+        6
+    );
+    let mut datagram = [0; 3];
+    let (length, _) = block_on(receiver.recv_from(&mut datagram, None)).unwrap();
+    assert_eq!(length, 3);
+    assert_eq!(&datagram, b"pac");
+}
+
+#[test]
+fn bind_constructors_and_unix_path_cleanup_are_owned() {
+    let drivers = Drivers::new();
+    let tcp = TcpListener::bind("127.0.0.1:0".parse().unwrap(), drivers.context.clone()).unwrap();
+    assert!(tcp.local_addr().unwrap().port() != 0);
+    let udp = UdpSocket::bind("127.0.0.1:0".parse().unwrap(), drivers.context.clone()).unwrap();
+    assert!(udp.local_addr().unwrap().port() != 0);
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "faultkeep-unix-{}-{unique}.sock",
+        std::process::id()
+    ));
+    let listener = UnixListener::bind(&path, drivers.context.clone()).unwrap();
+    assert!(path.exists());
+    let peer_path = path.clone();
+    let peer = std::thread::spawn(move || {
+        use std::io::Write;
+        let mut stream = std::os::unix::net::UnixStream::connect(peer_path).unwrap();
+        stream.write_all(b"u").unwrap();
+    });
+    let stream = block_on(listener.accept(Some(Instant::now() + Duration::from_secs(2)))).unwrap();
+    let mut byte = [0_u8; 1];
+    assert_eq!(block_on(stream.read(&mut byte, None)).unwrap(), 1);
+    assert_eq!(byte, *b"u");
+    peer.join().unwrap();
+    drop(listener);
+    assert!(!path.exists());
 }
