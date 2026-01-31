@@ -4,6 +4,7 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -287,6 +288,99 @@ impl ResourceContext {
         .await
     }
 
+    async fn completion_stream_read(
+        &self,
+        descriptor: &impl AsFd,
+        length: usize,
+        deadline: Option<Instant>,
+        release: DirectionRelease,
+    ) -> Result<(Vec<u8>, usize), ResourceError> {
+        self.ensure_accepting()?;
+        let descriptor = rustix::io::dup(descriptor).map_err(errno_error)?;
+        let future = self
+            .submit_completion(Submission::Read {
+                descriptor,
+                buffer: vec![0; length],
+                offset: u64::MAX,
+            })
+            .map_err(ResourceError::Completion)?
+            .on_terminal(release.into_terminal_callback());
+        let completion = self.await_completion(future, deadline).await?;
+        let initialized = completed_length(&completion)?;
+        let Some(Submission::Read { buffer, .. }) = completion.submission else {
+            return Err(ResourceError::UnexpectedOutput);
+        };
+        Ok((buffer, initialized))
+    }
+
+    async fn completion_stream_write(
+        &self,
+        descriptor: &impl AsFd,
+        buffer: &[u8],
+        deadline: Option<Instant>,
+        release: DirectionRelease,
+    ) -> Result<usize, ResourceError> {
+        self.ensure_accepting()?;
+        let descriptor = rustix::io::dup(descriptor).map_err(errno_error)?;
+        let future = self
+            .submit_completion(Submission::Write {
+                descriptor,
+                buffer: buffer.to_vec(),
+                offset: u64::MAX,
+            })
+            .map_err(ResourceError::Completion)?
+            .on_terminal(release.into_terminal_callback());
+        let completion = self.await_completion(future, deadline).await?;
+        completed_length(&completion)
+    }
+
+    async fn completion_accept(
+        &self,
+        descriptor: &impl AsFd,
+        deadline: Option<Instant>,
+    ) -> Result<OwnedFd, ResourceError> {
+        self.ensure_accepting()?;
+        let descriptor = rustix::io::dup(descriptor).map_err(errno_error)?;
+        let completion = self
+            .await_completion(
+                self.submit_completion(Submission::Accept {
+                    descriptor,
+                    multishot: false,
+                })
+                .map_err(ResourceError::Completion)?,
+                deadline,
+            )
+            .await?;
+        completed_length(&completion)?;
+        completion
+            .accepted_descriptor
+            .ok_or(ResourceError::UnexpectedOutput)
+    }
+
+    async fn completion_connect(
+        &self,
+        descriptor: OwnedFd,
+        address: SocketAddr,
+        deadline: Option<Instant>,
+    ) -> Result<OwnedFd, ResourceError> {
+        self.ensure_accepting()?;
+        let completion = self
+            .await_completion(
+                self.submit_completion(Submission::Connect {
+                    descriptor,
+                    address,
+                })
+                .map_err(ResourceError::Completion)?,
+                deadline,
+            )
+            .await?;
+        completed_length(&completion)?;
+        let Some(Submission::Connect { descriptor, .. }) = completion.submission else {
+            return Err(ResourceError::UnexpectedOutput);
+        };
+        Ok(descriptor)
+    }
+
     /// Resolves a host through the bounded operation driver.
     pub async fn resolve(&self, host: String, port: u16) -> Result<Vec<SocketAddr>, ResourceError> {
         match self.execute(Operation::Resolve { host, port }).await? {
@@ -400,12 +494,41 @@ impl DirectionGuard<'static> {
             })
             .map_err(|_| ResourceError::ConcurrentOperation)
     }
+
+    fn defer_until_terminal(mut self) -> DirectionRelease {
+        let Some(DirectionFlag::Shared(flag)) = self.flag.take() else {
+            unreachable!("only a shared direction can outlive its operation future");
+        };
+        DirectionRelease { flag: Some(flag) }
+    }
 }
 
 impl Drop for DirectionGuard<'_> {
     fn drop(&mut self) {
         if let Some(flag) = self.flag.take() {
             flag.get().store(false, Ordering::Release);
+        }
+    }
+}
+
+struct DirectionRelease {
+    flag: Option<Arc<AtomicBool>>,
+}
+
+impl DirectionRelease {
+    fn into_terminal_callback(mut self) -> impl FnOnce() + Send + 'static {
+        let flag = self
+            .flag
+            .take()
+            .expect("direction release owns an acquired flag");
+        move || flag.store(false, Ordering::Release)
+    }
+}
+
+impl Drop for DirectionRelease {
+    fn drop(&mut self) {
+        if let Some(flag) = self.flag.take() {
+            flag.store(false, Ordering::Release);
         }
     }
 }
@@ -517,7 +640,20 @@ where
     for<'a> &'a S: Read,
     S: std::os::fd::AsFd,
 {
-    let _guard = DirectionGuard::acquire_shared(&inner.reading)?;
+    let guard = DirectionGuard::acquire_shared(&inner.reading)?;
+    if inner.context.uses_completion_backend() {
+        let (owned, initialized) = inner
+            .context
+            .completion_stream_read(
+                &inner.socket,
+                buffer.len(),
+                deadline,
+                guard.defer_until_terminal(),
+            )
+            .await?;
+        buffer[..initialized].copy_from_slice(&owned[..initialized]);
+        return Ok(initialized);
+    }
     loop {
         inner.context.ensure_accepting()?;
         let mut socket = &inner.socket;
@@ -544,7 +680,18 @@ where
     for<'a> &'a S: Write,
     S: std::os::fd::AsFd,
 {
-    let _guard = DirectionGuard::acquire_shared(&inner.writing)?;
+    let guard = DirectionGuard::acquire_shared(&inner.writing)?;
+    if inner.context.uses_completion_backend() {
+        return inner
+            .context
+            .completion_stream_write(
+                &inner.socket,
+                buffer,
+                deadline,
+                guard.defer_until_terminal(),
+            )
+            .await;
+    }
     loop {
         inner.context.ensure_accepting()?;
         let mut socket = &inner.socket;
@@ -577,9 +724,20 @@ impl TcpStream {
         } else {
             AddressFamily::INET6
         };
-        let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
+        let flags = if context.uses_completion_backend() {
+            SocketFlags::CLOEXEC
+        } else {
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC
+        };
         let descriptor =
             socket_with(family, SocketType::STREAM, flags, None).map_err(errno_error)?;
+        if context.uses_completion_backend() {
+            let descriptor = context
+                .completion_connect(descriptor, address, deadline)
+                .await?;
+            return Self::from_socket(StdTcpStream::from(descriptor), context)
+                .map_err(ResourceError::Io);
+        }
         match connect(&descriptor, &address) {
             Ok(()) => {}
             Err(Errno::INPROGRESS | Errno::AGAIN) => {
@@ -656,6 +814,17 @@ impl TcpListener {
         deadline: Option<Instant>,
     ) -> Result<(TcpStream, SocketAddr), ResourceError> {
         let _guard = DirectionGuard::acquire(&self.accepting)?;
+        if self.context.uses_completion_backend() {
+            let descriptor = self
+                .context
+                .completion_accept(&self.socket, deadline)
+                .await?;
+            let socket = StdTcpStream::from(descriptor);
+            let address = socket.peer_addr().map_err(ResourceError::Io)?;
+            return TcpStream::from_socket(socket, self.context.clone())
+                .map(|stream| (stream, address))
+                .map_err(ResourceError::Io);
+        }
         loop {
             self.context.ensure_accepting()?;
             match self.socket.accept() {
@@ -1163,6 +1332,26 @@ fn rejected_file_write(
 
 fn errno_error(error: Errno) -> io::Error {
     io::Error::from_raw_os_error(error.raw_os_error())
+}
+
+#[cfg(test)]
+mod completion_direction_tests {
+    use super::*;
+
+    #[test]
+    fn timed_out_direction_stays_owned_until_terminal_callback() {
+        let direction = Arc::new(AtomicBool::new(false));
+        let guard =
+            DirectionGuard::acquire_shared(&direction).expect("first operation acquires direction");
+        let terminal = guard.defer_until_terminal().into_terminal_callback();
+
+        assert!(matches!(
+            DirectionGuard::acquire_shared(&direction),
+            Err(ResourceError::ConcurrentOperation)
+        ));
+        terminal();
+        assert!(DirectionGuard::acquire_shared(&direction).is_ok());
+    }
 }
 
 #[cfg(test)]

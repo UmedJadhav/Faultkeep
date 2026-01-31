@@ -210,7 +210,7 @@ impl CompletionFuture {
     ///
     /// The callback remains registered when this future is dropped, so callers
     /// can retain logical ownership while cancellation completes asynchronously.
-    pub fn on_terminal(self, callback: impl FnOnce() + Send + 'static) -> Self {
+    pub(crate) fn on_terminal(self, callback: impl FnOnce() + Send + 'static) -> Self {
         let callback: Box<dyn FnOnce() + Send> = Box::new(callback);
         let immediate = {
             let mut terminal = lock(&self.state.terminal);
