@@ -132,3 +132,152 @@ impl fmt::Display for BackendSelectionError {
 }
 
 impl std::error::Error for BackendSelectionError {}
+
+/// Operation identity encoded directly into kernel `user_data`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CompletionId {
+    slot: u32,
+    generation: u32,
+}
+
+impl CompletionId {
+    /// Returns the bounded slot index.
+    pub const fn slot(self) -> u32 {
+        self.slot
+    }
+
+    /// Returns the generation that fences stale CQEs.
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+
+    /// Encodes slot and generation for kernel `user_data`.
+    pub const fn user_data(self) -> u64 {
+        (self.generation as u64) << 32 | self.slot as u64
+    }
+
+    /// Decodes kernel `user_data` without accepting it as live.
+    pub const fn from_user_data(value: u64) -> Self {
+        Self {
+            slot: value as u32,
+            generation: (value >> 32) as u32,
+        }
+    }
+}
+
+/// Operation class carried to the single ring owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompletionOperation {
+    /// One-shot read.
+    Read,
+    /// One-shot write.
+    Write,
+    /// One-shot or multishot accept.
+    Accept {
+        /// Whether one SQE may produce multiple accepted descriptors.
+        multishot: bool,
+    },
+    /// Socket connect.
+    Connect,
+    /// Kernel timeout.
+    Timeout,
+    /// Positioned file read.
+    ReadAt {
+        /// Absolute byte offset in the file.
+        offset: u64,
+    },
+    /// Positioned file write.
+    WriteAt {
+        /// Absolute byte offset in the file.
+        offset: u64,
+    },
+}
+
+/// Submission whose resource must outlive every kernel reference.
+#[derive(Debug)]
+pub struct OwnedSubmission<R> {
+    /// Operation understood by the syscall adapter.
+    pub operation: CompletionOperation,
+    /// Descriptor, address storage, buffer, or aggregate owned until final CQE.
+    pub resource: R,
+}
+
+/// Why bounded admission rejected an operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdmissionErrorKind {
+    /// Every configured submission slot is occupied.
+    Full,
+    /// Shutdown has closed admission.
+    Closed,
+}
+
+/// Admission failure that preserves caller ownership.
+#[derive(Debug)]
+pub struct AdmissionError<R> {
+    /// Rejection reason.
+    pub kind: AdmissionErrorKind,
+    /// Original, unsubmitted operation.
+    pub submission: OwnedSubmission<R>,
+}
+
+/// Non-terminal lifecycle visible to the ring owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActiveState {
+    /// Accepted by userspace but not yet submitted to the kernel.
+    Queued,
+    /// A successful submit made the kernel a potential resource borrower.
+    Submitted,
+    /// Cancellation was requested; a terminal CQE still decides the race.
+    CancelRequested,
+}
+
+/// Exactly-once terminal result retained with the owned resource.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminalOutcome {
+    /// The operation CQE won, carrying its signed kernel result.
+    Completed(i32),
+    /// The cancellation CQE won the terminal race.
+    Cancelled,
+    /// A probed-unsupported operation was rejected permanently.
+    UnsupportedOpcode(RequiredOpcode),
+    /// The kernel reported a permanent submission fault.
+    SubmissionFault(i32),
+    /// A multishot operation emitted its final CQE.
+    MultishotTerminated(i32),
+    /// A multishot result exceeded the bounded result budget.
+    ///
+    /// This is reported only after a real terminal CQE proves that the kernel
+    /// has stopped borrowing the operation's resources.
+    MultishotOverflow,
+}
+
+/// Result of applying one kernel or submission event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApplyResult {
+    /// An acknowledgement was recorded but the target operation remains live.
+    Pending,
+    /// The operation remains live after a multishot CQE.
+    More,
+    /// The multishot result budget filled and the live operation must be cancelled.
+    ///
+    /// Callers retain the operation resource and submit cancellation; a later
+    /// target CQE establishes the unique terminal outcome.
+    CancelRequired,
+    /// This event established the unique terminal outcome.
+    Finalized(TerminalOutcome),
+    /// The slot was absent, stale, or already terminal.
+    Stale,
+}
+
+/// Terminal operation and its still-owned kernel resource.
+#[derive(Debug)]
+pub struct TerminalSubmission<R> {
+    /// Generation-fenced operation identity.
+    pub id: CompletionId,
+    /// Unique terminal result.
+    pub outcome: TerminalOutcome,
+    /// Resource released only after terminal proof.
+    pub submission: OwnedSubmission<R>,
+    /// Results emitted by prior multishot CQEs.
+    pub multishot_results: Vec<i32>,
+}

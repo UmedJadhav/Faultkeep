@@ -60,3 +60,16 @@ fn backend_selection_is_strict_or_deliberately_falls_back() {
     assert_eq!(selected, SelectedBackend::IoUring);
     assert_eq!(observed, report);
 }
+
+#[test]
+fn packed_completion_identity_preserves_all_slot_and_generation_bits() {
+    use completion_backend::CompletionId;
+
+    for (slot, generation) in [(0_u32, 1_u32), (7, 42), (u32::MAX, u32::MAX)] {
+        let packed = (u64::from(generation) << 32) | u64::from(slot);
+        let id = CompletionId::from_user_data(packed);
+        assert_eq!(id.slot(), slot);
+        assert_eq!(id.generation(), generation);
+        assert_eq!(id.user_data(), packed);
+    }
+}
