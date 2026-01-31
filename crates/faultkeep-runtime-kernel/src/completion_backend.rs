@@ -281,3 +281,253 @@ pub struct TerminalSubmission<R> {
     /// Results emitted by prior multishot CQEs.
     pub multishot_results: Vec<i32>,
 }
+/// Bounded owned-submission table with generation-fenced retirement.
+///
+/// Kernel completion event handling is introduced in the next lesson.
+#[derive(Debug)]
+pub struct CompletionTable<R> {
+    accepting: bool,
+    active: usize,
+    buffered_multishot_results: usize,
+    slots: Vec<Slot<R>>,
+    free: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct Slot<R> {
+    generation: u32,
+    entry: Option<Entry<R>>,
+}
+
+#[derive(Debug)]
+struct Entry<R> {
+    state: ActiveState,
+    terminal: Option<TerminalOutcome>,
+    submission: OwnedSubmission<R>,
+    multishot_results: Vec<i32>,
+}
+
+impl<R> CompletionTable<R> {
+    /// Creates a table whose capacity is also the maximum SQ pressure.
+    pub fn new(capacity: usize) -> Result<Self, CompletionConfigError> {
+        if capacity == 0 || capacity > u32::MAX as usize {
+            return Err(CompletionConfigError);
+        }
+        Ok(Self {
+            accepting: true,
+            active: 0,
+            buffered_multishot_results: 0,
+            slots: (0..capacity)
+                .map(|_| Slot {
+                    generation: 1,
+                    entry: None,
+                })
+                .collect(),
+            free: (0..capacity).rev().collect(),
+        })
+    }
+
+    /// Admits owned work or returns it intact when bounded capacity is exhausted.
+    pub fn admit(
+        &mut self,
+        submission: OwnedSubmission<R>,
+    ) -> Result<CompletionId, AdmissionError<R>> {
+        if !self.accepting {
+            return Err(AdmissionError {
+                kind: AdmissionErrorKind::Closed,
+                submission,
+            });
+        }
+        let Some(index) = self.free.pop() else {
+            return Err(AdmissionError {
+                kind: AdmissionErrorKind::Full,
+                submission,
+            });
+        };
+        let slot = &mut self.slots[index];
+        let id = CompletionId {
+            slot: u32::try_from(index).expect("capacity validation bounds slot indices"),
+            generation: slot.generation,
+        };
+        slot.entry = Some(Entry {
+            state: ActiveState::Queued,
+            terminal: None,
+            submission,
+            multishot_results: Vec::new(),
+        });
+        self.active += 1;
+        Ok(id)
+    }
+
+    /// Records successful SQ submission and the start of kernel borrowing.
+    pub fn mark_submitted(&mut self, id: CompletionId) -> bool {
+        let Some(entry) = self.entry_mut(id) else {
+            return false;
+        };
+        if entry.state != ActiveState::Queued || entry.terminal.is_some() {
+            return false;
+        }
+        entry.state = ActiveState::Submitted;
+        true
+    }
+
+    /// Requests async cancellation without releasing kernel-held resources.
+    pub fn request_cancel(&mut self, id: CompletionId) -> bool {
+        let Some(entry) = self.entry_mut(id) else {
+            return false;
+        };
+        if entry.terminal.is_some() {
+            return false;
+        }
+        entry.state = ActiveState::CancelRequested;
+        true
+    }
+
+    /// Finalizes an unsupported opcode as a permanent capability error.
+    pub fn reject_unsupported(&mut self, id: CompletionId, opcode: RequiredOpcode) -> ApplyResult {
+        self.finalize(id, TerminalOutcome::UnsupportedOpcode(opcode))
+    }
+
+    /// Finalizes a permanent SQ submission error without retrying it as pressure.
+    pub fn reject_submission(&mut self, id: CompletionId, error: i32) -> ApplyResult {
+        self.finalize(id, TerminalOutcome::SubmissionFault(error))
+    }
+
+    /// Removes a terminal operation, finally releasing its owned resource.
+    pub fn take_terminal(&mut self, id: CompletionId) -> Option<TerminalSubmission<R>> {
+        let index = usize::try_from(id.slot).ok()?;
+        let slot = self.slots.get_mut(index)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        let entry = slot.entry.as_ref()?;
+        let outcome = entry.terminal?;
+        let entry = slot.entry.take().expect("entry was checked above");
+        self.buffered_multishot_results = self
+            .buffered_multishot_results
+            .saturating_sub(entry.multishot_results.len());
+        let reusable = slot.generation != u32::MAX;
+        if reusable {
+            slot.generation += 1;
+        }
+        self.active = self.active.saturating_sub(1);
+        if reusable {
+            self.free.push(index);
+        }
+        Some(TerminalSubmission {
+            id,
+            outcome,
+            submission: entry.submission,
+            multishot_results: entry.multishot_results,
+        })
+    }
+
+    /// Stops admission and requests cancellation for every active operation.
+    pub fn begin_shutdown(&mut self) -> Vec<CompletionId> {
+        self.accepting = false;
+        let mut pending = Vec::with_capacity(self.active);
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            let Some(entry) = slot.entry.as_mut() else {
+                continue;
+            };
+            if entry.terminal.is_none() {
+                entry.state = ActiveState::CancelRequested;
+                pending.push(CompletionId {
+                    slot: u32::try_from(index).expect("capacity validation bounds slot indices"),
+                    generation: slot.generation,
+                });
+            }
+        }
+        pending
+    }
+
+    /// Returns how many resources remain owned by active or terminal slots.
+    pub const fn active(&self) -> usize {
+        self.active
+    }
+
+    /// Returns the retained nonterminal multishot result count.
+    ///
+    /// This never exceeds the configured table capacity, even when the kernel
+    /// produces an unbounded stream of multishot CQEs.
+    pub const fn buffered_multishot_results(&self) -> usize {
+        self.buffered_multishot_results
+    }
+
+    /// Returns the active state for a generation-fenced identity.
+    pub fn state(&self, id: CompletionId) -> Option<ActiveState> {
+        self.entry(id).map(|entry| entry.state)
+    }
+
+    fn finalize(&mut self, id: CompletionId, outcome: TerminalOutcome) -> ApplyResult {
+        let Some(entry) = self.entry_mut(id) else {
+            return ApplyResult::Stale;
+        };
+        if entry.terminal.is_some() {
+            return ApplyResult::Stale;
+        }
+        entry.terminal = Some(outcome);
+        ApplyResult::Finalized(outcome)
+    }
+
+    fn entry(&self, id: CompletionId) -> Option<&Entry<R>> {
+        self.slots
+            .get(usize::try_from(id.slot).ok()?)
+            .filter(|slot| slot.generation == id.generation)
+            .and_then(|slot| slot.entry.as_ref())
+    }
+
+    fn entry_mut(&mut self, id: CompletionId) -> Option<&mut Entry<R>> {
+        self.slots
+            .get_mut(usize::try_from(id.slot).ok()?)
+            .filter(|slot| slot.generation == id.generation)
+            .and_then(|slot| slot.entry.as_mut())
+    }
+}
+
+/// Invalid bounded completion-table capacity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompletionConfigError;
+
+impl fmt::Display for CompletionConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "completion capacity must be between one and u32::MAX"
+        )
+    }
+}
+
+impl std::error::Error for CompletionConfigError {}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AdmissionErrorKind, ApplyResult, CompletionOperation, CompletionTable, OwnedSubmission,
+        TerminalOutcome,
+    };
+
+    #[test]
+    fn exhausted_generation_retires_the_slot_instead_of_permitting_aba() {
+        let mut table = CompletionTable::new(1).unwrap();
+        table.slots[0].generation = u32::MAX;
+        let id = table
+            .admit(OwnedSubmission {
+                operation: CompletionOperation::Timeout,
+                resource: (),
+            })
+            .unwrap();
+        assert_eq!(
+            table.reject_submission(id, -22),
+            ApplyResult::Finalized(TerminalOutcome::SubmissionFault(-22))
+        );
+        let _terminal = table.take_terminal(id).unwrap();
+        let rejected = table
+            .admit(OwnedSubmission {
+                operation: CompletionOperation::Timeout,
+                resource: (),
+            })
+            .unwrap_err();
+        assert_eq!(rejected.kind, AdmissionErrorKind::Full);
+    }
+}

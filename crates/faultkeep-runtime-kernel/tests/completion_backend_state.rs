@@ -4,10 +4,22 @@
 #[allow(dead_code)]
 mod completion_backend;
 
+use std::sync::{Arc, Mutex};
+
 use completion_backend::{
-    BackendChoice, CapabilityReport, RequiredFeature, RequiredOpcode, SelectedBackend,
-    probe_and_select, select_backend,
+    AdmissionErrorKind, ApplyResult, BackendChoice, CapabilityReport, CompletionOperation,
+    CompletionTable, OwnedSubmission, RequiredFeature, RequiredOpcode, SelectedBackend,
+    TerminalOutcome, probe_and_select, select_backend,
 };
+
+fn submission(
+    resource: Arc<Mutex<Option<Vec<u8>>>>,
+) -> OwnedSubmission<Arc<Mutex<Option<Vec<u8>>>>> {
+    OwnedSubmission {
+        operation: CompletionOperation::Read,
+        resource,
+    }
+}
 
 fn supported() -> CapabilityReport {
     CapabilityReport {
@@ -62,14 +74,62 @@ fn backend_selection_is_strict_or_deliberately_falls_back() {
 }
 
 #[test]
-fn packed_completion_identity_preserves_all_slot_and_generation_bits() {
-    use completion_backend::CompletionId;
+fn unsupported_opcode_is_terminal_instead_of_transient_pressure() {
+    let mut table = CompletionTable::new(1).unwrap();
+    let id = table.admit(submission(Arc::new(Mutex::new(None)))).unwrap();
+    assert_eq!(
+        table.reject_unsupported(id, RequiredOpcode::Accept),
+        ApplyResult::Finalized(TerminalOutcome::UnsupportedOpcode(RequiredOpcode::Accept))
+    );
+    assert_eq!(
+        table.take_terminal(id).unwrap().outcome,
+        TerminalOutcome::UnsupportedOpcode(RequiredOpcode::Accept)
+    );
+}
 
-    for (slot, generation) in [(0_u32, 1_u32), (7, 42), (u32::MAX, u32::MAX)] {
-        let packed = (u64::from(generation) << 32) | u64::from(slot);
-        let id = CompletionId::from_user_data(packed);
-        assert_eq!(id.slot(), slot);
-        assert_eq!(id.generation(), generation);
-        assert_eq!(id.user_data(), packed);
-    }
+#[test]
+fn permanent_submission_fault_is_not_retried_as_ring_pressure() {
+    let mut table = CompletionTable::new(1).unwrap();
+    let id = table.admit(submission(Arc::new(Mutex::new(None)))).unwrap();
+    assert_eq!(
+        table.reject_submission(id, -22),
+        ApplyResult::Finalized(TerminalOutcome::SubmissionFault(-22))
+    );
+    let terminal = table.take_terminal(id).unwrap();
+    assert_eq!(terminal.id, id);
+    assert_eq!(terminal.outcome, TerminalOutcome::SubmissionFault(-22));
+}
+
+#[test]
+fn user_data_round_trip_preserves_slot_and_generation() {
+    let mut table = CompletionTable::new(3).unwrap();
+    let id = table.admit(submission(Arc::new(Mutex::new(None)))).unwrap();
+    let decoded = completion_backend::CompletionId::from_user_data(id.user_data());
+    assert_eq!(decoded, id);
+}
+
+#[test]
+fn bounded_table_returns_owned_work_and_rejects_retired_identities() {
+    let mut table = CompletionTable::new(1).unwrap();
+    let resource = Arc::new(Mutex::new(Some(vec![2])));
+    let id = table.admit(submission(Arc::new(Mutex::new(None)))).unwrap();
+    let rejected = table.admit(submission(Arc::clone(&resource))).unwrap_err();
+    assert_eq!(rejected.kind, AdmissionErrorKind::Full);
+    assert!(Arc::ptr_eq(&rejected.submission.resource, &resource));
+    assert_eq!(
+        table.reject_submission(id, -22),
+        ApplyResult::Finalized(TerminalOutcome::SubmissionFault(-22))
+    );
+    drop(table.take_terminal(id).unwrap());
+    let next = table.admit(rejected.submission).unwrap();
+    assert_eq!(id.slot(), next.slot());
+    assert_ne!(id.generation(), next.generation());
+    assert_eq!(table.reject_submission(id, -22), ApplyResult::Stale);
+    assert_eq!(table.begin_shutdown(), vec![next]);
+    assert_eq!(table.active(), 1);
+    assert!(table.take_terminal(next).is_none());
+    let closed = table
+        .admit(submission(Arc::new(Mutex::new(None))))
+        .unwrap_err();
+    assert_eq!(closed.kind, AdmissionErrorKind::Closed);
 }
