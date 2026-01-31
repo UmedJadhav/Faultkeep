@@ -14,6 +14,8 @@ pub mod executor;
 pub mod group_restart;
 pub mod io_driver;
 #[cfg(target_os = "linux")]
+pub mod io_uring_driver;
+#[cfg(target_os = "linux")]
 pub mod linux_fd;
 pub mod messaging;
 pub mod multi_executor;
