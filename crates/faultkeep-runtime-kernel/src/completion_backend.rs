@@ -1,4 +1,9 @@
 //! Bounded completion-backend selection and kernel-independent lifecycle logic.
+//!
+//! The table in this module deliberately contains no syscalls. A Linux ring owner
+//! can keep descriptors and buffers in [`OwnedSubmission`] until a terminal CQE
+//! is applied, while the state machine remains suitable for Miri and exhaustive
+//! userspace testing.
 
 use std::fmt;
 
@@ -281,9 +286,14 @@ pub struct TerminalSubmission<R> {
     /// Results emitted by prior multishot CQEs.
     pub multishot_results: Vec<i32>,
 }
-/// Bounded owned-submission table with generation-fenced retirement.
+
+/// Bounded table shared conceptually with one syscall-owning ring thread.
 ///
-/// Kernel completion event handling is introduced in the next lesson.
+/// The configured operation capacity also bounds the total number of retained
+/// nonterminal multishot results. The first result beyond that budget is
+/// discarded and returns [`ApplyResult::CancelRequired`]. The target resource
+/// remains owned until its terminal CQE, which produces exactly one
+/// [`TerminalOutcome::MultishotOverflow`] result.
 #[derive(Debug)]
 pub struct CompletionTable<R> {
     accepting: bool,
@@ -305,6 +315,7 @@ struct Entry<R> {
     terminal: Option<TerminalOutcome>,
     submission: OwnedSubmission<R>,
     multishot_results: Vec<i32>,
+    multishot_overflowed: bool,
 }
 
 impl<R> CompletionTable<R> {
@@ -354,6 +365,7 @@ impl<R> CompletionTable<R> {
             terminal: None,
             submission,
             multishot_results: Vec::new(),
+            multishot_overflowed: false,
         });
         self.active += 1;
         Ok(id)
@@ -381,6 +393,78 @@ impl<R> CompletionTable<R> {
         }
         entry.state = ActiveState::CancelRequested;
         true
+    }
+
+    /// Applies an operation CQE, including multishot continuation semantics.
+    pub fn apply_completion(&mut self, user_data: u64, result: i32, more: bool) -> ApplyResult {
+        let id = CompletionId::from_user_data(user_data);
+        let result_budget_full = self.buffered_multishot_results >= self.slots.len();
+        let outcome = {
+            let Some(entry) = self.entry_mut(id) else {
+                return ApplyResult::Stale;
+            };
+            if entry.terminal.is_some() {
+                return ApplyResult::Stale;
+            }
+            let multishot = matches!(
+                entry.submission.operation,
+                CompletionOperation::Accept { multishot: true }
+            );
+            if more && multishot {
+                if entry.multishot_overflowed || result_budget_full {
+                    entry.state = ActiveState::CancelRequested;
+                    entry.multishot_overflowed = true;
+                    return ApplyResult::CancelRequired;
+                }
+                entry.multishot_results.push(result);
+                None
+            } else if entry.multishot_overflowed {
+                Some(TerminalOutcome::MultishotOverflow)
+            } else if multishot {
+                Some(TerminalOutcome::MultishotTerminated(result))
+            } else {
+                Some(TerminalOutcome::Completed(result))
+            }
+        };
+        let Some(outcome) = outcome else {
+            self.buffered_multishot_results += 1;
+            return ApplyResult::More;
+        };
+        self.finalize(id, outcome)
+    }
+
+    /// Applies the CQE for an asynchronous cancellation request.
+    ///
+    /// A successful cancel CQE only acknowledges that the request reached its
+    /// target. It does not prove that the target stopped borrowing resources;
+    /// only the target operation's terminal CQE can do that.
+    pub fn apply_cancellation(
+        &mut self,
+        user_data: u64,
+        cancellation_succeeded: bool,
+    ) -> ApplyResult {
+        let id = CompletionId::from_user_data(user_data);
+        let Some(entry) = self.entry_mut(id) else {
+            return ApplyResult::Stale;
+        };
+        if entry.terminal.is_some() || !cancellation_succeeded {
+            return ApplyResult::Stale;
+        }
+        ApplyResult::Pending
+    }
+
+    /// Applies the target operation's terminal cancellation CQE.
+    pub fn apply_cancelled_completion(&mut self, user_data: u64) -> ApplyResult {
+        let id = CompletionId::from_user_data(user_data);
+        let outcome = if self
+            .entry(id)
+            .is_some_and(|entry| entry.multishot_overflowed)
+        {
+            TerminalOutcome::MultishotOverflow
+        } else {
+            TerminalOutcome::Cancelled
+        };
+        self.finalize(id, outcome)
     }
 
     /// Finalizes an unsupported opcode as a permanent capability error.
@@ -518,8 +602,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            table.reject_submission(id, -22),
-            ApplyResult::Finalized(TerminalOutcome::SubmissionFault(-22))
+            table.apply_completion(id.user_data(), 0, false),
+            ApplyResult::Finalized(TerminalOutcome::Completed(0))
         );
         let _terminal = table.take_terminal(id).unwrap();
         let rejected = table
