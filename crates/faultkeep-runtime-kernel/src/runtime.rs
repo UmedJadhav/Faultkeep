@@ -5,8 +5,24 @@
 //! Callbacks run outside the queue lock, but must stay short and not panic.
 
 use crate::async_actor::AsyncActorRef;
+#[cfg(target_os = "linux")]
+use crate::completion_backend::{BackendChoice, CapabilityReport, SelectedBackend};
+#[cfg(target_os = "linux")]
+use crate::epoll_reactor::EpollConfig;
+#[cfg(target_os = "linux")]
+use crate::executor::ExecutorConfig;
 use crate::executor::{JoinError, JoinHandle};
+#[cfg(target_os = "linux")]
+use crate::io_driver::BlockingIoConfig;
+#[cfg(target_os = "linux")]
+use crate::io_uring_driver::KernelReleaseRange;
+#[cfg(target_os = "linux")]
+use crate::placement::PlacementPolicy;
 use crate::supervision::{SupervisedExit, SupervisionError, SupervisorHandle};
+#[cfg(target_os = "linux")]
+use crate::work_stealing::{
+    InjectionPriority, LocalOrder, WorkStealingConfig, WorkerPlacementStatus,
+};
 use crate::work_stealing::{StealingJoinError, StealingJoinHandle};
 use std::collections::VecDeque;
 use std::error::Error;
@@ -17,6 +33,131 @@ use std::thread;
 use std::time::Instant;
 
 type DispatchJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Integrated runtime sizing and fairness configuration.
+#[derive(Clone, Debug)]
+#[cfg(target_os = "linux")]
+pub struct RuntimeConfig {
+    /// Cooperative executor configuration.
+    pub executor: ExecutorConfig,
+    /// Workload scheduling mode. Production uses topology-aware work stealing.
+    pub execution: RuntimeExecution,
+    /// Completion-versus-readiness backend policy and probe bounds.
+    pub backend: RuntimeBackendConfig,
+    /// Linux readiness driver configuration.
+    pub reactor: EpollConfig,
+    /// Blocking file and name-resolution driver configuration.
+    pub blocking_io: BlockingIoConfig,
+    /// Per-source work admitted in one dispatcher tick.
+    pub fairness: FairnessBudgets,
+    /// Maximum pending notifications in each source lane.
+    pub notification_capacity: usize,
+}
+
+/// Public workload scheduler selection.
+#[derive(Clone, Debug)]
+#[cfg(target_os = "linux")]
+pub enum RuntimeExecution {
+    /// Explicit single-worker development and deterministic-debug mode.
+    SingleThread,
+    /// Bounded multi-worker execution with topology-aware placement.
+    Production(ProductionExecutorConfig),
+}
+
+/// Production scheduler and placement policy.
+#[derive(Clone, Debug)]
+#[cfg(target_os = "linux")]
+pub struct ProductionExecutorConfig {
+    /// Validated local-queue and stealing policy.
+    pub scheduler: WorkStealingConfig,
+    /// CPU or NUMA policy applied only to workload workers.
+    pub placement: PlacementPolicy,
+    /// Whether affinity application failure prevents runtime readiness.
+    pub strict_affinity: bool,
+    /// Failed same-node steal attempts before cross-node stealing is permitted.
+    pub cross_node_after: usize,
+}
+
+/// Startup completion-backend selection policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(target_os = "linux")]
+pub struct RuntimeBackendConfig {
+    /// Automatic fallback, strict completion, or explicit readiness mode.
+    pub choice: BackendChoice,
+    /// Disposable ring size used by the startup capability probe.
+    pub probe_entries: u32,
+    /// Published kernel range eligible for automatic completion selection.
+    pub supported_kernels: KernelReleaseRange,
+}
+
+/// Runtime choices established before readiness is reported.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg(target_os = "linux")]
+pub struct RuntimeReadiness {
+    /// Scheduler mode that accepted workload tasks.
+    pub execution: RuntimeExecutionKind,
+    /// I/O backend selected after probing and policy evaluation.
+    pub backend: SelectedBackend,
+    /// Complete startup probe evidence.
+    pub backend_capabilities: CapabilityReport,
+    /// Observable reason automatic backend or placement policy fell back.
+    pub fallback_reason: Option<String>,
+    /// Applied affinity or permitted affinity fallback for each worker.
+    pub worker_placement: Vec<WorkerPlacementStatus>,
+}
+
+/// Scheduler mode selected at runtime startup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(target_os = "linux")]
+pub enum RuntimeExecutionKind {
+    /// One development worker.
+    SingleThread,
+    /// Topology-aware work-stealing workers.
+    WorkStealing,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        let workers = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        Self {
+            executor: ExecutorConfig::default(),
+            execution: RuntimeExecution::Production(ProductionExecutorConfig {
+                scheduler: WorkStealingConfig {
+                    workers,
+                    maximum_backlog: 1_024,
+                    local_order: LocalOrder::Lifo,
+                    steal_batch_size: 4,
+                    fairness_budget: 64,
+                    injection_priority: InjectionPriority::LocalFirst,
+                },
+                placement: PlacementPolicy::Any,
+                strict_affinity: false,
+                cross_node_after: 4,
+            }),
+            backend: RuntimeBackendConfig {
+                choice: BackendChoice::Auto,
+                probe_entries: 8,
+                supported_kernels: KernelReleaseRange {
+                    minimum: (6, 1),
+                    maximum: (6, 12),
+                },
+            },
+            reactor: EpollConfig {
+                command_capacity: 1_024,
+                maximum_registrations: 1_024,
+                events_per_wait: 256,
+            },
+            blocking_io: BlockingIoConfig {
+                workers: 2,
+                queue_capacity: 256,
+                maximum_operations: 512,
+            },
+            fairness: FairnessBudgets::default(),
+            notification_capacity: 1_024,
+        }
+    }
+}
 
 // Temporary lifecycle helpers replaced by Runtime::supervise/shutdown_inner.
 impl<M, E> RuntimeSupervisor<M, E>
