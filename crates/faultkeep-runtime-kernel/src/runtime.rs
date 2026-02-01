@@ -4,14 +4,147 @@
 //! composition lesson replaces them with frozen runtime construction/shutdown.
 //! Callbacks run outside the queue lock, but must stay short and not panic.
 
+use crate::async_actor::AsyncActorRef;
 use crate::executor::{JoinError, JoinHandle};
+use crate::supervision::{SupervisedExit, SupervisionError, SupervisorHandle};
 use crate::work_stealing::{StealingJoinError, StealingJoinHandle};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::Instant;
 
 type DispatchJob = Box<dyn FnOnce() + Send + 'static>;
+
+// Temporary lifecycle helpers replaced by Runtime::supervise/shutdown_inner.
+impl<M, E> RuntimeSupervisor<M, E>
+where
+    M: Send + 'static,
+    E: Error + Send + Sync + 'static,
+{
+    /// Adopts an already-started supervisor's single join capability.
+    #[must_use]
+    pub fn course_manage(supervisor: SupervisorHandle<M, E>) -> Self {
+        Self {
+            inner: Arc::new(ManagedSupervisorState {
+                inner: Mutex::new(Some(supervisor)),
+            }),
+        }
+    }
+
+    /// Stops the owned supervisor and waits only until the given deadline.
+    pub fn course_stop_and_drain(&self, deadline: Instant) -> bool {
+        ManagedSupervisor::stop(self.inner.as_ref());
+        self.inner.join_until(deadline)
+    }
+}
+
+/// Cloneable supervision control owned jointly by a caller and the runtime.
+pub struct RuntimeSupervisor<M, E> {
+    inner: Arc<ManagedSupervisorState<M, E>>,
+}
+
+impl<M, E> RuntimeSupervisor<M, E> {
+    /// Returns the current actor reference, if an incarnation is running.
+    #[must_use]
+    pub fn current(&self) -> Option<AsyncActorRef<M>> {
+        lock(&self.inner.inner)
+            .as_ref()
+            .and_then(SupervisorHandle::current)
+    }
+
+    /// Signals the current incarnation and prevents another restart.
+    pub fn stop(&self) {
+        if let Some(supervisor) = lock(&self.inner.inner).as_ref() {
+            supervisor.stop();
+        }
+    }
+
+    /// Joins the supervision loop unless runtime shutdown already joined it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeSupervisorError::AlreadyJoined`] after either this call
+    /// or runtime shutdown has consumed the underlying join capability.
+    pub fn join(self) -> Result<SupervisedExit<E>, RuntimeSupervisorError> {
+        lock(&self.inner.inner)
+            .take()
+            .ok_or(RuntimeSupervisorError::AlreadyJoined)?
+            .join()
+            .map_err(RuntimeSupervisorError::Supervision)
+    }
+}
+
+struct ManagedSupervisorState<M, E> {
+    inner: Mutex<Option<SupervisorHandle<M, E>>>,
+}
+
+trait ManagedSupervisor: Send + Sync {
+    fn stop(&self);
+    fn join_until(&self, deadline: Instant) -> bool;
+}
+
+impl<M, E> ManagedSupervisor for ManagedSupervisorState<M, E>
+where
+    M: Send + 'static,
+    E: Error + Send + Sync + 'static,
+{
+    fn stop(&self) {
+        if let Some(supervisor) = lock(&self.inner).as_ref() {
+            supervisor.stop();
+        }
+    }
+
+    fn join_until(&self, deadline: Instant) -> bool {
+        let Some(supervisor) = lock(&self.inner).take() else {
+            return true;
+        };
+        let (finished_tx, finished_rx) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("faultkeep-supervisor-drain".into())
+            .spawn(move || {
+                let _ = supervisor.join();
+                let _ = finished_tx.send(());
+            });
+        let Ok(worker) = worker else {
+            return false;
+        };
+        let completed = finished_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok();
+        if completed {
+            worker.join().is_ok()
+        } else {
+            false
+        }
+    }
+}
+
+/// Runtime-supervisor ownership failure.
+#[derive(Debug)]
+pub enum RuntimeSupervisorError {
+    /// Runtime shutdown or an earlier caller already joined this supervisor.
+    AlreadyJoined,
+    /// The underlying supervision thread failed.
+    Supervision(SupervisionError),
+}
+
+impl fmt::Display for RuntimeSupervisorError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl Error for RuntimeSupervisorError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Supervision(error) => Some(error),
+            Self::AlreadyJoined => None,
+        }
+    }
+}
 
 /// Join capability for a task running in either configured scheduler mode.
 pub enum RuntimeJoinHandle<T> {
