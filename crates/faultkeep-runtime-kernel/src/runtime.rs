@@ -1,0 +1,296 @@
+//! Independently bounded notification lanes with per-tick work budgets.
+//!
+//! Course stage: lifecycle methods stand in for the runtime owner. The
+//! composition lesson replaces them with frozen runtime construction/shutdown.
+//! Callbacks run outside the queue lock, but must stay short and not panic.
+
+use std::collections::VecDeque;
+use std::error::Error;
+use std::fmt;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+type DispatchJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Maximum work performed from each source during one dispatcher tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FairnessBudgets {
+    /// Mailbox notifications processed per tick.
+    pub mailboxes: usize,
+    /// Timer notifications processed per tick.
+    pub timers: usize,
+    /// I/O completion notifications processed per tick.
+    pub completions: usize,
+}
+
+impl Default for FairnessBudgets {
+    fn default() -> Self {
+        Self {
+            mailboxes: 64,
+            timers: 64,
+            completions: 64,
+        }
+    }
+}
+
+/// Source lane for bounded notification work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkClass {
+    /// Actor mailbox progress.
+    Mailbox,
+    /// Monotonic timer progress.
+    Timer,
+    /// Readiness or completion progress.
+    Completion,
+}
+
+/// Cloneable endpoint for fair, bounded notification dispatch.
+#[derive(Clone)]
+pub struct FairDispatcher {
+    inner: Arc<DispatchInner>,
+}
+
+struct DispatchInner {
+    state: Mutex<DispatchState>,
+    changed: Condvar,
+    capacity: usize,
+    budgets: FairnessBudgets,
+}
+
+struct DispatchState {
+    accepting: bool,
+    stopped: bool,
+    mailboxes: VecDeque<DispatchJob>,
+    timers: VecDeque<DispatchJob>,
+    completions: VecDeque<DispatchJob>,
+    metrics: FairnessMetrics,
+}
+
+/// Snapshot of fair notification progress.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FairnessMetrics {
+    /// Dispatcher ticks that performed at least one job.
+    pub ticks: u64,
+    /// Mailbox jobs completed.
+    pub mailboxes: u64,
+    /// Timer jobs completed.
+    pub timers: u64,
+    /// Completion jobs completed.
+    pub completions: u64,
+    /// Jobs still queued across all lanes.
+    pub pending: usize,
+}
+
+impl FairDispatcher {
+    /// Enqueues short notification work without blocking.
+    ///
+    /// A lane has its own fixed capacity, so a completion storm cannot consume
+    /// the capacity reserved for mailbox or timer progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError::Full`] when the selected lane is full, or
+    /// [`DispatchError::Closed`] after runtime shutdown starts.
+    pub fn dispatch(
+        &self,
+        class: WorkClass,
+        job: impl FnOnce() + Send + 'static,
+    ) -> Result<(), DispatchError> {
+        let mut state = lock(&self.inner.state);
+        if !state.accepting {
+            return Err(DispatchError::Closed);
+        }
+        let queue = queue_mut(&mut state, class);
+        if queue.len() == self.inner.capacity {
+            return Err(DispatchError::Full(class));
+        }
+        queue.push_back(Box::new(job));
+        self.inner.changed.notify_one();
+        Ok(())
+    }
+
+    /// Returns cumulative progress and current queue depth.
+    #[must_use]
+    pub fn metrics(&self) -> FairnessMetrics {
+        let state = lock(&self.inner.state);
+        FairnessMetrics {
+            pending: pending(&state),
+            ..state.metrics
+        }
+    }
+}
+
+/// Notification admission failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DispatchError {
+    /// Runtime shutdown has closed dispatcher admission.
+    Closed,
+    /// The selected source lane reached its independent capacity.
+    Full(WorkClass),
+}
+
+impl fmt::Display for DispatchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl Error for DispatchError {}
+
+fn dispatch_loop(inner: &Arc<DispatchInner>) {
+    loop {
+        let jobs = {
+            let mut state = lock(&inner.state);
+            while !state.stopped && pending(&state) == 0 {
+                state = wait(&inner.changed, state);
+            }
+            if state.stopped {
+                return;
+            }
+            let mut jobs = Vec::with_capacity(
+                inner
+                    .budgets
+                    .mailboxes
+                    .saturating_add(inner.budgets.timers)
+                    .saturating_add(inner.budgets.completions),
+            );
+            drain_lane(
+                &mut state.mailboxes,
+                inner.budgets.mailboxes,
+                WorkClass::Mailbox,
+                &mut jobs,
+            );
+            drain_lane(
+                &mut state.timers,
+                inner.budgets.timers,
+                WorkClass::Timer,
+                &mut jobs,
+            );
+            drain_lane(
+                &mut state.completions,
+                inner.budgets.completions,
+                WorkClass::Completion,
+                &mut jobs,
+            );
+            state.metrics.ticks = state.metrics.ticks.saturating_add(1);
+            jobs
+        };
+        for (class, job) in jobs {
+            job();
+            let mut state = lock(&inner.state);
+            match class {
+                WorkClass::Mailbox => {
+                    state.metrics.mailboxes = state.metrics.mailboxes.saturating_add(1);
+                }
+                WorkClass::Timer => {
+                    state.metrics.timers = state.metrics.timers.saturating_add(1);
+                }
+                WorkClass::Completion => {
+                    state.metrics.completions = state.metrics.completions.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+fn drain_lane(
+    queue: &mut VecDeque<DispatchJob>,
+    budget: usize,
+    class: WorkClass,
+    jobs: &mut Vec<(WorkClass, DispatchJob)>,
+) {
+    for _ in 0..budget {
+        let Some(job) = queue.pop_front() else {
+            break;
+        };
+        jobs.push((class, job));
+    }
+}
+
+fn queue_mut(state: &mut DispatchState, class: WorkClass) -> &mut VecDeque<DispatchJob> {
+    match class {
+        WorkClass::Mailbox => &mut state.mailboxes,
+        WorkClass::Timer => &mut state.timers,
+        WorkClass::Completion => &mut state.completions,
+    }
+}
+
+fn pending(state: &DispatchState) -> usize {
+    state
+        .mailboxes
+        .len()
+        .saturating_add(state.timers.len())
+        .saturating_add(state.completions.len())
+}
+
+fn close_dispatch_admission(inner: &DispatchInner) {
+    lock(&inner.state).accepting = false;
+}
+
+fn stop_dispatcher(inner: &DispatchInner) -> usize {
+    let mut state = lock(&inner.state);
+    state.accepting = false;
+    state.stopped = true;
+    let discarded = pending(&state);
+    state.mailboxes.clear();
+    state.timers.clear();
+    state.completions.clear();
+    inner.changed.notify_all();
+    discarded
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn wait<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    condvar
+        .wait(guard)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// Temporary course lifecycle, replaced by the integrated Runtime owner.
+impl FairDispatcher {
+    /// Creates independently bounded lanes, rejecting zero capacity/budgets.
+    #[must_use]
+    pub fn course_new(capacity: usize, budgets: FairnessBudgets) -> Option<Self> {
+        if capacity == 0
+            || budgets.mailboxes == 0
+            || budgets.timers == 0
+            || budgets.completions == 0
+        {
+            return None;
+        }
+        Some(Self {
+            inner: Arc::new(DispatchInner {
+                state: Mutex::new(DispatchState {
+                    accepting: true,
+                    stopped: false,
+                    mailboxes: VecDeque::new(),
+                    timers: VecDeque::new(),
+                    completions: VecDeque::new(),
+                    metrics: FairnessMetrics::default(),
+                }),
+                changed: Condvar::new(),
+                capacity,
+                budgets,
+            }),
+        })
+    }
+
+    /// Runs callbacks on the caller until another endpoint stops dispatch.
+    pub fn course_run(&self) {
+        dispatch_loop(&self.inner);
+    }
+
+    /// Closes admission without discarding queued callbacks.
+    pub fn course_close_admission(&self) {
+        close_dispatch_admission(&self.inner);
+    }
+
+    /// Discards queued callbacks and wakes a waiting runner.
+    pub fn course_stop(&self) -> usize {
+        stop_dispatcher(&self.inner)
+    }
+}
