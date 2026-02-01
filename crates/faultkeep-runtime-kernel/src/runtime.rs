@@ -4,12 +4,50 @@
 //! composition lesson replaces them with frozen runtime construction/shutdown.
 //! Callbacks run outside the queue lock, but must stay short and not panic.
 
+use crate::executor::{JoinError, JoinHandle};
+use crate::work_stealing::{StealingJoinError, StealingJoinHandle};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 type DispatchJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Join capability for a task running in either configured scheduler mode.
+pub enum RuntimeJoinHandle<T> {
+    /// Task owned by the explicit single-thread development scheduler.
+    SingleThread(JoinHandle<T>),
+    /// Task owned by the production work-stealing scheduler.
+    WorkStealing(StealingJoinHandle<T>),
+}
+
+impl<T> RuntimeJoinHandle<T> {
+    /// Requests task cancellation.
+    pub fn cancel(&self) {
+        match self {
+            Self::SingleThread(handle) => handle.cancel(),
+            Self::WorkStealing(handle) => handle.cancel(),
+        }
+    }
+
+    /// Detaches the task so it may complete independently.
+    pub fn detach(self) {
+        match self {
+            Self::SingleThread(handle) => handle.detach(),
+            Self::WorkStealing(handle) => handle.detach(),
+        }
+    }
+
+    /// Waits for the task's terminal result.
+    pub fn join(self) -> Result<T, JoinError> {
+        match self {
+            Self::SingleThread(handle) => handle.join(),
+            Self::WorkStealing(handle) => handle.join().map_err(|error| match error {
+                StealingJoinError::Cancelled | StealingJoinError::Panicked => JoinError::Cancelled,
+            }),
+        }
+    }
+}
 
 /// Maximum work performed from each source during one dispatcher tick.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
