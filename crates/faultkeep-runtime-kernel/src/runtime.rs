@@ -8,12 +8,16 @@ use crate::async_actor::AsyncActorRef;
 #[cfg(target_os = "linux")]
 use crate::completion_backend::{BackendChoice, CapabilityReport, SelectedBackend};
 #[cfg(target_os = "linux")]
+use crate::completion_io::CompletionIoShutdown;
+#[cfg(target_os = "linux")]
 use crate::epoll_reactor::EpollConfig;
 #[cfg(target_os = "linux")]
 use crate::executor::ExecutorConfig;
 use crate::executor::{JoinError, JoinHandle};
 #[cfg(target_os = "linux")]
 use crate::io_driver::BlockingIoConfig;
+#[cfg(target_os = "linux")]
+use crate::io_driver::ShutdownReport;
 #[cfg(target_os = "linux")]
 use crate::io_uring_driver::KernelReleaseRange;
 #[cfg(target_os = "linux")]
@@ -33,6 +37,71 @@ use std::thread;
 use std::time::Instant;
 
 type DispatchJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Ordered runtime shutdown checkpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(target_os = "linux")]
+pub enum ShutdownStage {
+    /// Close task and dispatcher admission.
+    RejectNewSpawns,
+    /// Signal every runtime-owned supervisor.
+    CancelTopology,
+    /// Join stopped actor incarnations.
+    DrainActorDeadlines,
+    /// Close asynchronous resource admission.
+    RejectNewIo,
+    /// Complete or cancel driver-owned operations.
+    SettleOperations,
+    /// Stop readiness and notification drivers.
+    StopDrivers,
+    /// Stop the timer/executor worker last.
+    JoinWorkers,
+}
+
+/// Evidence returned by deadline-bounded runtime shutdown.
+#[derive(Debug)]
+#[cfg(target_os = "linux")]
+pub struct RuntimeShutdownReport {
+    /// Checkpoints reached in their execution order.
+    pub stages: Vec<ShutdownStage>,
+    /// Blocking operation shutdown details.
+    pub io: ShutdownReport,
+    /// Completion operation shutdown details when that backend was activated.
+    pub completion_io: Option<CompletionIoShutdown>,
+    /// Whether the readiness driver joined before the deadline.
+    pub reactor_joined: bool,
+    /// Readiness registrations remaining at the deadline.
+    pub unfinished_registrations: usize,
+    /// Notification jobs discarded after admission closed.
+    pub discarded_notifications: usize,
+    /// Whether every registered supervision loop joined by the deadline.
+    pub supervisors_joined: bool,
+    /// Whether the notification dispatcher joined.
+    pub dispatcher_joined: bool,
+    /// Whether the executor and its timer thread joined.
+    pub executor_joined: bool,
+    /// Whether every shutdown stage completed by the requested deadline.
+    pub deadline_expired: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl RuntimeShutdownReport {
+    /// Reports whether drivers, workers, registrations, and operations ended cleanly.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.io.workers_joined
+            && self.io.unfinished.is_empty()
+            && self
+                .completion_io
+                .is_none_or(|report| report.driver_joined && report.unfinished_operations == 0)
+            && self.reactor_joined
+            && self.unfinished_registrations == 0
+            && self.dispatcher_joined
+            && self.executor_joined
+            && self.supervisors_joined
+            && !self.deadline_expired
+    }
+}
 
 /// Integrated runtime sizing and fairness configuration.
 #[derive(Clone, Debug)]
