@@ -6,26 +6,28 @@
 
 use crate::async_actor::AsyncActorRef;
 #[cfg(target_os = "linux")]
-use crate::completion_backend::{BackendChoice, CapabilityReport, SelectedBackend};
+use crate::completion_backend::{
+    BackendChoice, BackendSelectionError, CapabilityReport, SelectedBackend,
+};
 #[cfg(target_os = "linux")]
-use crate::completion_io::CompletionIoShutdown;
+use crate::completion_io::{CompletionIoBuildError, CompletionIoShutdown};
 #[cfg(target_os = "linux")]
-use crate::epoll_reactor::EpollConfig;
+use crate::epoll_reactor::{EpollConfig, ReactorBuildError, RegisterError};
 #[cfg(target_os = "linux")]
-use crate::executor::ExecutorConfig;
+use crate::executor::{ExecutorConfig, SpawnError};
 use crate::executor::{JoinError, JoinHandle};
-#[cfg(target_os = "linux")]
-use crate::io_driver::BlockingIoConfig;
 #[cfg(target_os = "linux")]
 use crate::io_driver::ShutdownReport;
 #[cfg(target_os = "linux")]
-use crate::io_uring_driver::KernelReleaseRange;
+use crate::io_driver::{BlockingIoConfig, DriverBuildError};
 #[cfg(target_os = "linux")]
-use crate::placement::PlacementPolicy;
+use crate::io_uring_driver::{KernelReleaseRange, ProbeConfigError};
+#[cfg(target_os = "linux")]
+use crate::placement::{PlacementError, PlacementPolicy};
 use crate::supervision::{SupervisedExit, SupervisionError, SupervisorHandle};
 #[cfg(target_os = "linux")]
 use crate::work_stealing::{
-    InjectionPriority, LocalOrder, WorkStealingConfig, WorkerPlacementStatus,
+    InjectionPriority, LocalOrder, StealingSpawnError, WorkStealingConfig, WorkerPlacementStatus,
 };
 use crate::work_stealing::{StealingJoinError, StealingJoinHandle};
 use std::collections::VecDeque;
@@ -516,6 +518,114 @@ impl fmt::Display for DispatchError {
 }
 
 impl Error for DispatchError {}
+
+/// Failure to bridge a runtime source into its fair notification lane.
+#[derive(Debug)]
+#[cfg(target_os = "linux")]
+pub enum RuntimeScheduleError {
+    /// Readiness registration was rejected.
+    Register(RegisterError),
+    /// The adapter task could not be admitted.
+    Spawn(SpawnError),
+}
+
+#[cfg(target_os = "linux")]
+impl fmt::Display for RuntimeScheduleError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Error for RuntimeScheduleError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Register(error) => Some(error),
+            Self::Spawn(error) => Some(error),
+        }
+    }
+}
+
+/// Runtime construction failure.
+#[derive(Debug)]
+#[cfg(target_os = "linux")]
+pub enum RuntimeBuildError {
+    /// A fairness budget or queue capacity was zero.
+    InvalidFairness,
+    /// Executor construction failed.
+    Executor(SpawnError),
+    /// Work-stealing scheduler or affinity startup failed.
+    WorkStealing(StealingSpawnError),
+    /// Host topology discovery or placement resolution failed.
+    Placement(PlacementError),
+    /// Completion probe configuration was invalid.
+    ProbeConfig(ProbeConfigError),
+    /// Strict completion policy could not be satisfied.
+    BackendSelection(BackendSelectionError),
+    /// Completion ring activation or owner-thread startup failed.
+    CompletionIo(CompletionIoBuildError),
+    /// Readiness reactor construction failed.
+    Reactor(ReactorBuildError),
+    /// Blocking driver construction failed.
+    BlockingIo(DriverBuildError),
+    /// Timer access failed.
+    Timer(crate::timer::TimerError),
+    /// Notification dispatcher thread creation failed.
+    DispatchThread(std::io::Error),
+}
+
+#[cfg(target_os = "linux")]
+impl fmt::Display for RuntimeBuildError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Error for RuntimeBuildError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Executor(error) => Some(error),
+            Self::WorkStealing(error) => Some(error),
+            Self::Placement(error) => Some(error),
+            Self::ProbeConfig(error) => Some(error),
+            Self::BackendSelection(error) => Some(error),
+            Self::CompletionIo(error) => Some(error),
+            Self::Reactor(error) => Some(error),
+            Self::BlockingIo(error) => Some(error),
+            Self::Timer(error) => Some(error),
+            Self::DispatchThread(error) => Some(error),
+            Self::InvalidFairness => None,
+        }
+    }
+}
+
+/// Runtime supervision admission failure.
+#[derive(Debug)]
+#[cfg(target_os = "linux")]
+pub enum RuntimeSuperviseError {
+    /// Runtime shutdown has closed actor admission.
+    Closed,
+    /// The supervision layer rejected the request.
+    Supervision(SupervisionError),
+}
+
+#[cfg(target_os = "linux")]
+impl fmt::Display for RuntimeSuperviseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Error for RuntimeSuperviseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Supervision(error) => Some(error),
+            Self::Closed => None,
+        }
+    }
+}
 
 fn dispatch_loop(inner: &Arc<DispatchInner>) {
     loop {
