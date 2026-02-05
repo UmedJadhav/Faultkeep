@@ -7,7 +7,7 @@
 use crate::async_actor::AsyncActorRef;
 #[cfg(target_os = "linux")]
 use crate::completion_backend::{
-    BackendChoice, BackendSelectionError, CapabilityReport, SelectedBackend,
+    BackendChoice, BackendSelectionError, CapabilityReport, SelectedBackend, select_backend,
 };
 #[cfg(target_os = "linux")]
 use crate::completion_io::{CompletionIoBuildError, CompletionIoShutdown};
@@ -625,6 +625,50 @@ impl Error for RuntimeSuperviseError {
             Self::Closed => None,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn backend_fallback_reason(report: &CapabilityReport) -> String {
+    report.failure.clone().unwrap_or_else(|| {
+        format!(
+            "completion backend unsupported: ring_available={}, published_kernel={}, missing_opcodes={:?}, missing_features={:?}",
+            report.ring_available,
+            report.published_kernel,
+            report.missing_opcodes,
+            report.missing_features
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn select_runtime_backend(
+    choice: BackendChoice,
+    report: &CapabilityReport,
+) -> Result<(SelectedBackend, Option<String>), RuntimeBuildError> {
+    let selected = select_backend(choice, report).map_err(RuntimeBuildError::BackendSelection)?;
+    let fallback = (choice == BackendChoice::Auto && selected == SelectedBackend::Epoll)
+        .then(|| backend_fallback_reason(report));
+    Ok((selected, fallback))
+}
+
+#[cfg(target_os = "linux")]
+fn combine_fallbacks(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first}; {second}")),
+        (Some(reason), None) | (None, Some(reason)) => Some(reason),
+        (None, None) => None,
+    }
+}
+
+/// Temporary pure policy adapter, replaced by runtime startup composition.
+#[cfg(target_os = "linux")]
+pub fn course_backend_policy(
+    choice: BackendChoice,
+    report: &CapabilityReport,
+    placement_fallback: Option<String>,
+) -> Result<(SelectedBackend, Option<String>), RuntimeBuildError> {
+    let (selected, fallback) = select_runtime_backend(choice, report)?;
+    Ok((selected, combine_fallbacks(fallback, placement_fallback)))
 }
 
 fn dispatch_loop(inner: &Arc<DispatchInner>) {
