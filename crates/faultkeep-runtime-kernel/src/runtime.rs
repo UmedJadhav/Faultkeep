@@ -23,11 +23,15 @@ use crate::io_driver::{BlockingIoConfig, DriverBuildError};
 #[cfg(target_os = "linux")]
 use crate::io_uring_driver::{KernelReleaseRange, ProbeConfigError};
 #[cfg(target_os = "linux")]
-use crate::placement::{PlacementError, PlacementPolicy};
+use crate::placement::{
+    CpuSet, LinuxTopologyProvider, PlacementError, PlacementPolicy, PortableTopologyProvider,
+    ThreadRole, TopologyProvider, resolve_placement,
+};
 use crate::supervision::{SupervisedExit, SupervisionError, SupervisorHandle};
 #[cfg(target_os = "linux")]
 use crate::work_stealing::{
-    InjectionPriority, LocalOrder, StealingSpawnError, WorkStealingConfig, WorkerPlacementStatus,
+    InjectionPriority, LocalOrder, StealingSpawnError, WorkStealingConfig, WorkStealingExecutor,
+    WorkerBinding, WorkerPlacement, WorkerPlacementStatus,
 };
 use crate::work_stealing::{StealingJoinError, StealingJoinHandle};
 use std::collections::VecDeque;
@@ -625,6 +629,111 @@ impl Error for RuntimeSuperviseError {
             Self::Closed => None,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+enum WorkloadExecutor {
+    SingleThread,
+    WorkStealing(Option<Arc<WorkStealingExecutor>>),
+}
+
+#[cfg(target_os = "linux")]
+fn build_workload_executor(
+    execution: &RuntimeExecution,
+) -> Result<
+    (
+        WorkloadExecutor,
+        RuntimeExecutionKind,
+        Vec<WorkerPlacementStatus>,
+        Option<String>,
+    ),
+    RuntimeBuildError,
+> {
+    let RuntimeExecution::Production(config) = execution else {
+        return Ok((
+            WorkloadExecutor::SingleThread,
+            RuntimeExecutionKind::SingleThread,
+            Vec::new(),
+            None,
+        ));
+    };
+    let native: Arc<dyn TopologyProvider> = Arc::new(LinuxTopologyProvider::default());
+    let (provider, topology, discovery_fallback): (Arc<dyn TopologyProvider>, _, Option<String>) =
+        match native.discover() {
+            Ok(topology) => (native, topology, None),
+            Err(error) if config.strict_affinity => {
+                return Err(RuntimeBuildError::Placement(error));
+            }
+            Err(error) => {
+                let portable = Arc::new(
+                    PortableTopologyProvider::system().map_err(RuntimeBuildError::Placement)?,
+                );
+                let topology = portable.discover().map_err(RuntimeBuildError::Placement)?;
+                (
+                    portable,
+                    topology,
+                    Some(format!("native topology unavailable: {error}")),
+                )
+            }
+        };
+    let decision = resolve_placement(&topology, &config.placement, None, ThreadRole::Workload)
+        .map_err(RuntimeBuildError::Placement)?;
+    let placement_fallback =
+        combine_fallbacks(discovery_fallback, decision.fallback_reason.clone());
+    let cpus = decision.cpus.iter().collect::<Vec<_>>();
+    let mut bindings = Vec::with_capacity(config.scheduler.workers);
+    for worker in 0..config.scheduler.workers {
+        let cpu = cpus[worker % cpus.len()];
+        let cpus = CpuSet::new([cpu]).map_err(RuntimeBuildError::Placement)?;
+        let node = topology
+            .node_for_cpu(cpu)
+            .ok_or(RuntimeBuildError::Placement(PlacementError::CpuMissingNode))?;
+        bindings.push(WorkerBinding { node, cpus });
+    }
+    let placement = WorkerPlacement::new(
+        bindings,
+        config.cross_node_after,
+        config.strict_affinity,
+        move |cpus| {
+            provider
+                .bind_current(cpus)
+                .map_err(|error| error.to_string())
+        },
+    )
+    .map_err(RuntimeBuildError::WorkStealing)?;
+    let executor = WorkStealingExecutor::new_placed(config.scheduler, placement)
+        .map_err(RuntimeBuildError::WorkStealing)?;
+    let worker_placement = executor.placement_status();
+    let affinity_fallback = worker_placement
+        .iter()
+        .find_map(|status| status.fallback_reason.clone());
+    Ok((
+        WorkloadExecutor::WorkStealing(Some(Arc::new(executor))),
+        RuntimeExecutionKind::WorkStealing,
+        worker_placement,
+        combine_fallbacks(placement_fallback, affinity_fallback),
+    ))
+}
+
+/// Temporary workload-owner adapter, replaced by integrated runtime startup.
+#[cfg(target_os = "linux")]
+pub fn course_workload(
+    execution: &RuntimeExecution,
+) -> Result<
+    (
+        Option<Arc<WorkStealingExecutor>>,
+        RuntimeExecutionKind,
+        Vec<WorkerPlacementStatus>,
+        Option<String>,
+    ),
+    RuntimeBuildError,
+> {
+    let (workload, kind, placement, fallback) = build_workload_executor(execution)?;
+    let executor = match workload {
+        WorkloadExecutor::SingleThread => None,
+        WorkloadExecutor::WorkStealing(executor) => executor,
+    };
+    Ok((executor, kind, placement, fallback))
 }
 
 #[cfg(target_os = "linux")]
