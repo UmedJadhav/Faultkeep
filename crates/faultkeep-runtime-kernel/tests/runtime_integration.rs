@@ -306,6 +306,10 @@ fn completion_storm_preserves_mailbox_and_timer_progress() {
     assert!(report.is_clean(), "{report:?}");
 }
 
+struct PendingAccept {
+    listener: Arc<TcpListener>,
+}
+
 struct ProgressActor {
     progress: Progress,
     observed: Arc<AtomicUsize>,
@@ -328,10 +332,6 @@ impl Actor for ProgressActor {
             Ok(())
         })
     }
-}
-
-struct PendingAccept {
-    listener: Arc<TcpListener>,
 }
 
 impl Actor for PendingAccept {
