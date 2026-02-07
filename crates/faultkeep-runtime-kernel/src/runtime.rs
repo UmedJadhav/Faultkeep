@@ -22,9 +22,9 @@ use crate::completion_io::CompletionIoDriver;
 #[cfg(target_os = "linux")]
 use crate::completion_io::{CompletionIoBuildError, CompletionIoShutdown};
 #[cfg(target_os = "linux")]
-use crate::epoll_reactor::EpollReactor;
-#[cfg(target_os = "linux")]
 use crate::epoll_reactor::{EpollConfig, ReactorBuildError, RegisterError};
+#[cfg(target_os = "linux")]
+use crate::epoll_reactor::{EpollHandle, EpollReactor, Interest};
 #[cfg(target_os = "linux")]
 use crate::executor::{BlockOnError, Executor};
 #[cfg(target_os = "linux")]
@@ -49,6 +49,8 @@ use crate::placement::{
 use crate::supervision::{RestartPolicy, RestartRuntime, SupervisorExecutor, supervise_on};
 use crate::supervision::{SupervisedExit, SupervisionError, SupervisorHandle};
 #[cfg(target_os = "linux")]
+use crate::timer::TimerHandle;
+#[cfg(target_os = "linux")]
 use crate::work_stealing::{
     InjectionPriority, LocalOrder, StealingSpawnError, WorkStealingConfig, WorkStealingExecutor,
     WorkerBinding, WorkerPlacement, WorkerPlacementStatus,
@@ -59,6 +61,8 @@ use std::error::Error;
 use std::fmt;
 #[cfg(target_os = "linux")]
 use std::future::Future;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -82,6 +86,8 @@ pub struct Runtime {
     blocking: Arc<BlockingIoDriver>,
     completion: Option<CompletionIoDriver>,
     resources: ResourceContext,
+    timer: TimerHandle,
+    readiness: EpollHandle,
     dispatcher: FairDispatcher,
     dispatch_worker: Option<ThreadHandle<()>>,
     supervisors: Mutex<Vec<Arc<dyn ManagedSupervisor>>>,
@@ -197,6 +203,8 @@ impl Runtime {
             blocking,
             completion,
             resources,
+            timer,
+            readiness,
             dispatcher: FairDispatcher {
                 inner: dispatch_inner,
             },
@@ -229,6 +237,82 @@ impl Runtime {
     #[must_use]
     pub fn dispatcher(&self) -> FairDispatcher {
         self.dispatcher.clone()
+    }
+
+    /// Delivers one message through the mailbox lane's per-tick budget.
+    ///
+    /// Delivery is best-effort after admission: a stopped actor or a full actor
+    /// mailbox rejects the message when the budgeted callback runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a dispatcher admission error if the runtime is closing or the
+    /// independently bounded mailbox lane is full.
+    pub fn dispatch_message<M>(
+        &self,
+        actor: AsyncActorRef<M>,
+        message: M,
+    ) -> Result<(), DispatchError>
+    where
+        M: Send + 'static,
+    {
+        self.dispatcher
+            .dispatch(WorkClass::Mailbox, move || drop(actor.try_send(message)))
+    }
+
+    /// Registers a common-driver timer whose callback enters the timer lane.
+    ///
+    /// The timer wait itself is a cooperative executor task. Once it expires,
+    /// callback execution remains subject to [`FairnessBudgets::timers`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an executor admission failure if runtime shutdown or task
+    /// capacity prevents registering the timer adapter.
+    pub fn dispatch_after(
+        &self,
+        delay: Duration,
+        callback: impl FnOnce() + Send + 'static,
+    ) -> Result<(), SpawnError> {
+        let sleep = self.timer.sleep(delay);
+        let dispatcher = self.dispatcher();
+        self.spawn(async move {
+            if sleep.await.is_ok() {
+                let _ = dispatcher.dispatch(WorkClass::Timer, callback);
+            }
+        })?
+        .detach();
+        Ok(())
+    }
+
+    /// Registers one epoll readiness delivery whose callback enters the
+    /// completion lane.
+    ///
+    /// The descriptor is duplicated by the reactor at registration time, so the
+    /// caller may release its descriptor after this method returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns readiness registration or executor admission failure.
+    pub fn dispatch_readiness(
+        &self,
+        descriptor: impl AsFd,
+        interest: Interest,
+        callback: impl FnOnce() + Send + 'static,
+    ) -> Result<(), RuntimeScheduleError> {
+        let readiness = self
+            .readiness
+            .register(descriptor, interest)
+            .map_err(RuntimeScheduleError::Register)?;
+        let dispatcher = self.dispatcher();
+        self.spawn(async move {
+            if readiness.await.is_ok() {
+                let _ = dispatcher.dispatch(WorkClass::Completion, callback);
+            }
+        })
+        .map_err(RuntimeScheduleError::Spawn)?
+        .detach();
+        Ok(())
     }
 
     /// Spawns one cooperative future while runtime admission is open.

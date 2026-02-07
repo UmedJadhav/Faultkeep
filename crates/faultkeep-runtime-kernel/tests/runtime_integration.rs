@@ -4,8 +4,9 @@
 use faultkeep_runtime_kernel::actor::ActorId;
 use faultkeep_runtime_kernel::async_actor::{Actor, ActorContext, AsyncActorConfig};
 use faultkeep_runtime_kernel::async_resource::{File, ResourceContext, TcpListener};
+use faultkeep_runtime_kernel::epoll_reactor::Interest;
 use faultkeep_runtime_kernel::io_driver::FileOpenOptions;
-use faultkeep_runtime_kernel::runtime::{FairnessBudgets, Runtime, RuntimeConfig};
+use faultkeep_runtime_kernel::runtime::{FairnessBudgets, Runtime, RuntimeConfig, WorkClass};
 use faultkeep_runtime_kernel::supervision::{
     Jitter, RestartPolicy, SupervisedExit, SystemRestartRuntime,
 };
@@ -13,15 +14,17 @@ use std::error::Error;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::PathBuf;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 type ActorFuture = Pin<Box<dyn Future<Output = Result<(), TestError>> + Send>>;
+type Progress = Arc<(Mutex<(usize, usize, usize)>, Condvar)>;
 
 #[derive(Debug)]
 struct TestError;
@@ -184,4 +187,143 @@ fn actor_file_and_tcp_io_remain_supervisable_across_restart() {
     let report = runtime.shutdown(Instant::now() + Duration::from_secs(3));
     assert!(report.is_clean(), "{report:?}");
     std::fs::remove_file(path).expect("remove test file");
+}
+
+#[test]
+fn completion_storm_preserves_mailbox_and_timer_progress() {
+    let runtime = runtime();
+    let dispatcher = runtime.dispatcher();
+    let progress = Arc::new((Mutex::new((0_usize, 0_usize, 0_usize)), Condvar::new()));
+    let completion_count_at_progress = Arc::new(AtomicUsize::new(usize::MAX));
+    let actor_progress = Arc::clone(&progress);
+    let actor_observed = Arc::clone(&completion_count_at_progress);
+    let supervisor = runtime
+        .supervise(
+            ActorId::new(5).expect("actor id"),
+            AsyncActorConfig::new(2).expect("actor config"),
+            restart_policy(),
+            Arc::new(SystemRestartRuntime::default()),
+            move || ProgressActor {
+                progress: Arc::clone(&actor_progress),
+                observed: Arc::clone(&actor_observed),
+            },
+        )
+        .expect("progress actor starts");
+    let actor = loop {
+        if let Some(actor) = supervisor.current() {
+            break actor;
+        }
+        thread::yield_now();
+    };
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let first_gate = Arc::clone(&gate);
+    let first_progress = Arc::clone(&progress);
+    dispatcher
+        .dispatch(WorkClass::Completion, move || {
+            let mut state = first_gate.0.lock().expect("gate lock");
+            state.0 = true;
+            first_gate.1.notify_all();
+            while !state.1 {
+                state = first_gate.1.wait(state).expect("gate wait");
+            }
+            drop(state);
+            let mut counts = first_progress.0.lock().expect("progress lock");
+            counts.2 += 1;
+            first_progress.1.notify_all();
+        })
+        .expect("first completion admission");
+    let mut gate_state = gate.0.lock().expect("gate lock");
+    while !gate_state.0 {
+        gate_state = gate.1.wait(gate_state).expect("gate wait");
+    }
+    drop(gate_state);
+
+    for _ in 1..200 {
+        let progress = Arc::clone(&progress);
+        dispatcher
+            .dispatch(WorkClass::Completion, move || {
+                let mut counts = progress.0.lock().expect("progress lock");
+                counts.2 += 1;
+                progress.1.notify_all();
+            })
+            .expect("completion admission");
+    }
+    runtime
+        .dispatch_message(actor, ())
+        .expect("budgeted actor message");
+    let timer_progress = Arc::clone(&progress);
+    let timer_observed = Arc::clone(&completion_count_at_progress);
+    runtime
+        .dispatch_after(Duration::ZERO, move || {
+            let mut counts = timer_progress.0.lock().expect("progress lock");
+            timer_observed.fetch_min(counts.2, Ordering::AcqRel);
+            counts.1 += 1;
+            timer_progress.1.notify_all();
+        })
+        .expect("budgeted timer adapter");
+    let (readable, mut writer) = StdUnixStream::pair().expect("readiness pair");
+    let readiness_seen = Arc::new(AtomicUsize::new(0));
+    let callback_seen = Arc::clone(&readiness_seen);
+    runtime
+        .dispatch_readiness(&readable, Interest::Readable, move || {
+            callback_seen.store(1, Ordering::Release);
+        })
+        .expect("budgeted readiness adapter");
+    use std::io::Write;
+    writer.write_all(b"ready").expect("make descriptor ready");
+    let mut gate_state = gate.0.lock().expect("gate lock");
+    gate_state.1 = true;
+    gate.1.notify_all();
+    drop(gate_state);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut counts = progress.0.lock().expect("progress lock");
+    while (counts.0, counts.1) != (1, 1) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "mailbox or timer was starved");
+        counts = progress
+            .1
+            .wait_timeout(counts, remaining)
+            .expect("progress wait")
+            .0;
+    }
+    assert!(
+        completion_count_at_progress.load(Ordering::Acquire) <= 1,
+        "storm consumed more than one completion before another lane progressed"
+    );
+    drop(counts);
+    let metrics = dispatcher.metrics();
+    assert_eq!(metrics.mailboxes, 1);
+    assert_eq!(metrics.timers, 1);
+    assert!(metrics.completions < 200 || metrics.pending == 0);
+    while readiness_seen.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert_eq!(readiness_seen.load(Ordering::Acquire), 1);
+    let report = runtime.shutdown(Instant::now() + Duration::from_secs(3));
+    assert!(report.is_clean(), "{report:?}");
+}
+
+struct ProgressActor {
+    progress: Progress,
+    observed: Arc<AtomicUsize>,
+}
+
+impl Actor for ProgressActor {
+    type Message = ();
+    type Error = TestError;
+    type Run = ActorFuture;
+
+    fn run(self, mut context: ActorContext<Self::Message>) -> Self::Run {
+        Box::pin(async move {
+            let Some(()) = context.recv().await else {
+                return Ok(());
+            };
+            let mut counts = self.progress.0.lock().expect("progress lock");
+            self.observed.fetch_min(counts.2, Ordering::AcqRel);
+            counts.0 += 1;
+            self.progress.1.notify_all();
+            Ok(())
+        })
+    }
 }
