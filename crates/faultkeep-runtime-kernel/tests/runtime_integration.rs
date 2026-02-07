@@ -3,10 +3,12 @@
 
 use faultkeep_runtime_kernel::actor::ActorId;
 use faultkeep_runtime_kernel::async_actor::{Actor, ActorContext, AsyncActorConfig};
-use faultkeep_runtime_kernel::async_resource::{File, ResourceContext, TcpListener};
+use faultkeep_runtime_kernel::async_resource::{File, ResourceContext, TcpListener, TcpStream};
 use faultkeep_runtime_kernel::epoll_reactor::Interest;
 use faultkeep_runtime_kernel::io_driver::FileOpenOptions;
-use faultkeep_runtime_kernel::runtime::{FairnessBudgets, Runtime, RuntimeConfig, WorkClass};
+use faultkeep_runtime_kernel::runtime::{
+    FairnessBudgets, Runtime, RuntimeConfig, ShutdownStage, WorkClass,
+};
 use faultkeep_runtime_kernel::supervision::{
     Jitter, RestartPolicy, SupervisedExit, SystemRestartRuntime,
 };
@@ -326,4 +328,149 @@ impl Actor for ProgressActor {
             Ok(())
         })
     }
+}
+
+struct PendingAccept {
+    listener: Arc<TcpListener>,
+}
+
+impl Actor for PendingAccept {
+    type Message = ();
+    type Error = TestError;
+    type Run = ActorFuture;
+
+    fn run(self, _context: ActorContext<Self::Message>) -> Self::Run {
+        Box::pin(async move {
+            self.listener.accept(None).await.map_err(|_| TestError)?;
+            Ok(())
+        })
+    }
+}
+
+struct PendingRead {
+    stream: Arc<TcpStream>,
+}
+
+impl Actor for PendingRead {
+    type Message = ();
+    type Error = TestError;
+    type Run = ActorFuture;
+
+    fn run(self, _context: ActorContext<Self::Message>) -> Self::Run {
+        Box::pin(async move {
+            let mut byte = [0_u8; 1];
+            self.stream
+                .read(&mut byte, None)
+                .await
+                .map_err(|_| TestError)?;
+            Ok(())
+        })
+    }
+}
+
+struct PendingWrite {
+    stream: Arc<TcpStream>,
+}
+
+impl Actor for PendingWrite {
+    type Message = ();
+    type Error = TestError;
+    type Run = ActorFuture;
+
+    fn run(self, _context: ActorContext<Self::Message>) -> Self::Run {
+        Box::pin(async move {
+            let bytes = vec![0_u8; 64 * 1_024];
+            loop {
+                self.stream
+                    .write(&bytes, None)
+                    .await
+                    .map_err(|_| TestError)?;
+            }
+        })
+    }
+}
+
+#[test]
+fn shutdown_cancels_inflight_socket_operations_by_deadline() {
+    let runtime = runtime();
+    let resources = runtime.resources();
+    let listener = Arc::new(
+        TcpListener::from_std(
+            StdTcpListener::bind("127.0.0.1:0").expect("bind loopback"),
+            resources.clone(),
+        )
+        .expect("listener setup"),
+    );
+    let peer_listener = StdTcpListener::bind("127.0.0.1:0").expect("bind peer listener");
+    let peer_address = peer_listener.local_addr().expect("peer address");
+    let peer = thread::spawn(move || peer_listener.accept().expect("accept pair").0);
+    let stream = StdTcpStream::connect(peer_address).expect("connect pair");
+    let held_peer = peer.join().expect("peer joins");
+    let stream = Arc::new(TcpStream::from_std(stream, resources).expect("stream setup"));
+    let write_listener = StdTcpListener::bind("127.0.0.1:0").expect("bind write listener");
+    let write_address = write_listener.local_addr().expect("write address");
+    let write_peer = thread::spawn(move || write_listener.accept().expect("accept write pair").0);
+    let write_stream = StdTcpStream::connect(write_address).expect("connect write pair");
+    let held_write_peer = write_peer.join().expect("write peer joins");
+    let write_stream = Arc::new(
+        TcpStream::from_std(write_stream, runtime.resources()).expect("write stream setup"),
+    );
+
+    let accept_listener = Arc::clone(&listener);
+    let _accept = runtime
+        .supervise(
+            ActorId::new(2).expect("actor id"),
+            AsyncActorConfig::new(2).expect("actor config"),
+            restart_policy(),
+            Arc::new(SystemRestartRuntime::default()),
+            move || PendingAccept {
+                listener: Arc::clone(&accept_listener),
+            },
+        )
+        .expect("accept actor starts");
+    let read_stream = Arc::clone(&stream);
+    let _read = runtime
+        .supervise(
+            ActorId::new(3).expect("actor id"),
+            AsyncActorConfig::new(2).expect("actor config"),
+            restart_policy(),
+            Arc::new(SystemRestartRuntime::default()),
+            move || PendingRead {
+                stream: Arc::clone(&read_stream),
+            },
+        )
+        .expect("read actor starts");
+    let actor_write_stream = Arc::clone(&write_stream);
+    let _write = runtime
+        .supervise(
+            ActorId::new(4).expect("actor id"),
+            AsyncActorConfig::new(2).expect("actor config"),
+            restart_policy(),
+            Arc::new(SystemRestartRuntime::default()),
+            move || PendingWrite {
+                stream: Arc::clone(&actor_write_stream),
+            },
+        )
+        .expect("write actor starts");
+
+    thread::sleep(Duration::from_millis(20));
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(2);
+    let report = runtime.shutdown(deadline);
+    drop(held_peer);
+    drop(held_write_peer);
+    assert!(Instant::now() <= deadline);
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(
+        report.stages,
+        [
+            ShutdownStage::RejectNewSpawns,
+            ShutdownStage::CancelTopology,
+            ShutdownStage::DrainActorDeadlines,
+            ShutdownStage::RejectNewIo,
+            ShutdownStage::SettleOperations,
+            ShutdownStage::StopDrivers,
+            ShutdownStage::JoinWorkers,
+        ]
+    );
 }
