@@ -1,82 +1,364 @@
-//! Independently bounded notification lanes with per-tick work budgets.
+//! Integrated runtime ownership, fair notification dispatch, and ordered shutdown.
 //!
-//! Course stage: lifecycle methods stand in for the runtime owner. The
-//! composition lesson replaces them with frozen runtime construction/shutdown.
-//! Callbacks run outside the queue lock, but must stay short and not panic.
+//! The runtime is an internal `0.1` API. [`Runtime::dispatch_message`],
+//! [`Runtime::dispatch_after`], and [`Runtime::dispatch_readiness`] bridge real
+//! mailbox, timer, and readiness work into independently bounded lanes.
+//!
+//! Known limitations: direct use of a raw actor reference bypasses runtime
+//! fairness; callbacks must remain short; actor futures must cooperatively yield;
+//! and Rust cannot forcibly terminate a destructor that blocks. A missed actor
+//! drain deadline is returned as `supervisors_joined = false` while cooperative
+//! teardown continues on its owning thread. This Linux-only surface does not yet
+//! promise stable `1.0` compatibility.
 
-#[cfg(target_os = "linux")]
 use crate::actor::ActorId;
-use crate::async_actor::AsyncActorRef;
-#[cfg(target_os = "linux")]
-use crate::async_actor::{Actor, ActorFactory, AsyncActorConfig};
-#[cfg(target_os = "linux")]
+use crate::async_actor::{Actor, ActorFactory, AsyncActorConfig, AsyncActorRef};
 use crate::async_resource::ResourceContext;
-#[cfg(target_os = "linux")]
-use crate::completion_backend::CapabilityProbe;
-#[cfg(target_os = "linux")]
 use crate::completion_backend::{
-    BackendChoice, BackendSelectionError, CapabilityReport, SelectedBackend, select_backend,
+    BackendChoice, BackendSelectionError, CapabilityProbe, CapabilityReport, SelectedBackend,
+    select_backend,
 };
-#[cfg(target_os = "linux")]
-use crate::completion_io::CompletionIoDriver;
-#[cfg(target_os = "linux")]
-use crate::completion_io::{CompletionIoBuildError, CompletionIoShutdown};
-#[cfg(target_os = "linux")]
-use crate::epoll_reactor::{EpollConfig, ReactorBuildError, RegisterError};
-#[cfg(target_os = "linux")]
-use crate::epoll_reactor::{EpollHandle, EpollReactor, Interest};
-#[cfg(target_os = "linux")]
-use crate::executor::{BlockOnError, Executor};
-#[cfg(target_os = "linux")]
-use crate::executor::{ExecutorConfig, SpawnError};
-use crate::executor::{JoinError, JoinHandle};
-#[cfg(target_os = "linux")]
-use crate::io_driver::ShutdownReport;
-#[cfg(target_os = "linux")]
-use crate::io_driver::{BlockingIoConfig, DriverBuildError};
-#[cfg(target_os = "linux")]
-use crate::io_driver::{BlockingIoDriver, IoDriver};
-#[cfg(target_os = "linux")]
-use crate::io_uring_driver::{KernelReleaseRange, ProbeConfigError};
-#[cfg(target_os = "linux")]
-use crate::io_uring_driver::{LinuxIoUringProbe, RingConfig};
-#[cfg(target_os = "linux")]
+use crate::completion_io::{CompletionIoBuildError, CompletionIoDriver, CompletionIoShutdown};
+use crate::epoll_reactor::{
+    EpollConfig, EpollHandle, EpollReactor, Interest, ReactorBuildError, RegisterError,
+};
+use crate::executor::{BlockOnError, Executor, ExecutorConfig, JoinError, JoinHandle, SpawnError};
+use crate::io_driver::{
+    BlockingIoConfig, BlockingIoDriver, DriverBuildError, IoDriver, ShutdownReport,
+};
+use crate::io_uring_driver::{KernelReleaseRange, LinuxIoUringProbe, ProbeConfigError, RingConfig};
 use crate::placement::{
     CpuSet, LinuxTopologyProvider, PlacementError, PlacementPolicy, PortableTopologyProvider,
     ThreadRole, TopologyProvider, resolve_placement,
 };
-#[cfg(target_os = "linux")]
-use crate::supervision::{RestartPolicy, RestartRuntime, SupervisorExecutor, supervise_on};
-use crate::supervision::{SupervisedExit, SupervisionError, SupervisorHandle};
-#[cfg(target_os = "linux")]
-use crate::timer::TimerHandle;
-#[cfg(target_os = "linux")]
-use crate::work_stealing::{
-    InjectionPriority, LocalOrder, StealingSpawnError, WorkStealingConfig, WorkStealingExecutor,
-    WorkerBinding, WorkerPlacement, WorkerPlacementStatus,
+use crate::supervision::{
+    RestartPolicy, RestartRuntime, SupervisedExit, SupervisionError, SupervisorExecutor,
+    SupervisorHandle, supervise_on,
 };
-use crate::work_stealing::{StealingJoinError, StealingJoinHandle};
+use crate::timer::TimerHandle;
+use crate::work_stealing::{
+    InjectionPriority, LocalOrder, StealingJoinError, StealingJoinHandle, StealingSpawnError,
+    WorkStealingConfig, WorkStealingExecutor, WorkerBinding, WorkerPlacement,
+    WorkerPlacementStatus,
+};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
-#[cfg(target_os = "linux")]
 use std::future::Future;
-#[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
-#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread;
-#[cfg(target_os = "linux")]
-use std::thread::JoinHandle as ThreadHandle;
-#[cfg(target_os = "linux")]
-use std::time::Duration;
-use std::time::Instant;
+use std::thread::{self, JoinHandle as ThreadHandle};
+use std::time::{Duration, Instant};
 
 type DispatchJob = Box<dyn FnOnce() + Send + 'static>;
 
-#[cfg(target_os = "linux")]
+/// Maximum work performed from each source during one dispatcher tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FairnessBudgets {
+    /// Mailbox notifications processed per tick.
+    pub mailboxes: usize,
+    /// Timer notifications processed per tick.
+    pub timers: usize,
+    /// I/O completion notifications processed per tick.
+    pub completions: usize,
+}
+
+impl Default for FairnessBudgets {
+    fn default() -> Self {
+        Self {
+            mailboxes: 64,
+            timers: 64,
+            completions: 64,
+        }
+    }
+}
+
+/// Source lane for bounded notification work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkClass {
+    /// Actor mailbox progress.
+    Mailbox,
+    /// Monotonic timer progress.
+    Timer,
+    /// Readiness or completion progress.
+    Completion,
+}
+
+/// Integrated runtime sizing and fairness configuration.
+#[derive(Clone, Debug)]
+pub struct RuntimeConfig {
+    /// Cooperative executor configuration.
+    pub executor: ExecutorConfig,
+    /// Workload scheduling mode. Production uses topology-aware work stealing.
+    pub execution: RuntimeExecution,
+    /// Completion-versus-readiness backend policy and probe bounds.
+    pub backend: RuntimeBackendConfig,
+    /// Linux readiness driver configuration.
+    pub reactor: EpollConfig,
+    /// Blocking file and name-resolution driver configuration.
+    pub blocking_io: BlockingIoConfig,
+    /// Per-source work admitted in one dispatcher tick.
+    pub fairness: FairnessBudgets,
+    /// Maximum pending notifications in each source lane.
+    pub notification_capacity: usize,
+}
+
+/// Public workload scheduler selection.
+#[derive(Clone, Debug)]
+pub enum RuntimeExecution {
+    /// Explicit single-worker development and deterministic-debug mode.
+    SingleThread,
+    /// Bounded multi-worker execution with topology-aware placement.
+    Production(ProductionExecutorConfig),
+}
+
+/// Production scheduler and placement policy.
+#[derive(Clone, Debug)]
+pub struct ProductionExecutorConfig {
+    /// Validated local-queue and stealing policy.
+    pub scheduler: WorkStealingConfig,
+    /// CPU or NUMA policy applied only to workload workers.
+    pub placement: PlacementPolicy,
+    /// Whether affinity application failure prevents runtime readiness.
+    pub strict_affinity: bool,
+    /// Failed same-node steal attempts before cross-node stealing is permitted.
+    pub cross_node_after: usize,
+}
+
+/// Startup completion-backend selection policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RuntimeBackendConfig {
+    /// Automatic fallback, strict completion, or explicit readiness mode.
+    pub choice: BackendChoice,
+    /// Disposable ring size used by the startup capability probe.
+    pub probe_entries: u32,
+    /// Published kernel range eligible for automatic completion selection.
+    pub supported_kernels: KernelReleaseRange,
+}
+
+/// Runtime choices established before readiness is reported.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeReadiness {
+    /// Scheduler mode that accepted workload tasks.
+    pub execution: RuntimeExecutionKind,
+    /// I/O backend selected after probing and policy evaluation.
+    pub backend: SelectedBackend,
+    /// Complete startup probe evidence.
+    pub backend_capabilities: CapabilityReport,
+    /// Observable reason automatic backend or placement policy fell back.
+    pub fallback_reason: Option<String>,
+    /// Applied affinity or permitted affinity fallback for each worker.
+    pub worker_placement: Vec<WorkerPlacementStatus>,
+}
+
+/// Scheduler mode selected at runtime startup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimeExecutionKind {
+    /// One development worker.
+    SingleThread,
+    /// Topology-aware work-stealing workers.
+    WorkStealing,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        let workers = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        Self {
+            executor: ExecutorConfig::default(),
+            execution: RuntimeExecution::Production(ProductionExecutorConfig {
+                scheduler: WorkStealingConfig {
+                    workers,
+                    maximum_backlog: 1_024,
+                    local_order: LocalOrder::Lifo,
+                    steal_batch_size: 4,
+                    fairness_budget: 64,
+                    injection_priority: InjectionPriority::LocalFirst,
+                },
+                placement: PlacementPolicy::Any,
+                strict_affinity: false,
+                cross_node_after: 4,
+            }),
+            backend: RuntimeBackendConfig {
+                choice: BackendChoice::Auto,
+                probe_entries: 8,
+                supported_kernels: KernelReleaseRange {
+                    minimum: (6, 1),
+                    maximum: (6, 12),
+                },
+            },
+            reactor: EpollConfig {
+                command_capacity: 1_024,
+                maximum_registrations: 1_024,
+                events_per_wait: 256,
+            },
+            blocking_io: BlockingIoConfig {
+                workers: 2,
+                queue_capacity: 256,
+                maximum_operations: 512,
+            },
+            fairness: FairnessBudgets::default(),
+            notification_capacity: 1_024,
+        }
+    }
+}
+
+/// Cloneable endpoint for fair, bounded notification dispatch.
+#[derive(Clone)]
+pub struct FairDispatcher {
+    inner: Arc<DispatchInner>,
+}
+
+struct DispatchInner {
+    state: Mutex<DispatchState>,
+    changed: Condvar,
+    capacity: usize,
+    budgets: FairnessBudgets,
+}
+
+struct DispatchState {
+    accepting: bool,
+    stopped: bool,
+    mailboxes: VecDeque<DispatchJob>,
+    timers: VecDeque<DispatchJob>,
+    completions: VecDeque<DispatchJob>,
+    metrics: FairnessMetrics,
+}
+
+/// Snapshot of fair notification progress.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FairnessMetrics {
+    /// Dispatcher ticks that performed at least one job.
+    pub ticks: u64,
+    /// Mailbox jobs completed.
+    pub mailboxes: u64,
+    /// Timer jobs completed.
+    pub timers: u64,
+    /// Completion jobs completed.
+    pub completions: u64,
+    /// Jobs still queued across all lanes.
+    pub pending: usize,
+}
+
+impl FairDispatcher {
+    /// Enqueues short notification work without blocking.
+    ///
+    /// A lane has its own fixed capacity, so a completion storm cannot consume
+    /// the capacity reserved for mailbox or timer progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DispatchError::Full`] when the selected lane is full, or
+    /// [`DispatchError::Closed`] after runtime shutdown starts.
+    pub fn dispatch(
+        &self,
+        class: WorkClass,
+        job: impl FnOnce() + Send + 'static,
+    ) -> Result<(), DispatchError> {
+        let mut state = lock(&self.inner.state);
+        if !state.accepting {
+            return Err(DispatchError::Closed);
+        }
+        let queue = queue_mut(&mut state, class);
+        if queue.len() == self.inner.capacity {
+            return Err(DispatchError::Full(class));
+        }
+        queue.push_back(Box::new(job));
+        self.inner.changed.notify_one();
+        Ok(())
+    }
+
+    /// Returns cumulative progress and current queue depth.
+    #[must_use]
+    pub fn metrics(&self) -> FairnessMetrics {
+        let state = lock(&self.inner.state);
+        FairnessMetrics {
+            pending: pending(&state),
+            ..state.metrics
+        }
+    }
+}
+
+/// Notification admission failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DispatchError {
+    /// Runtime shutdown has closed dispatcher admission.
+    Closed,
+    /// The selected source lane reached its independent capacity.
+    Full(WorkClass),
+}
+
+impl fmt::Display for DispatchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl Error for DispatchError {}
+
+/// Ordered runtime shutdown checkpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShutdownStage {
+    /// Close task and dispatcher admission.
+    RejectNewSpawns,
+    /// Signal every runtime-owned supervisor.
+    CancelTopology,
+    /// Join stopped actor incarnations.
+    DrainActorDeadlines,
+    /// Close asynchronous resource admission.
+    RejectNewIo,
+    /// Complete or cancel driver-owned operations.
+    SettleOperations,
+    /// Stop readiness and notification drivers.
+    StopDrivers,
+    /// Stop the timer/executor worker last.
+    JoinWorkers,
+}
+
+/// Evidence returned by deadline-bounded runtime shutdown.
+#[derive(Debug)]
+pub struct RuntimeShutdownReport {
+    /// Checkpoints reached in their execution order.
+    pub stages: Vec<ShutdownStage>,
+    /// Blocking operation shutdown details.
+    pub io: ShutdownReport,
+    /// Completion operation shutdown details when that backend was activated.
+    pub completion_io: Option<CompletionIoShutdown>,
+    /// Whether the readiness driver joined before the deadline.
+    pub reactor_joined: bool,
+    /// Readiness registrations remaining at the deadline.
+    pub unfinished_registrations: usize,
+    /// Notification jobs discarded after admission closed.
+    pub discarded_notifications: usize,
+    /// Whether every registered supervision loop joined by the deadline.
+    pub supervisors_joined: bool,
+    /// Whether the notification dispatcher joined.
+    pub dispatcher_joined: bool,
+    /// Whether the executor and its timer thread joined.
+    pub executor_joined: bool,
+    /// Whether every shutdown stage completed by the requested deadline.
+    pub deadline_expired: bool,
+}
+
+impl RuntimeShutdownReport {
+    /// Reports whether drivers, workers, registrations, and operations ended cleanly.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.io.workers_joined
+            && self.io.unfinished.is_empty()
+            && self
+                .completion_io
+                .is_none_or(|report| report.driver_joined && report.unfinished_operations == 0)
+            && self.reactor_joined
+            && self.unfinished_registrations == 0
+            && self.dispatcher_joined
+            && self.executor_joined
+            && self.supervisors_joined
+            && !self.deadline_expired
+    }
+}
+
 /// Owner of the internal runtime release and all of its driver threads.
 pub struct Runtime {
     accepting: Arc<AtomicBool>,
@@ -95,7 +377,47 @@ pub struct Runtime {
     shutdown: bool,
 }
 
-#[cfg(target_os = "linux")]
+enum WorkloadExecutor {
+    SingleThread,
+    WorkStealing(Option<Arc<WorkStealingExecutor>>),
+}
+
+/// Join capability for a task running in either configured scheduler mode.
+pub enum RuntimeJoinHandle<T> {
+    /// Task owned by the explicit single-thread development scheduler.
+    SingleThread(JoinHandle<T>),
+    /// Task owned by the production work-stealing scheduler.
+    WorkStealing(StealingJoinHandle<T>),
+}
+
+impl<T> RuntimeJoinHandle<T> {
+    /// Requests task cancellation.
+    pub fn cancel(&self) {
+        match self {
+            Self::SingleThread(handle) => handle.cancel(),
+            Self::WorkStealing(handle) => handle.cancel(),
+        }
+    }
+
+    /// Detaches the task so it may complete independently.
+    pub fn detach(self) {
+        match self {
+            Self::SingleThread(handle) => handle.detach(),
+            Self::WorkStealing(handle) => handle.detach(),
+        }
+    }
+
+    /// Waits for the task's terminal result.
+    pub fn join(self) -> Result<T, JoinError> {
+        match self {
+            Self::SingleThread(handle) => handle.join(),
+            Self::WorkStealing(handle) => handle.join().map_err(|error| match error {
+                StealingJoinError::Cancelled | StealingJoinError::Panicked => JoinError::Cancelled,
+            }),
+        }
+    }
+}
+
 impl Runtime {
     /// Starts all runtime drivers with validated, bounded capacities.
     ///
@@ -518,7 +840,6 @@ impl Runtime {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Drop for Runtime {
     fn drop(&mut self) {
         if !self.shutdown {
@@ -527,251 +848,6 @@ impl Drop for Runtime {
                 .unwrap_or_else(Instant::now);
             let _ = self.shutdown_inner(deadline);
         }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn map_stealing_spawn_error(error: StealingSpawnError) -> SpawnError {
-    match error {
-        StealingSpawnError::Full => SpawnError::Full,
-        StealingSpawnError::Closed => SpawnError::Closed,
-        StealingSpawnError::InvalidConfig
-        | StealingSpawnError::Thread(_)
-        | StealingSpawnError::Placement(_) => SpawnError::Closed,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn empty_shutdown_report(deadline_expired: bool) -> RuntimeShutdownReport {
-    RuntimeShutdownReport {
-        stages: Vec::new(),
-        io: ShutdownReport {
-            unfinished: Vec::new(),
-            terminal_operations: 0,
-            deadline_expired,
-            workers_joined: true,
-        },
-        completion_io: None,
-        reactor_joined: true,
-        unfinished_registrations: 0,
-        discarded_notifications: 0,
-        supervisors_joined: true,
-        dispatcher_joined: true,
-        executor_joined: true,
-        deadline_expired,
-    }
-}
-
-/// Ordered runtime shutdown checkpoint.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(target_os = "linux")]
-pub enum ShutdownStage {
-    /// Close task and dispatcher admission.
-    RejectNewSpawns,
-    /// Signal every runtime-owned supervisor.
-    CancelTopology,
-    /// Join stopped actor incarnations.
-    DrainActorDeadlines,
-    /// Close asynchronous resource admission.
-    RejectNewIo,
-    /// Complete or cancel driver-owned operations.
-    SettleOperations,
-    /// Stop readiness and notification drivers.
-    StopDrivers,
-    /// Stop the timer/executor worker last.
-    JoinWorkers,
-}
-
-/// Evidence returned by deadline-bounded runtime shutdown.
-#[derive(Debug)]
-#[cfg(target_os = "linux")]
-pub struct RuntimeShutdownReport {
-    /// Checkpoints reached in their execution order.
-    pub stages: Vec<ShutdownStage>,
-    /// Blocking operation shutdown details.
-    pub io: ShutdownReport,
-    /// Completion operation shutdown details when that backend was activated.
-    pub completion_io: Option<CompletionIoShutdown>,
-    /// Whether the readiness driver joined before the deadline.
-    pub reactor_joined: bool,
-    /// Readiness registrations remaining at the deadline.
-    pub unfinished_registrations: usize,
-    /// Notification jobs discarded after admission closed.
-    pub discarded_notifications: usize,
-    /// Whether every registered supervision loop joined by the deadline.
-    pub supervisors_joined: bool,
-    /// Whether the notification dispatcher joined.
-    pub dispatcher_joined: bool,
-    /// Whether the executor and its timer thread joined.
-    pub executor_joined: bool,
-    /// Whether every shutdown stage completed by the requested deadline.
-    pub deadline_expired: bool,
-}
-
-#[cfg(target_os = "linux")]
-impl RuntimeShutdownReport {
-    /// Reports whether drivers, workers, registrations, and operations ended cleanly.
-    #[must_use]
-    pub fn is_clean(&self) -> bool {
-        self.io.workers_joined
-            && self.io.unfinished.is_empty()
-            && self
-                .completion_io
-                .is_none_or(|report| report.driver_joined && report.unfinished_operations == 0)
-            && self.reactor_joined
-            && self.unfinished_registrations == 0
-            && self.dispatcher_joined
-            && self.executor_joined
-            && self.supervisors_joined
-            && !self.deadline_expired
-    }
-}
-
-/// Integrated runtime sizing and fairness configuration.
-#[derive(Clone, Debug)]
-#[cfg(target_os = "linux")]
-pub struct RuntimeConfig {
-    /// Cooperative executor configuration.
-    pub executor: ExecutorConfig,
-    /// Workload scheduling mode. Production uses topology-aware work stealing.
-    pub execution: RuntimeExecution,
-    /// Completion-versus-readiness backend policy and probe bounds.
-    pub backend: RuntimeBackendConfig,
-    /// Linux readiness driver configuration.
-    pub reactor: EpollConfig,
-    /// Blocking file and name-resolution driver configuration.
-    pub blocking_io: BlockingIoConfig,
-    /// Per-source work admitted in one dispatcher tick.
-    pub fairness: FairnessBudgets,
-    /// Maximum pending notifications in each source lane.
-    pub notification_capacity: usize,
-}
-
-/// Public workload scheduler selection.
-#[derive(Clone, Debug)]
-#[cfg(target_os = "linux")]
-pub enum RuntimeExecution {
-    /// Explicit single-worker development and deterministic-debug mode.
-    SingleThread,
-    /// Bounded multi-worker execution with topology-aware placement.
-    Production(ProductionExecutorConfig),
-}
-
-/// Production scheduler and placement policy.
-#[derive(Clone, Debug)]
-#[cfg(target_os = "linux")]
-pub struct ProductionExecutorConfig {
-    /// Validated local-queue and stealing policy.
-    pub scheduler: WorkStealingConfig,
-    /// CPU or NUMA policy applied only to workload workers.
-    pub placement: PlacementPolicy,
-    /// Whether affinity application failure prevents runtime readiness.
-    pub strict_affinity: bool,
-    /// Failed same-node steal attempts before cross-node stealing is permitted.
-    pub cross_node_after: usize,
-}
-
-/// Startup completion-backend selection policy.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(target_os = "linux")]
-pub struct RuntimeBackendConfig {
-    /// Automatic fallback, strict completion, or explicit readiness mode.
-    pub choice: BackendChoice,
-    /// Disposable ring size used by the startup capability probe.
-    pub probe_entries: u32,
-    /// Published kernel range eligible for automatic completion selection.
-    pub supported_kernels: KernelReleaseRange,
-}
-
-/// Runtime choices established before readiness is reported.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg(target_os = "linux")]
-pub struct RuntimeReadiness {
-    /// Scheduler mode that accepted workload tasks.
-    pub execution: RuntimeExecutionKind,
-    /// I/O backend selected after probing and policy evaluation.
-    pub backend: SelectedBackend,
-    /// Complete startup probe evidence.
-    pub backend_capabilities: CapabilityReport,
-    /// Observable reason automatic backend or placement policy fell back.
-    pub fallback_reason: Option<String>,
-    /// Applied affinity or permitted affinity fallback for each worker.
-    pub worker_placement: Vec<WorkerPlacementStatus>,
-}
-
-/// Scheduler mode selected at runtime startup.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(target_os = "linux")]
-pub enum RuntimeExecutionKind {
-    /// One development worker.
-    SingleThread,
-    /// Topology-aware work-stealing workers.
-    WorkStealing,
-}
-
-#[cfg(target_os = "linux")]
-impl Default for RuntimeConfig {
-    fn default() -> Self {
-        let workers = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        Self {
-            executor: ExecutorConfig::default(),
-            execution: RuntimeExecution::Production(ProductionExecutorConfig {
-                scheduler: WorkStealingConfig {
-                    workers,
-                    maximum_backlog: 1_024,
-                    local_order: LocalOrder::Lifo,
-                    steal_batch_size: 4,
-                    fairness_budget: 64,
-                    injection_priority: InjectionPriority::LocalFirst,
-                },
-                placement: PlacementPolicy::Any,
-                strict_affinity: false,
-                cross_node_after: 4,
-            }),
-            backend: RuntimeBackendConfig {
-                choice: BackendChoice::Auto,
-                probe_entries: 8,
-                supported_kernels: KernelReleaseRange {
-                    minimum: (6, 1),
-                    maximum: (6, 12),
-                },
-            },
-            reactor: EpollConfig {
-                command_capacity: 1_024,
-                maximum_registrations: 1_024,
-                events_per_wait: 256,
-            },
-            blocking_io: BlockingIoConfig {
-                workers: 2,
-                queue_capacity: 256,
-                maximum_operations: 512,
-            },
-            fairness: FairnessBudgets::default(),
-            notification_capacity: 1_024,
-        }
-    }
-}
-
-// Temporary lifecycle helpers replaced by Runtime::supervise/shutdown_inner.
-impl<M, E> RuntimeSupervisor<M, E>
-where
-    M: Send + 'static,
-    E: Error + Send + Sync + 'static,
-{
-    /// Adopts an already-started supervisor's single join capability.
-    #[must_use]
-    pub fn course_manage(supervisor: SupervisorHandle<M, E>) -> Self {
-        Self {
-            inner: Arc::new(ManagedSupervisorState {
-                inner: Mutex::new(Some(supervisor)),
-            }),
-        }
-    }
-
-    /// Stops the owned supervisor and waits only until the given deadline.
-    pub fn course_stop_and_drain(&self, deadline: Instant) -> bool {
-        ManagedSupervisor::stop(self.inner.as_ref());
-        self.inner.join_until(deadline)
     }
 }
 
@@ -856,6 +932,30 @@ where
     }
 }
 
+/// Failure to bridge a runtime source into its fair notification lane.
+#[derive(Debug)]
+pub enum RuntimeScheduleError {
+    /// Readiness registration was rejected.
+    Register(RegisterError),
+    /// The adapter task could not be admitted.
+    Spawn(SpawnError),
+}
+
+impl fmt::Display for RuntimeScheduleError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl Error for RuntimeScheduleError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Register(error) => Some(error),
+            Self::Spawn(error) => Some(error),
+        }
+    }
+}
+
 /// Runtime-supervisor ownership failure.
 #[derive(Debug)]
 pub enum RuntimeSupervisorError {
@@ -880,197 +980,8 @@ impl Error for RuntimeSupervisorError {
     }
 }
 
-/// Join capability for a task running in either configured scheduler mode.
-pub enum RuntimeJoinHandle<T> {
-    /// Task owned by the explicit single-thread development scheduler.
-    SingleThread(JoinHandle<T>),
-    /// Task owned by the production work-stealing scheduler.
-    WorkStealing(StealingJoinHandle<T>),
-}
-
-impl<T> RuntimeJoinHandle<T> {
-    /// Requests task cancellation.
-    pub fn cancel(&self) {
-        match self {
-            Self::SingleThread(handle) => handle.cancel(),
-            Self::WorkStealing(handle) => handle.cancel(),
-        }
-    }
-
-    /// Detaches the task so it may complete independently.
-    pub fn detach(self) {
-        match self {
-            Self::SingleThread(handle) => handle.detach(),
-            Self::WorkStealing(handle) => handle.detach(),
-        }
-    }
-
-    /// Waits for the task's terminal result.
-    pub fn join(self) -> Result<T, JoinError> {
-        match self {
-            Self::SingleThread(handle) => handle.join(),
-            Self::WorkStealing(handle) => handle.join().map_err(|error| match error {
-                StealingJoinError::Cancelled | StealingJoinError::Panicked => JoinError::Cancelled,
-            }),
-        }
-    }
-}
-
-/// Maximum work performed from each source during one dispatcher tick.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FairnessBudgets {
-    /// Mailbox notifications processed per tick.
-    pub mailboxes: usize,
-    /// Timer notifications processed per tick.
-    pub timers: usize,
-    /// I/O completion notifications processed per tick.
-    pub completions: usize,
-}
-
-impl Default for FairnessBudgets {
-    fn default() -> Self {
-        Self {
-            mailboxes: 64,
-            timers: 64,
-            completions: 64,
-        }
-    }
-}
-
-/// Source lane for bounded notification work.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WorkClass {
-    /// Actor mailbox progress.
-    Mailbox,
-    /// Monotonic timer progress.
-    Timer,
-    /// Readiness or completion progress.
-    Completion,
-}
-
-/// Cloneable endpoint for fair, bounded notification dispatch.
-#[derive(Clone)]
-pub struct FairDispatcher {
-    inner: Arc<DispatchInner>,
-}
-
-struct DispatchInner {
-    state: Mutex<DispatchState>,
-    changed: Condvar,
-    capacity: usize,
-    budgets: FairnessBudgets,
-}
-
-struct DispatchState {
-    accepting: bool,
-    stopped: bool,
-    mailboxes: VecDeque<DispatchJob>,
-    timers: VecDeque<DispatchJob>,
-    completions: VecDeque<DispatchJob>,
-    metrics: FairnessMetrics,
-}
-
-/// Snapshot of fair notification progress.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct FairnessMetrics {
-    /// Dispatcher ticks that performed at least one job.
-    pub ticks: u64,
-    /// Mailbox jobs completed.
-    pub mailboxes: u64,
-    /// Timer jobs completed.
-    pub timers: u64,
-    /// Completion jobs completed.
-    pub completions: u64,
-    /// Jobs still queued across all lanes.
-    pub pending: usize,
-}
-
-impl FairDispatcher {
-    /// Enqueues short notification work without blocking.
-    ///
-    /// A lane has its own fixed capacity, so a completion storm cannot consume
-    /// the capacity reserved for mailbox or timer progress.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DispatchError::Full`] when the selected lane is full, or
-    /// [`DispatchError::Closed`] after runtime shutdown starts.
-    pub fn dispatch(
-        &self,
-        class: WorkClass,
-        job: impl FnOnce() + Send + 'static,
-    ) -> Result<(), DispatchError> {
-        let mut state = lock(&self.inner.state);
-        if !state.accepting {
-            return Err(DispatchError::Closed);
-        }
-        let queue = queue_mut(&mut state, class);
-        if queue.len() == self.inner.capacity {
-            return Err(DispatchError::Full(class));
-        }
-        queue.push_back(Box::new(job));
-        self.inner.changed.notify_one();
-        Ok(())
-    }
-
-    /// Returns cumulative progress and current queue depth.
-    #[must_use]
-    pub fn metrics(&self) -> FairnessMetrics {
-        let state = lock(&self.inner.state);
-        FairnessMetrics {
-            pending: pending(&state),
-            ..state.metrics
-        }
-    }
-}
-
-/// Notification admission failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DispatchError {
-    /// Runtime shutdown has closed dispatcher admission.
-    Closed,
-    /// The selected source lane reached its independent capacity.
-    Full(WorkClass),
-}
-
-impl fmt::Display for DispatchError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-
-impl Error for DispatchError {}
-
-/// Failure to bridge a runtime source into its fair notification lane.
-#[derive(Debug)]
-#[cfg(target_os = "linux")]
-pub enum RuntimeScheduleError {
-    /// Readiness registration was rejected.
-    Register(RegisterError),
-    /// The adapter task could not be admitted.
-    Spawn(SpawnError),
-}
-
-#[cfg(target_os = "linux")]
-impl fmt::Display for RuntimeScheduleError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Error for RuntimeScheduleError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Register(error) => Some(error),
-            Self::Spawn(error) => Some(error),
-        }
-    }
-}
-
 /// Runtime construction failure.
 #[derive(Debug)]
-#[cfg(target_os = "linux")]
 pub enum RuntimeBuildError {
     /// A fairness budget or queue capacity was zero.
     InvalidFairness,
@@ -1096,14 +1007,12 @@ pub enum RuntimeBuildError {
     DispatchThread(std::io::Error),
 }
 
-#[cfg(target_os = "linux")]
 impl fmt::Display for RuntimeBuildError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{self:?}")
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Error for RuntimeBuildError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
@@ -1124,7 +1033,6 @@ impl Error for RuntimeBuildError {
 
 /// Runtime supervision admission failure.
 #[derive(Debug)]
-#[cfg(target_os = "linux")]
 pub enum RuntimeSuperviseError {
     /// Runtime shutdown has closed actor admission.
     Closed,
@@ -1132,14 +1040,12 @@ pub enum RuntimeSuperviseError {
     Supervision(SupervisionError),
 }
 
-#[cfg(target_os = "linux")]
 impl fmt::Display for RuntimeSuperviseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{self:?}")
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Error for RuntimeSuperviseError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
@@ -1149,13 +1055,6 @@ impl Error for RuntimeSuperviseError {
     }
 }
 
-#[cfg(target_os = "linux")]
-enum WorkloadExecutor {
-    SingleThread,
-    WorkStealing(Option<Arc<WorkStealingExecutor>>),
-}
-
-#[cfg(target_os = "linux")]
 fn build_workload_executor(
     execution: &RuntimeExecution,
 ) -> Result<
@@ -1233,7 +1132,16 @@ fn build_workload_executor(
     ))
 }
 
-#[cfg(target_os = "linux")]
+fn map_stealing_spawn_error(error: StealingSpawnError) -> SpawnError {
+    match error {
+        StealingSpawnError::Full => SpawnError::Full,
+        StealingSpawnError::Closed => SpawnError::Closed,
+        StealingSpawnError::InvalidConfig
+        | StealingSpawnError::Thread(_)
+        | StealingSpawnError::Placement(_) => SpawnError::Closed,
+    }
+}
+
 fn backend_fallback_reason(report: &CapabilityReport) -> String {
     report.failure.clone().unwrap_or_else(|| {
         format!(
@@ -1246,7 +1154,6 @@ fn backend_fallback_reason(report: &CapabilityReport) -> String {
     })
 }
 
-#[cfg(target_os = "linux")]
 fn select_runtime_backend(
     choice: BackendChoice,
     report: &CapabilityReport,
@@ -1257,24 +1164,12 @@ fn select_runtime_backend(
     Ok((selected, fallback))
 }
 
-#[cfg(target_os = "linux")]
 fn combine_fallbacks(first: Option<String>, second: Option<String>) -> Option<String> {
     match (first, second) {
         (Some(first), Some(second)) => Some(format!("{first}; {second}")),
         (Some(reason), None) | (None, Some(reason)) => Some(reason),
         (None, None) => None,
     }
-}
-
-/// Temporary pure policy adapter, replaced by runtime startup composition.
-#[cfg(target_os = "linux")]
-pub fn course_backend_policy(
-    choice: BackendChoice,
-    report: &CapabilityReport,
-    placement_fallback: Option<String>,
-) -> Result<(SelectedBackend, Option<String>), RuntimeBuildError> {
-    let (selected, fallback) = select_runtime_backend(choice, report)?;
-    Ok((selected, combine_fallbacks(fallback, placement_fallback)))
 }
 
 fn dispatch_loop(inner: &Arc<DispatchInner>) {
@@ -1379,6 +1274,26 @@ fn stop_dispatcher(inner: &DispatchInner) -> usize {
     discarded
 }
 
+fn empty_shutdown_report(deadline_expired: bool) -> RuntimeShutdownReport {
+    RuntimeShutdownReport {
+        stages: Vec::new(),
+        io: ShutdownReport {
+            unfinished: Vec::new(),
+            terminal_operations: 0,
+            deadline_expired,
+            workers_joined: true,
+        },
+        completion_io: None,
+        reactor_joined: true,
+        unfinished_registrations: 0,
+        discarded_notifications: 0,
+        supervisors_joined: true,
+        dispatcher_joined: true,
+        executor_joined: true,
+        deadline_expired,
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -1389,49 +1304,4 @@ fn wait<'a, T>(condvar: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T>
     condvar
         .wait(guard)
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-// Temporary course lifecycle, replaced by the integrated Runtime owner.
-impl FairDispatcher {
-    /// Creates independently bounded lanes, rejecting zero capacity/budgets.
-    #[must_use]
-    pub fn course_new(capacity: usize, budgets: FairnessBudgets) -> Option<Self> {
-        if capacity == 0
-            || budgets.mailboxes == 0
-            || budgets.timers == 0
-            || budgets.completions == 0
-        {
-            return None;
-        }
-        Some(Self {
-            inner: Arc::new(DispatchInner {
-                state: Mutex::new(DispatchState {
-                    accepting: true,
-                    stopped: false,
-                    mailboxes: VecDeque::new(),
-                    timers: VecDeque::new(),
-                    completions: VecDeque::new(),
-                    metrics: FairnessMetrics::default(),
-                }),
-                changed: Condvar::new(),
-                capacity,
-                budgets,
-            }),
-        })
-    }
-
-    /// Runs callbacks on the caller until another endpoint stops dispatch.
-    pub fn course_run(&self) {
-        dispatch_loop(&self.inner);
-    }
-
-    /// Closes admission without discarding queued callbacks.
-    pub fn course_close_admission(&self) {
-        close_dispatch_admission(&self.inner);
-    }
-
-    /// Discards queued callbacks and wakes a waiting runner.
-    pub fn course_stop(&self) -> usize {
-        stop_dispatcher(&self.inner)
-    }
 }

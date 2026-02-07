@@ -20,6 +20,7 @@ pub mod linux_fd;
 pub mod messaging;
 pub mod multi_executor;
 pub mod placement;
+#[cfg(target_os = "linux")]
 pub mod runtime;
 pub mod supervision;
 pub mod timer;
