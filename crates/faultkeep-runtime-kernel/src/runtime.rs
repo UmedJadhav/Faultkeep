@@ -4,15 +4,29 @@
 //! composition lesson replaces them with frozen runtime construction/shutdown.
 //! Callbacks run outside the queue lock, but must stay short and not panic.
 
+#[cfg(target_os = "linux")]
+use crate::actor::ActorId;
 use crate::async_actor::AsyncActorRef;
+#[cfg(target_os = "linux")]
+use crate::async_actor::{Actor, ActorFactory, AsyncActorConfig};
+#[cfg(target_os = "linux")]
+use crate::async_resource::ResourceContext;
+#[cfg(target_os = "linux")]
+use crate::completion_backend::CapabilityProbe;
 #[cfg(target_os = "linux")]
 use crate::completion_backend::{
     BackendChoice, BackendSelectionError, CapabilityReport, SelectedBackend, select_backend,
 };
 #[cfg(target_os = "linux")]
+use crate::completion_io::CompletionIoDriver;
+#[cfg(target_os = "linux")]
 use crate::completion_io::{CompletionIoBuildError, CompletionIoShutdown};
 #[cfg(target_os = "linux")]
+use crate::epoll_reactor::EpollReactor;
+#[cfg(target_os = "linux")]
 use crate::epoll_reactor::{EpollConfig, ReactorBuildError, RegisterError};
+#[cfg(target_os = "linux")]
+use crate::executor::{BlockOnError, Executor};
 #[cfg(target_os = "linux")]
 use crate::executor::{ExecutorConfig, SpawnError};
 use crate::executor::{JoinError, JoinHandle};
@@ -21,12 +35,18 @@ use crate::io_driver::ShutdownReport;
 #[cfg(target_os = "linux")]
 use crate::io_driver::{BlockingIoConfig, DriverBuildError};
 #[cfg(target_os = "linux")]
+use crate::io_driver::{BlockingIoDriver, IoDriver};
+#[cfg(target_os = "linux")]
 use crate::io_uring_driver::{KernelReleaseRange, ProbeConfigError};
+#[cfg(target_os = "linux")]
+use crate::io_uring_driver::{LinuxIoUringProbe, RingConfig};
 #[cfg(target_os = "linux")]
 use crate::placement::{
     CpuSet, LinuxTopologyProvider, PlacementError, PlacementPolicy, PortableTopologyProvider,
     ThreadRole, TopologyProvider, resolve_placement,
 };
+#[cfg(target_os = "linux")]
+use crate::supervision::{RestartPolicy, RestartRuntime, SupervisorExecutor, supervise_on};
 use crate::supervision::{SupervisedExit, SupervisionError, SupervisorHandle};
 #[cfg(target_os = "linux")]
 use crate::work_stealing::{
@@ -37,12 +57,426 @@ use crate::work_stealing::{StealingJoinError, StealingJoinHandle};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
+#[cfg(target_os = "linux")]
+use std::future::Future;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
+#[cfg(target_os = "linux")]
+use std::thread::JoinHandle as ThreadHandle;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 use std::time::Instant;
 
 type DispatchJob = Box<dyn FnOnce() + Send + 'static>;
+
+#[cfg(target_os = "linux")]
+/// Owner of the internal runtime release and all of its driver threads.
+pub struct Runtime {
+    accepting: Arc<AtomicBool>,
+    executor: Option<Arc<Executor>>,
+    workload: WorkloadExecutor,
+    reactor: Option<EpollReactor>,
+    blocking: Arc<BlockingIoDriver>,
+    completion: Option<CompletionIoDriver>,
+    resources: ResourceContext,
+    dispatcher: FairDispatcher,
+    dispatch_worker: Option<ThreadHandle<()>>,
+    supervisors: Mutex<Vec<Arc<dyn ManagedSupervisor>>>,
+    readiness_report: RuntimeReadiness,
+    shutdown: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Runtime {
+    /// Starts all runtime drivers with validated, bounded capacities.
+    ///
+    /// # Errors
+    ///
+    /// Returns the originating driver error, or rejects a zero notification
+    /// capacity or fairness budget.
+    pub fn new(config: RuntimeConfig) -> Result<Self, RuntimeBuildError> {
+        let probe = LinuxIoUringProbe::new(
+            config.backend.probe_entries,
+            config.backend.supported_kernels,
+        )
+        .map_err(RuntimeBuildError::ProbeConfig)?;
+        Self::new_with_backend_probe(config, &probe)
+    }
+
+    /// Starts a runtime using an injected capability probe.
+    ///
+    /// This boundary permits deterministic startup-policy conformance tests and
+    /// embedders that already own an equivalent, cached host capability probe.
+    pub fn new_with_backend_probe(
+        config: RuntimeConfig,
+        probe: &impl CapabilityProbe,
+    ) -> Result<Self, RuntimeBuildError> {
+        if config.notification_capacity == 0
+            || config.fairness.mailboxes == 0
+            || config.fairness.timers == 0
+            || config.fairness.completions == 0
+        {
+            return Err(RuntimeBuildError::InvalidFairness);
+        }
+        let backend_capabilities = probe.probe();
+        let (mut selected_backend, mut backend_fallback) =
+            select_runtime_backend(config.backend.choice, &backend_capabilities)?;
+        let completion = if selected_backend == SelectedBackend::IoUring {
+            match CompletionIoDriver::new(RingConfig {
+                entries: config.backend.probe_entries,
+                maximum_operations: config.blocking_io.maximum_operations,
+            }) {
+                Ok(driver) => Some(driver),
+                Err(error) if config.backend.choice == BackendChoice::Auto => {
+                    selected_backend = SelectedBackend::Epoll;
+                    backend_fallback = combine_fallbacks(
+                        backend_fallback,
+                        Some(format!("completion driver activation failed: {error}")),
+                    );
+                    None
+                }
+                Err(error) => return Err(RuntimeBuildError::CompletionIo(error)),
+            }
+        } else {
+            None
+        };
+
+        let executor =
+            Arc::new(Executor::new(config.executor).map_err(RuntimeBuildError::Executor)?);
+        let (workload, execution, worker_placement, placement_fallback) =
+            build_workload_executor(&config.execution)?;
+        let reactor = EpollReactor::new(config.reactor).map_err(RuntimeBuildError::Reactor)?;
+        let blocking = Arc::new(
+            BlockingIoDriver::new(config.blocking_io).map_err(RuntimeBuildError::BlockingIo)?,
+        );
+        let readiness = reactor.handle();
+        let timer = executor.timer().map_err(RuntimeBuildError::Timer)?;
+        let resources = completion.as_ref().map_or_else(
+            || {
+                ResourceContext::new(
+                    readiness.clone(),
+                    timer.clone(),
+                    Arc::clone(&blocking) as Arc<dyn IoDriver>,
+                )
+            },
+            |completion| {
+                ResourceContext::with_completion(
+                    readiness.clone(),
+                    timer.clone(),
+                    Arc::clone(&blocking) as Arc<dyn IoDriver>,
+                    completion.handle(),
+                )
+            },
+        );
+        let dispatch_inner = Arc::new(DispatchInner {
+            state: Mutex::new(DispatchState {
+                accepting: true,
+                stopped: false,
+                mailboxes: VecDeque::with_capacity(config.notification_capacity),
+                timers: VecDeque::with_capacity(config.notification_capacity),
+                completions: VecDeque::with_capacity(config.notification_capacity),
+                metrics: FairnessMetrics::default(),
+            }),
+            changed: Condvar::new(),
+            capacity: config.notification_capacity,
+            budgets: config.fairness,
+        });
+        let worker_inner = Arc::clone(&dispatch_inner);
+        let dispatch_worker = thread::Builder::new()
+            .name("faultkeep-runtime-events".into())
+            .spawn(move || dispatch_loop(&worker_inner))
+            .map_err(RuntimeBuildError::DispatchThread)?;
+        Ok(Self {
+            accepting: Arc::new(AtomicBool::new(true)),
+            executor: Some(executor),
+            workload,
+            reactor: Some(reactor),
+            blocking,
+            completion,
+            resources,
+            dispatcher: FairDispatcher {
+                inner: dispatch_inner,
+            },
+            dispatch_worker: Some(dispatch_worker),
+            supervisors: Mutex::new(Vec::new()),
+            readiness_report: RuntimeReadiness {
+                execution,
+                backend: selected_backend,
+                backend_capabilities,
+                fallback_reason: combine_fallbacks(backend_fallback, placement_fallback),
+                worker_placement,
+            },
+            shutdown: false,
+        })
+    }
+
+    /// Returns scheduler, backend, capability, and fallback startup evidence.
+    #[must_use]
+    pub fn readiness(&self) -> &RuntimeReadiness {
+        &self.readiness_report
+    }
+
+    /// Returns the shared cancellation-safe resource facade.
+    #[must_use]
+    pub fn resources(&self) -> ResourceContext {
+        self.resources.clone()
+    }
+
+    /// Returns the bounded fair-notification endpoint.
+    #[must_use]
+    pub fn dispatcher(&self) -> FairDispatcher {
+        self.dispatcher.clone()
+    }
+
+    /// Spawns one cooperative future while runtime admission is open.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError::Closed`] during shutdown and otherwise forwards
+    /// executor admission errors.
+    pub fn spawn<F>(&self, future: F) -> Result<RuntimeJoinHandle<F::Output>, SpawnError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err(SpawnError::Closed);
+        }
+        match &self.workload {
+            WorkloadExecutor::SingleThread => self
+                .executor
+                .as_ref()
+                .ok_or(SpawnError::Closed)?
+                .spawn(future)
+                .map(RuntimeJoinHandle::SingleThread),
+            WorkloadExecutor::WorkStealing(executor) => executor
+                .as_ref()
+                .ok_or(SpawnError::Closed)?
+                .spawn(future)
+                .map(RuntimeJoinHandle::WorkStealing)
+                .map_err(map_stealing_spawn_error),
+        }
+    }
+
+    /// Runs one future to completion without exposing executor ownership.
+    ///
+    /// # Errors
+    ///
+    /// Returns a closed spawn error during shutdown and otherwise forwards
+    /// executor failures.
+    pub fn block_on<F>(&self, future: F) -> Result<F::Output, BlockOnError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err(BlockOnError::Spawn(SpawnError::Closed));
+        }
+        match &self.workload {
+            WorkloadExecutor::SingleThread => self
+                .executor
+                .as_ref()
+                .ok_or(BlockOnError::Spawn(SpawnError::Closed))?
+                .block_on(future),
+            WorkloadExecutor::WorkStealing(executor) => executor
+                .as_ref()
+                .ok_or(BlockOnError::Spawn(SpawnError::Closed))?
+                .spawn(future)
+                .map_err(map_stealing_spawn_error)
+                .map_err(BlockOnError::Spawn)?
+                .join()
+                .map_err(|_| BlockOnError::Join(JoinError::Cancelled)),
+        }
+    }
+
+    /// Starts and registers a restart-supervised actor.
+    ///
+    /// The factory should clone [`Runtime::resources`] into fresh actor state.
+    /// Dropping an incarnation's I/O future cancels its readiness registration
+    /// or detaches its blocking result, so a replacement cannot receive it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeSuperviseError::Supervision`] for invalid policy or
+    /// thread startup failure, and [`RuntimeSuperviseError::Closed`] during
+    /// runtime shutdown.
+    pub fn supervise<A, F>(
+        &self,
+        id: ActorId,
+        actor_config: AsyncActorConfig,
+        policy: RestartPolicy,
+        restart_runtime: Arc<dyn RestartRuntime>,
+        factory: F,
+    ) -> Result<RuntimeSupervisor<A::Message, A::Error>, RuntimeSuperviseError>
+    where
+        A: Actor,
+        F: ActorFactory<A>,
+    {
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err(RuntimeSuperviseError::Closed);
+        }
+        let executor = match &self.workload {
+            WorkloadExecutor::SingleThread => SupervisorExecutor::SingleThread(
+                self.executor
+                    .as_ref()
+                    .cloned()
+                    .ok_or(RuntimeSuperviseError::Closed)?,
+            ),
+            WorkloadExecutor::WorkStealing(executor) => SupervisorExecutor::WorkStealing(
+                executor
+                    .as_ref()
+                    .cloned()
+                    .ok_or(RuntimeSuperviseError::Closed)?,
+            ),
+        };
+        let supervisor = supervise_on(executor, id, actor_config, policy, restart_runtime, factory)
+            .map_err(RuntimeSuperviseError::Supervision)?;
+        let managed = Arc::new(ManagedSupervisorState {
+            inner: Mutex::new(Some(supervisor)),
+        });
+        lock(&self.supervisors).push(Arc::clone(&managed) as Arc<dyn ManagedSupervisor>);
+        Ok(RuntimeSupervisor { inner: managed })
+    }
+
+    /// Executes the documented shutdown order and waits no later than `deadline`
+    /// for cooperative driver work.
+    #[must_use]
+    pub fn shutdown(mut self, deadline: Instant) -> RuntimeShutdownReport {
+        self.shutdown_inner(deadline)
+    }
+
+    fn shutdown_inner(&mut self, deadline: Instant) -> RuntimeShutdownReport {
+        if self.shutdown {
+            return empty_shutdown_report(true);
+        }
+        self.shutdown = true;
+        let mut stages = Vec::with_capacity(7);
+
+        stages.push(ShutdownStage::RejectNewSpawns);
+        self.accepting.store(false, Ordering::Release);
+        close_dispatch_admission(&self.dispatcher.inner);
+
+        stages.push(ShutdownStage::CancelTopology);
+        let supervisors = std::mem::take(&mut *lock(&self.supervisors));
+        for supervisor in &supervisors {
+            supervisor.stop();
+        }
+
+        stages.push(ShutdownStage::DrainActorDeadlines);
+        let mut supervisors_joined = true;
+        for supervisor in &supervisors {
+            supervisors_joined &= supervisor.join_until(deadline);
+        }
+
+        stages.push(ShutdownStage::RejectNewIo);
+        self.resources.begin_shutdown();
+
+        stages.push(ShutdownStage::SettleOperations);
+        let io = self.blocking.shutdown(deadline);
+        let completion_io = self
+            .completion
+            .as_ref()
+            .map(|completion| completion.shutdown(deadline));
+
+        stages.push(ShutdownStage::StopDrivers);
+        let reactor = self.reactor.as_ref().map_or_else(
+            || crate::epoll_reactor::ReactorShutdown {
+                driver_joined: true,
+                unfinished_registrations: 0,
+            },
+            |reactor| reactor.shutdown(deadline),
+        );
+        self.reactor.take();
+        let discarded_notifications = stop_dispatcher(&self.dispatcher.inner);
+        let dispatcher_joined = self
+            .dispatch_worker
+            .take()
+            .is_none_or(|worker| worker.join().is_ok());
+
+        stages.push(ShutdownStage::JoinWorkers);
+        let workload_joined = match &mut self.workload {
+            WorkloadExecutor::SingleThread => true,
+            WorkloadExecutor::WorkStealing(executor) => executor.take().is_none_or(|executor| {
+                Arc::try_unwrap(executor).is_ok_and(|executor| executor.shutdown().is_ok())
+            }),
+        };
+        let executor_joined = workload_joined
+            && self.executor.take().is_none_or(|executor| {
+                Arc::try_unwrap(executor).is_ok_and(|executor| {
+                    executor
+                        .shutdown_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .is_ok()
+                })
+            });
+        let deadline_expired = Instant::now() > deadline
+            || io.deadline_expired
+            || completion_io
+                .is_some_and(|report| !report.driver_joined || report.unfinished_operations != 0)
+            || !supervisors_joined
+            || !reactor.driver_joined
+            || !dispatcher_joined
+            || !executor_joined;
+        RuntimeShutdownReport {
+            stages,
+            io,
+            completion_io,
+            reactor_joined: reactor.driver_joined,
+            unfinished_registrations: reactor.unfinished_registrations,
+            discarded_notifications,
+            supervisors_joined,
+            dispatcher_joined,
+            executor_joined,
+            deadline_expired,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if !self.shutdown {
+            let deadline = Instant::now()
+                .checked_add(Duration::from_secs(5))
+                .unwrap_or_else(Instant::now);
+            let _ = self.shutdown_inner(deadline);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn map_stealing_spawn_error(error: StealingSpawnError) -> SpawnError {
+    match error {
+        StealingSpawnError::Full => SpawnError::Full,
+        StealingSpawnError::Closed => SpawnError::Closed,
+        StealingSpawnError::InvalidConfig
+        | StealingSpawnError::Thread(_)
+        | StealingSpawnError::Placement(_) => SpawnError::Closed,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn empty_shutdown_report(deadline_expired: bool) -> RuntimeShutdownReport {
+    RuntimeShutdownReport {
+        stages: Vec::new(),
+        io: ShutdownReport {
+            unfinished: Vec::new(),
+            terminal_operations: 0,
+            deadline_expired,
+            workers_joined: true,
+        },
+        completion_io: None,
+        reactor_joined: true,
+        unfinished_registrations: 0,
+        discarded_notifications: 0,
+        supervisors_joined: true,
+        dispatcher_joined: true,
+        executor_joined: true,
+        deadline_expired,
+    }
+}
 
 /// Ordered runtime shutdown checkpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -713,27 +1147,6 @@ fn build_workload_executor(
         worker_placement,
         combine_fallbacks(placement_fallback, affinity_fallback),
     ))
-}
-
-/// Temporary workload-owner adapter, replaced by integrated runtime startup.
-#[cfg(target_os = "linux")]
-pub fn course_workload(
-    execution: &RuntimeExecution,
-) -> Result<
-    (
-        Option<Arc<WorkStealingExecutor>>,
-        RuntimeExecutionKind,
-        Vec<WorkerPlacementStatus>,
-        Option<String>,
-    ),
-    RuntimeBuildError,
-> {
-    let (workload, kind, placement, fallback) = build_workload_executor(execution)?;
-    let executor = match workload {
-        WorkloadExecutor::SingleThread => None,
-        WorkloadExecutor::WorkStealing(executor) => executor,
-    };
-    Ok((executor, kind, placement, fallback))
 }
 
 #[cfg(target_os = "linux")]
