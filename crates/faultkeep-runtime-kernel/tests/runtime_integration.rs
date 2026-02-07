@@ -474,3 +474,77 @@ fn shutdown_cancels_inflight_socket_operations_by_deadline() {
         ]
     );
 }
+
+#[test]
+fn runtime_drop_releases_driver_threads_and_registrations() {
+    let before = thread_count();
+    {
+        let runtime = runtime();
+        let dispatcher = runtime.dispatcher();
+        dispatcher
+            .dispatch(WorkClass::Completion, || {})
+            .expect("completion admission");
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while thread_count() > before && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(thread_count() <= before);
+}
+
+struct SlowDropActor;
+
+struct SlowDropFuture;
+
+impl Future for SlowDropFuture {
+    type Output = Result<(), TestError>;
+
+    fn poll(self: Pin<&mut Self>, _context: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+        Poll::Pending
+    }
+}
+
+impl Drop for SlowDropFuture {
+    fn drop(&mut self) {
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+impl Actor for SlowDropActor {
+    type Message = ();
+    type Error = TestError;
+    type Run = SlowDropFuture;
+
+    fn run(self, _context: ActorContext<Self::Message>) -> Self::Run {
+        SlowDropFuture
+    }
+}
+
+#[test]
+fn supervisor_drain_reports_a_missed_deadline_without_blocking_shutdown() {
+    let runtime = runtime();
+    let supervisor = runtime
+        .supervise(
+            ActorId::new(6).expect("actor id"),
+            AsyncActorConfig::new(2).expect("actor config"),
+            restart_policy(),
+            Arc::new(SystemRestartRuntime::default()),
+            || SlowDropActor,
+        )
+        .expect("slow actor starts");
+    while supervisor.current().is_none() {
+        thread::yield_now();
+    }
+    let started = Instant::now();
+    let report = runtime.shutdown(started + Duration::from_millis(20));
+    assert!(started.elapsed() < Duration::from_millis(150));
+    assert!(!report.supervisors_joined);
+    assert!(report.deadline_expired);
+    thread::sleep(Duration::from_millis(250));
+}
+
+fn thread_count() -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .expect("Linux task directory")
+        .count()
+}
