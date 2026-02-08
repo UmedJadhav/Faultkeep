@@ -1,0 +1,13 @@
+[package]
+name = "faultkeep-agent"
+description = "Validated node-agent configuration for Faultkeep"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
