@@ -1,6 +1,7 @@
 //! Versioned plugin manifests with a separate validation boundary.
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
@@ -128,6 +129,48 @@ impl RelativeExecutablePath {
     }
 }
 
+/// Validated environment value.
+#[derive(Clone, Eq, PartialEq)]
+pub enum EnvironmentValue {
+    /// Public literal text.
+    Literal(OsString),
+    /// Indirect secret resolved at process launch.
+    Secret(SecretReference),
+}
+
+impl fmt::Debug for EnvironmentValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Literal(value) => formatter.debug_tuple("Literal").field(value).finish(),
+            Self::Secret(_) => formatter.write_str("Secret(<redacted>)"),
+        }
+    }
+}
+
+/// An opaque, redacted reference to secret material.
+#[derive(Clone, Eq, PartialEq)]
+pub struct SecretReference(String);
+
+impl SecretReference {
+    /// Returns the provider reference for a resolver, but never for logging.
+    #[must_use]
+    pub fn expose_to_resolver(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretReference {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SecretReference(<redacted>)")
+    }
+}
+
+impl fmt::Display for SecretReference {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
 /// Stable category for a validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ValidationKind {
@@ -191,6 +234,33 @@ impl fmt::Display for ValidationError {
 }
 
 impl Error for ValidationError {}
+
+#[cfg(test)]
+mod secret_course_tests {
+    use super::*;
+
+    #[test]
+    fn secret_reference_is_redacted_but_available_to_resolver() {
+        let reference = SecretReference("vault://plugins/service/token".into());
+        assert_eq!(
+            reference.expose_to_resolver(),
+            "vault://plugins/service/token"
+        );
+        assert_eq!(reference.to_string(), "<redacted>");
+        assert_eq!(format!("{reference:?}"), "SecretReference(<redacted>)");
+        assert_eq!(reference.clone(), reference);
+    }
+
+    #[test]
+    fn environment_debug_distinguishes_public_literals_and_secrets() {
+        let public = EnvironmentValue::Literal(OsString::from("info"));
+        assert!(format!("{public:?}").contains("info"));
+        let secret = EnvironmentValue::Secret(SecretReference("private-provider-reference".into()));
+        assert_eq!(format!("{secret:?}"), "Secret(<redacted>)");
+        assert_eq!(secret.clone(), secret);
+        assert!(!format!("{secret:?}").contains("private-provider-reference"));
+    }
+}
 
 #[cfg(test)]
 mod executable_course_tests {
