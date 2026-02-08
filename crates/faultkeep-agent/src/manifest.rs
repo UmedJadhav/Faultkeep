@@ -2,6 +2,8 @@
 
 use std::error::Error;
 use std::fmt;
+use std::fs::{self, File};
+use std::path::{Component, Path, PathBuf};
 
 /// A validated plugin identifier.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -42,6 +44,87 @@ impl PluginId {
 impl fmt::Display for PluginId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
+    }
+}
+
+/// A relative executable path and its verified canonical target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelativeExecutablePath {
+    relative: PathBuf,
+    canonical: PathBuf,
+}
+
+impl RelativeExecutablePath {
+    fn verify(root: &Path, value: &str) -> Result<Self, ValidationError> {
+        let relative = Path::new(value);
+        if value.is_empty()
+            || relative.is_absolute()
+            || relative.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(ValidationError::new(
+                "executable",
+                ValidationKind::InvalidPath,
+            ));
+        }
+        let root = fs::canonicalize(root)
+            .map_err(|_| ValidationError::new("executable", ValidationKind::InaccessiblePath))?;
+        let canonical = fs::canonicalize(root.join(relative))
+            .map_err(|_| ValidationError::new("executable", ValidationKind::InaccessiblePath))?;
+        if !canonical.starts_with(&root) {
+            return Err(ValidationError::new(
+                "executable",
+                ValidationKind::EscapingPath,
+            ));
+        }
+        let file = File::open(&canonical)
+            .map_err(|_| ValidationError::new("executable", ValidationKind::InaccessiblePath))?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| ValidationError::new("executable", ValidationKind::InaccessiblePath))?;
+        if !metadata.is_file() {
+            return Err(ValidationError::new(
+                "executable",
+                ValidationKind::NotRegularFile,
+            ));
+        }
+        Ok(Self {
+            relative: relative.to_owned(),
+            canonical,
+        })
+    }
+
+    /// Returns the relative path supplied by the manifest.
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.relative
+    }
+
+    /// Revalidates containment and opens the executable as a regular file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the root or target changed, escapes, or is no longer
+    /// a regular file.
+    pub fn open(&self, root: &Path) -> Result<File, ValidationError> {
+        let verified = Self::verify(
+            root,
+            self.relative
+                .to_str()
+                .ok_or_else(|| ValidationError::new("executable", ValidationKind::InvalidPath))?,
+        )?;
+        if verified.canonical != self.canonical {
+            return Err(ValidationError::new(
+                "executable",
+                ValidationKind::ChangedPath,
+            ));
+        }
+        File::open(&verified.canonical)
+            .map_err(|_| ValidationError::new("executable", ValidationKind::InaccessiblePath))
     }
 }
 
@@ -108,3 +191,87 @@ impl fmt::Display for ValidationError {
 }
 
 impl Error for ValidationError {}
+
+#[cfg(test)]
+mod executable_course_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "faultkeep-course-executable-{}-{serial}",
+                std::process::id()
+            ));
+            fs::create_dir(root.clone()).unwrap();
+            fs::create_dir(root.join("bin")).unwrap();
+            fs::write(root.join("bin/first"), b"first").unwrap();
+            fs::write(root.join("bin/second"), b"second").unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn verified_relative_file_reopens_under_the_same_root() {
+        let fixture = Fixture::new();
+        let path = RelativeExecutablePath::verify(&fixture.0, "bin/first").unwrap();
+        assert_eq!(path.as_path(), Path::new("bin/first"));
+        assert!(path.open(&fixture.0).unwrap().metadata().unwrap().is_file());
+    }
+
+    #[test]
+    fn invalid_paths_and_non_files_are_rejected() {
+        let fixture = Fixture::new();
+        for value in ["", "/bin/sh", "../first", "bin/../../first"] {
+            let error = RelativeExecutablePath::verify(&fixture.0, value).unwrap_err();
+            assert_eq!(error.kind(), ValidationKind::InvalidPath);
+            assert_eq!(error.field(), "executable");
+        }
+        assert_eq!(
+            RelativeExecutablePath::verify(&fixture.0, "bin")
+                .unwrap_err()
+                .kind(),
+            ValidationKind::NotRegularFile
+        );
+        assert_eq!(
+            RelativeExecutablePath::verify(&fixture.0, "missing")
+                .unwrap_err()
+                .kind(),
+            ValidationKind::InaccessiblePath
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_and_changed_canonical_target_are_rejected() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        symlink("/bin/sh", fixture.0.join("bin/escape")).unwrap();
+        assert_eq!(
+            RelativeExecutablePath::verify(&fixture.0, "bin/escape")
+                .unwrap_err()
+                .kind(),
+            ValidationKind::EscapingPath
+        );
+        let link = fixture.0.join("bin/current");
+        symlink("first", &link).unwrap();
+        let verified = RelativeExecutablePath::verify(&fixture.0, "bin/current").unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink("second", &link).unwrap();
+        assert_eq!(
+            verified.open(&fixture.0).unwrap_err().kind(),
+            ValidationKind::ChangedPath
+        );
+    }
+}
