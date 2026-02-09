@@ -1,10 +1,258 @@
 //! Versioned plugin manifests with a separate validation boundary.
 
+use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
+
+/// Manifest shape produced by TOML or JSON decoding, before semantic validation.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawManifest {
+    /// Version of the manifest schema.
+    pub schema_version: u32,
+    /// Stable plugin identifier.
+    pub id: String,
+    /// Executable path relative to the configured plugin root.
+    pub executable: String,
+    /// Command-line arguments.
+    #[serde(default)]
+    pub arguments: Vec<String>,
+    /// Environment passed to the process.
+    #[serde(default)]
+    pub environment: BTreeMap<String, RawEnvironmentValue>,
+    /// Process integration contract.
+    pub integration: RawProcessIntegration,
+    /// Operating-system identity.
+    pub identity: RawRunIdentity,
+    /// Resource ceilings.
+    pub resources: RawResourceLimits,
+    /// Liveness policy.
+    pub health: RawHealthPolicy,
+    /// Agent IPC policy.
+    pub ipc: RawIpcPolicy,
+    /// Restart policy.
+    pub restart: RawRestartPolicy,
+}
+
+impl fmt::Debug for RawManifest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RawManifest")
+            .field("schema_version", &self.schema_version)
+            .field("id", &self.id)
+            .field("executable", &self.executable)
+            .field("arguments", &self.arguments)
+            .field("environment", &self.environment)
+            .field("integration", &self.integration)
+            .field("identity", &self.identity)
+            .field("resources", &self.resources)
+            .field("health", &self.health)
+            .field("ipc", &self.ipc)
+            .field("restart", &self.restart)
+            .finish()
+    }
+}
+
+/// An environment value that is either public text or an indirect secret reference.
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+pub enum RawEnvironmentValue {
+    /// A non-secret literal value.
+    Literal(String),
+    /// A secret obtained at launch time.
+    Secret {
+        /// Provider-specific reference, never secret material itself.
+        secret_ref: String,
+    },
+}
+
+impl fmt::Debug for RawEnvironmentValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Literal(value) => formatter.debug_tuple("Literal").field(value).finish(),
+            Self::Secret { .. } => formatter.write_str("Secret(<redacted>)"),
+        }
+    }
+}
+
+/// Raw process integration selection.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RawProcessIntegration {
+    /// Run as an ordinary child process.
+    ExecOnly,
+    /// Use the authenticated SDK protocol.
+    FaultkeepSdk {
+        /// Required protocol major version.
+        protocol_major: u16,
+        /// Oldest accepted protocol minor version.
+        minimum_minor: u16,
+    },
+}
+
+/// Raw operating-system identity configuration.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawRunIdentity {
+    /// User ID used by the child process.
+    pub uid: u32,
+    /// Primary group ID used by the child process.
+    pub gid: u32,
+    /// Additional group IDs used by the child process.
+    #[serde(default)]
+    pub supplementary_groups: Vec<u32>,
+    /// Explicit opt-in required for any root identity component.
+    #[serde(default)]
+    pub allow_root: bool,
+}
+
+/// Raw resource ceiling configuration.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawResourceLimits {
+    /// Memory ceiling in mebibytes.
+    pub memory_mib: u64,
+    /// Process/thread ceiling.
+    pub tasks: u32,
+    /// CPU quota in microseconds per period.
+    pub cpu_quota_micros: u64,
+    /// CPU period in microseconds.
+    pub cpu_period_micros: u64,
+}
+
+/// Raw health policy.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RawHealthPolicy {
+    /// Child process existence is the health signal.
+    Process {
+        /// Maximum time allowed for the process check.
+        timeout_ms: u64,
+    },
+    /// HTTP endpoint health signal.
+    Http {
+        /// HTTP or HTTPS endpoint.
+        url: String,
+        /// Time between checks.
+        interval_ms: u64,
+        /// Maximum time allowed for one check.
+        timeout_ms: u64,
+    },
+    /// TCP connection health signal.
+    Tcp {
+        /// Socket address used by the check.
+        address: String,
+        /// Time between checks.
+        interval_ms: u64,
+        /// Maximum time allowed for one check.
+        timeout_ms: u64,
+    },
+    /// External command health signal.
+    Exec {
+        /// Command invoked by the health checker.
+        command: String,
+        /// Time between checks.
+        interval_ms: u64,
+        /// Maximum time allowed for one check.
+        timeout_ms: u64,
+    },
+    /// Health is reported through the authenticated SDK channel.
+    Sdk {
+        /// Maximum time without an SDK health report.
+        timeout_ms: u64,
+    },
+}
+
+/// Raw IPC policy.
+#[derive(Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RawIpcPolicy {
+    /// Do not expose the agent protocol.
+    Disabled,
+    /// Expose an authenticated Unix-domain socket.
+    AuthenticatedUds {
+        /// Socket name relative to the runtime directory.
+        socket: String,
+        /// Indirect authentication secret.
+        auth_secret_ref: String,
+    },
+}
+
+impl fmt::Debug for RawIpcPolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => formatter.write_str("Disabled"),
+            Self::AuthenticatedUds { socket, .. } => formatter
+                .debug_struct("AuthenticatedUds")
+                .field("socket", socket)
+                .field("auth_secret_ref", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+/// Raw restart policy.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawRestartPolicy {
+    /// Attempts allowed during one rolling window.
+    pub max_attempts: u32,
+    /// Rolling window length.
+    pub window_ms: u64,
+    /// Initial restart delay.
+    pub initial_backoff_ms: u64,
+    /// Maximum restart delay.
+    pub maximum_backoff_ms: u64,
+}
+
+/// The source format of a manifest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManifestFormat {
+    /// TOML text.
+    Toml,
+    /// JSON text.
+    Json,
+}
+
+/// A deliberately redacted parsing failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParseError {
+    format: ManifestFormat,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "invalid {:?} manifest", self.format)
+    }
+}
+
+impl Error for ParseError {}
+
+impl ParseError {
+    /// Returns the source format whose decoding failed.
+    #[must_use]
+    pub const fn format(&self) -> ManifestFormat {
+        self.format
+    }
+}
+
+/// Parses TOML without performing semantic validation.
+pub fn parse_toml(input: &str) -> Result<RawManifest, ParseError> {
+    toml::from_str(input).map_err(|_| ParseError {
+        format: ManifestFormat::Toml,
+    })
+}
+
+/// Parses JSON without performing semantic validation.
+pub fn parse_json(input: &str) -> Result<RawManifest, ParseError> {
+    serde_json::from_str(input).map_err(|_| ParseError {
+        format: ManifestFormat::Json,
+    })
+}
 
 /// A validated plugin identifier.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
