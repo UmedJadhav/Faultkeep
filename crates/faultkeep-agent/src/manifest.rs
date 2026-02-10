@@ -1,12 +1,17 @@
 //! Versioned plugin manifests with a separate validation boundary.
 
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
+
+/// The only schema version understood by this build.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+/// Maximum number of supplementary groups.
+pub const MAX_SUPPLEMENTARY_GROUPS: usize = 32;
 
 /// Manifest shape produced by TOML or JSON decoding, before semantic validation.
 #[derive(Clone, Deserialize)]
@@ -252,6 +257,86 @@ pub fn parse_json(input: &str) -> Result<RawManifest, ParseError> {
     serde_json::from_str(input).map_err(|_| ParseError {
         format: ManifestFormat::Json,
     })
+}
+
+/// A validated plugin manifest.
+///
+/// Course stage: identity and executable validation precede launch policies.
+#[derive(Debug)]
+pub struct ValidatedManifest {
+    /// Stable plugin identifier.
+    pub id: PluginId,
+    /// Executable path proven to reside below its configured root.
+    pub executable: RelativeExecutablePath,
+    /// Operating-system identity.
+    pub identity: RunIdentity,
+}
+
+impl ValidatedManifest {
+    /// Validates this course stage's schema, identifier, path, and identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a field-addressed error for unsupported schemas, invalid values,
+    /// or an executable that cannot be opened beneath the configured root.
+    pub fn validate(raw: RawManifest, root: &Path) -> Result<Self, ValidationError> {
+        if raw.schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(ValidationError::new(
+                "schema_version",
+                ValidationKind::UnsupportedSchema,
+            ));
+        }
+        let id = PluginId::new(&raw.id)?;
+        let executable = RelativeExecutablePath::verify(root, &raw.executable)?;
+        let identity = RunIdentity::validate(raw.identity)?;
+        Ok(Self {
+            id,
+            executable,
+            identity,
+        })
+    }
+}
+
+/// Validated operating-system identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunIdentity {
+    /// User ID.
+    pub uid: u32,
+    /// Primary group ID.
+    pub gid: u32,
+    /// Unique supplementary groups, excluding the primary group.
+    pub supplementary_groups: Vec<u32>,
+}
+
+impl RunIdentity {
+    fn validate(raw: RawRunIdentity) -> Result<Self, ValidationError> {
+        if (raw.uid == 0 || raw.gid == 0 || raw.supplementary_groups.contains(&0))
+            && !raw.allow_root
+        {
+            return Err(ValidationError::new(
+                "identity.allow_root",
+                ValidationKind::CrossField,
+            ));
+        }
+        if raw.supplementary_groups.len() > MAX_SUPPLEMENTARY_GROUPS {
+            return Err(ValidationError::new(
+                "identity.supplementary_groups",
+                ValidationKind::TooManyItems,
+            ));
+        }
+        let unique: BTreeSet<_> = raw.supplementary_groups.iter().copied().collect();
+        if unique.len() != raw.supplementary_groups.len() || unique.contains(&raw.gid) {
+            return Err(ValidationError::new(
+                "identity.supplementary_groups",
+                ValidationKind::InvalidValue,
+            ));
+        }
+        Ok(Self {
+            uid: raw.uid,
+            gid: raw.gid,
+            supplementary_groups: raw.supplementary_groups,
+        })
+    }
 }
 
 /// A validated plugin identifier.
@@ -546,6 +631,86 @@ mod executable_course_tests {
         let path = RelativeExecutablePath::verify(&fixture.0, "bin/first").unwrap();
         assert_eq!(path.as_path(), Path::new("bin/first"));
         assert!(path.open(&fixture.0).unwrap().metadata().unwrap().is_file());
+    }
+
+    fn raw_with_identity(identity: RawRunIdentity) -> RawManifest {
+        let mut raw = parse_json(
+            r#"{
+                "schema_version": 1, "id": "worker", "executable": "bin/first",
+                "integration": {"kind": "exec_only"},
+                "identity": {"uid": 1000, "gid": 1000},
+                "resources": {"memory_mib": 64, "tasks": 8,
+                    "cpu_quota_micros": 1000, "cpu_period_micros": 10000},
+                "health": {"kind": "process", "timeout_ms": 500},
+                "ipc": {"kind": "disabled"},
+                "restart": {"max_attempts": 0, "window_ms": 1000,
+                    "initial_backoff_ms": 0, "maximum_backoff_ms": 0}
+            }"#,
+        )
+        .unwrap();
+        raw.identity = identity;
+        raw
+    }
+
+    fn identity() -> RawRunIdentity {
+        RawRunIdentity {
+            uid: 1000,
+            gid: 1000,
+            supplementary_groups: vec![1001, 1002],
+            allow_root: false,
+        }
+    }
+
+    #[test]
+    fn public_validation_checks_schema_path_and_identity() {
+        let fixture = Fixture::new();
+        let validated =
+            ValidatedManifest::validate(raw_with_identity(identity()), &fixture.0).unwrap();
+        assert_eq!(validated.id.as_str(), "worker");
+        assert_eq!(validated.identity.supplementary_groups, [1001, 1002]);
+        assert!(validated.executable.open(&fixture.0).is_ok());
+        let mut raw = raw_with_identity(identity());
+        raw.schema_version = 2;
+        raw.executable = "missing".into();
+        let error = ValidatedManifest::validate(raw, &fixture.0).unwrap_err();
+        assert_eq!(error.field(), "schema_version");
+        assert_eq!(error.kind(), ValidationKind::UnsupportedSchema);
+    }
+
+    #[test]
+    fn root_identity_components_require_explicit_opt_in() {
+        for component in 0..3 {
+            let mut raw = identity();
+            match component {
+                0 => raw.uid = 0,
+                1 => raw.gid = 0,
+                _ => raw.supplementary_groups = vec![0],
+            }
+            let error = RunIdentity::validate(raw.clone()).unwrap_err();
+            assert_eq!(error.field(), "identity.allow_root");
+            assert_eq!(error.kind(), ValidationKind::CrossField);
+            raw.allow_root = true;
+            assert!(RunIdentity::validate(raw).is_ok());
+        }
+    }
+
+    #[test]
+    fn supplementary_groups_are_bounded_unique_and_exclude_primary() {
+        let mut raw = identity();
+        raw.supplementary_groups = (1..=32).collect();
+        assert!(RunIdentity::validate(raw.clone()).is_ok());
+        raw.supplementary_groups.push(33);
+        assert_eq!(
+            RunIdentity::validate(raw).unwrap_err().kind(),
+            ValidationKind::TooManyItems
+        );
+        for groups in [vec![1001, 1001], vec![1000]] {
+            let mut raw = identity();
+            raw.supplementary_groups = groups;
+            let error = RunIdentity::validate(raw).unwrap_err();
+            assert_eq!(error.field(), "identity.supplementary_groups");
+            assert_eq!(error.kind(), ValidationKind::InvalidValue);
+        }
     }
 
     #[test]
