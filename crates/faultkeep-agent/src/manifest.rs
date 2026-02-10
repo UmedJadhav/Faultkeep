@@ -7,11 +7,18 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 /// The only schema version understood by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 /// Maximum number of supplementary groups.
 pub const MAX_SUPPLEMENTARY_GROUPS: usize = 32;
+/// Maximum memory limit accepted by a manifest.
+pub const MAX_MEMORY_BYTES: u64 = 1 << 50;
+/// Maximum task limit accepted by a manifest.
+pub const MAX_TASKS: u32 = 1_048_576;
+/// Maximum CPU period accepted by a manifest.
+pub const MAX_CPU_PERIOD: Duration = Duration::from_secs(1);
 
 /// Manifest shape produced by TOML or JSON decoding, before semantic validation.
 #[derive(Clone, Deserialize)]
@@ -261,7 +268,7 @@ pub fn parse_json(input: &str) -> Result<RawManifest, ParseError> {
 
 /// A validated plugin manifest.
 ///
-/// Course stage: identity and executable validation precede launch policies.
+/// Course stage: identity and resource validation precede launch policies.
 #[derive(Debug)]
 pub struct ValidatedManifest {
     /// Stable plugin identifier.
@@ -270,10 +277,12 @@ pub struct ValidatedManifest {
     pub executable: RelativeExecutablePath,
     /// Operating-system identity.
     pub identity: RunIdentity,
+    /// Resource ceilings.
+    pub resources: ResourceLimits,
 }
 
 impl ValidatedManifest {
-    /// Validates this course stage's schema, identifier, path, and identity.
+    /// Validates this stage's schema, identifier, path, identity, and resources.
     ///
     /// # Errors
     ///
@@ -289,10 +298,12 @@ impl ValidatedManifest {
         let id = PluginId::new(&raw.id)?;
         let executable = RelativeExecutablePath::verify(root, &raw.executable)?;
         let identity = RunIdentity::validate(raw.identity)?;
+        let resources = ResourceLimits::validate(raw.resources)?;
         Ok(Self {
             id,
             executable,
             identity,
+            resources,
         })
     }
 }
@@ -335,6 +346,53 @@ impl RunIdentity {
             uid: raw.uid,
             gid: raw.gid,
             supplementary_groups: raw.supplementary_groups,
+        })
+    }
+}
+
+/// Validated resource ceilings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceLimits {
+    /// Memory ceiling in bytes.
+    pub memory_bytes: u64,
+    /// Process/thread ceiling.
+    pub tasks: u32,
+    /// CPU quota per period.
+    pub cpu_quota: Duration,
+    /// CPU accounting period.
+    pub cpu_period: Duration,
+}
+
+impl ResourceLimits {
+    fn validate(raw: RawResourceLimits) -> Result<Self, ValidationError> {
+        let memory_bytes = raw
+            .memory_mib
+            .checked_mul(1024 * 1024)
+            .filter(|value| (1..=MAX_MEMORY_BYTES).contains(value))
+            .ok_or_else(|| {
+                ValidationError::new("resources.memory_mib", ValidationKind::OutOfRange)
+            })?;
+        if !(1..=MAX_TASKS).contains(&raw.tasks) {
+            return Err(ValidationError::new(
+                "resources.tasks",
+                ValidationKind::OutOfRange,
+            ));
+        }
+        if raw.cpu_quota_micros == 0
+            || raw.cpu_period_micros == 0
+            || raw.cpu_period_micros > MAX_CPU_PERIOD.as_micros() as u64
+            || raw.cpu_quota_micros > raw.cpu_period_micros
+        {
+            return Err(ValidationError::new(
+                "resources.cpu_quota_micros",
+                ValidationKind::OutOfRange,
+            ));
+        }
+        Ok(Self {
+            memory_bytes,
+            tasks: raw.tasks,
+            cpu_quota: Duration::from_micros(raw.cpu_quota_micros),
+            cpu_period: Duration::from_micros(raw.cpu_period_micros),
         })
     }
 }
@@ -711,6 +769,65 @@ mod executable_course_tests {
             assert_eq!(error.field(), "identity.supplementary_groups");
             assert_eq!(error.kind(), ValidationKind::InvalidValue);
         }
+    }
+
+    fn resources() -> RawResourceLimits {
+        RawResourceLimits {
+            memory_mib: 64,
+            tasks: 8,
+            cpu_quota_micros: 1000,
+            cpu_period_micros: 10000,
+        }
+    }
+
+    #[test]
+    fn resource_units_and_inclusive_limits_are_preserved() {
+        let validated = ResourceLimits::validate(resources()).unwrap();
+        assert_eq!(validated.memory_bytes, 64 * 1024 * 1024);
+        assert_eq!(validated.cpu_quota, Duration::from_micros(1000));
+        assert_eq!(validated.cpu_period, Duration::from_micros(10000));
+        let mut raw = resources();
+        raw.memory_mib = MAX_MEMORY_BYTES / (1024 * 1024);
+        raw.tasks = MAX_TASKS;
+        raw.cpu_period_micros = 1_000_000;
+        raw.cpu_quota_micros = raw.cpu_period_micros;
+        assert!(ResourceLimits::validate(raw).is_ok());
+    }
+
+    #[test]
+    fn zero_overflow_and_excessive_resource_limits_are_rejected() {
+        for memory_mib in [0, MAX_MEMORY_BYTES / (1024 * 1024) + 1, u64::MAX] {
+            let mut raw = resources();
+            raw.memory_mib = memory_mib;
+            let error = ResourceLimits::validate(raw).unwrap_err();
+            assert_eq!(error.field(), "resources.memory_mib");
+            assert_eq!(error.kind(), ValidationKind::OutOfRange);
+        }
+        for tasks in [0, MAX_TASKS + 1] {
+            let mut raw = resources();
+            raw.tasks = tasks;
+            assert_eq!(
+                ResourceLimits::validate(raw).unwrap_err().field(),
+                "resources.tasks"
+            );
+        }
+        for (quota, period) in [(0, 1000), (1000, 0), (1001, 1000), (1, 1_000_001)] {
+            let mut raw = resources();
+            raw.cpu_quota_micros = quota;
+            raw.cpu_period_micros = period;
+            let error = ResourceLimits::validate(raw).unwrap_err();
+            assert_eq!(error.field(), "resources.cpu_quota_micros");
+            assert_eq!(error.kind(), ValidationKind::OutOfRange);
+        }
+        let fixture = Fixture::new();
+        let mut raw = raw_with_identity(identity());
+        raw.resources.memory_mib = u64::MAX;
+        assert_eq!(
+            ValidatedManifest::validate(raw, &fixture.0)
+                .unwrap_err()
+                .field(),
+            "resources.memory_mib"
+        );
     }
 
     #[test]
