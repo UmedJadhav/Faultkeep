@@ -268,7 +268,7 @@ pub fn parse_json(input: &str) -> Result<RawManifest, ParseError> {
 
 /// A validated plugin manifest.
 ///
-/// Course stage: identity and resource validation precede launch policies.
+/// Course stage: identity, resources, and health precede launch contracts.
 #[derive(Debug)]
 pub struct ValidatedManifest {
     /// Stable plugin identifier.
@@ -279,10 +279,12 @@ pub struct ValidatedManifest {
     pub identity: RunIdentity,
     /// Resource ceilings.
     pub resources: ResourceLimits,
+    /// Liveness policy.
+    pub health: HealthPolicy,
 }
 
 impl ValidatedManifest {
-    /// Validates this stage's schema, identifier, path, identity, and resources.
+    /// Validates this stage's schema, path, identity, resources, and health.
     ///
     /// # Errors
     ///
@@ -299,11 +301,13 @@ impl ValidatedManifest {
         let executable = RelativeExecutablePath::verify(root, &raw.executable)?;
         let identity = RunIdentity::validate(raw.identity)?;
         let resources = ResourceLimits::validate(raw.resources)?;
+        let health = HealthPolicy::validate(raw.health)?;
         Ok(Self {
             id,
             executable,
             identity,
             resources,
+            health,
         })
     }
 }
@@ -394,6 +398,136 @@ impl ResourceLimits {
             cpu_quota: Duration::from_micros(raw.cpu_quota_micros),
             cpu_period: Duration::from_micros(raw.cpu_period_micros),
         })
+    }
+}
+
+/// Validated health policy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HealthPolicy {
+    /// Child process existence.
+    Process {
+        /// Maximum check duration.
+        timeout: Duration,
+    },
+    /// HTTP endpoint.
+    Http {
+        /// HTTP or HTTPS endpoint.
+        url: String,
+        /// Time between checks.
+        interval: Duration,
+        /// Maximum check duration.
+        timeout: Duration,
+    },
+    /// TCP endpoint.
+    Tcp {
+        /// Socket address used by the check.
+        address: String,
+        /// Time between checks.
+        interval: Duration,
+        /// Maximum check duration.
+        timeout: Duration,
+    },
+    /// External command.
+    Exec {
+        /// Command invoked by the health checker.
+        command: String,
+        /// Time between checks.
+        interval: Duration,
+        /// Maximum check duration.
+        timeout: Duration,
+    },
+    /// SDK health operation.
+    Sdk {
+        /// Maximum time without an SDK report.
+        timeout: Duration,
+    },
+}
+
+impl HealthPolicy {
+    fn validate(raw: RawHealthPolicy) -> Result<Self, ValidationError> {
+        const MAX: u64 = 3_600_000;
+        fn duration(field: &'static str, value: u64) -> Result<Duration, ValidationError> {
+            if !(1..=MAX).contains(&value) {
+                return Err(ValidationError::new(field, ValidationKind::OutOfRange));
+            }
+            Ok(Duration::from_millis(value))
+        }
+        fn checked_pair(
+            interval_ms: u64,
+            timeout_ms: u64,
+        ) -> Result<(Duration, Duration), ValidationError> {
+            let interval = duration("health.interval_ms", interval_ms)?;
+            let timeout = duration("health.timeout_ms", timeout_ms)?;
+            if timeout > interval {
+                return Err(ValidationError::new(
+                    "health.timeout_ms",
+                    ValidationKind::CrossField,
+                ));
+            }
+            Ok((interval, timeout))
+        }
+        match raw {
+            RawHealthPolicy::Process { timeout_ms } => Ok(Self::Process {
+                timeout: duration("health.timeout_ms", timeout_ms)?,
+            }),
+            RawHealthPolicy::Http {
+                url,
+                interval_ms,
+                timeout_ms,
+            } => {
+                let (interval, timeout) = checked_pair(interval_ms, timeout_ms)?;
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err(ValidationError::new(
+                        "health.url",
+                        ValidationKind::InvalidValue,
+                    ));
+                }
+                Ok(Self::Http {
+                    url,
+                    interval,
+                    timeout,
+                })
+            }
+            RawHealthPolicy::Tcp {
+                address,
+                interval_ms,
+                timeout_ms,
+            } => {
+                let (interval, timeout) = checked_pair(interval_ms, timeout_ms)?;
+                if address.is_empty() {
+                    return Err(ValidationError::new(
+                        "health.address",
+                        ValidationKind::InvalidValue,
+                    ));
+                }
+                Ok(Self::Tcp {
+                    address,
+                    interval,
+                    timeout,
+                })
+            }
+            RawHealthPolicy::Exec {
+                command,
+                interval_ms,
+                timeout_ms,
+            } => {
+                let (interval, timeout) = checked_pair(interval_ms, timeout_ms)?;
+                if command.is_empty() {
+                    return Err(ValidationError::new(
+                        "health.command",
+                        ValidationKind::InvalidValue,
+                    ));
+                }
+                Ok(Self::Exec {
+                    command,
+                    interval,
+                    timeout,
+                })
+            }
+            RawHealthPolicy::Sdk { timeout_ms } => Ok(Self::Sdk {
+                timeout: duration("health.timeout_ms", timeout_ms)?,
+            }),
+        }
     }
 }
 
@@ -792,6 +926,102 @@ mod executable_course_tests {
         raw.cpu_period_micros = 1_000_000;
         raw.cpu_quota_micros = raw.cpu_period_micros;
         assert!(ResourceLimits::validate(raw).is_ok());
+    }
+
+    #[test]
+    fn health_variants_convert_durations_without_running_checks() {
+        let policies = [
+            RawHealthPolicy::Process { timeout_ms: 1 },
+            RawHealthPolicy::Sdk {
+                timeout_ms: 3_600_000,
+            },
+            RawHealthPolicy::Http {
+                url: "https://example.invalid/health".into(),
+                interval_ms: 500,
+                timeout_ms: 500,
+            },
+            RawHealthPolicy::Tcp {
+                address: "not-a-parsed-socket-address".into(),
+                interval_ms: 500,
+                timeout_ms: 100,
+            },
+            RawHealthPolicy::Exec {
+                command: "synthetic-command".into(),
+                interval_ms: 500,
+                timeout_ms: 100,
+            },
+        ];
+        for raw in policies {
+            assert!(HealthPolicy::validate(raw).is_ok());
+        }
+        assert_eq!(
+            HealthPolicy::validate(RawHealthPolicy::Process { timeout_ms: 500 }).unwrap(),
+            HealthPolicy::Process {
+                timeout: Duration::from_millis(500)
+            }
+        );
+    }
+
+    #[test]
+    fn health_duration_and_cross_field_boundaries_are_rejected() {
+        for timeout_ms in [0, 3_600_001] {
+            let error = HealthPolicy::validate(RawHealthPolicy::Sdk { timeout_ms }).unwrap_err();
+            assert_eq!(error.field(), "health.timeout_ms");
+            assert_eq!(error.kind(), ValidationKind::OutOfRange);
+        }
+        for (interval_ms, timeout_ms, field, kind) in [
+            (0, 1, "health.interval_ms", ValidationKind::OutOfRange),
+            (1, 0, "health.timeout_ms", ValidationKind::OutOfRange),
+            (1, 2, "health.timeout_ms", ValidationKind::CrossField),
+        ] {
+            let error = HealthPolicy::validate(RawHealthPolicy::Http {
+                url: "http://example.invalid".into(),
+                interval_ms,
+                timeout_ms,
+            })
+            .unwrap_err();
+            assert_eq!(error.field(), field);
+            assert_eq!(error.kind(), kind);
+        }
+        for (raw, field) in [
+            (
+                RawHealthPolicy::Http {
+                    url: "ftp://example.invalid".into(),
+                    interval_ms: 100,
+                    timeout_ms: 50,
+                },
+                "health.url",
+            ),
+            (
+                RawHealthPolicy::Tcp {
+                    address: String::new(),
+                    interval_ms: 100,
+                    timeout_ms: 50,
+                },
+                "health.address",
+            ),
+            (
+                RawHealthPolicy::Exec {
+                    command: String::new(),
+                    interval_ms: 100,
+                    timeout_ms: 50,
+                },
+                "health.command",
+            ),
+        ] {
+            let error = HealthPolicy::validate(raw).unwrap_err();
+            assert_eq!(error.field(), field);
+            assert_eq!(error.kind(), ValidationKind::InvalidValue);
+        }
+        let fixture = Fixture::new();
+        let mut raw = raw_with_identity(identity());
+        raw.health = RawHealthPolicy::Process { timeout_ms: 0 };
+        assert_eq!(
+            ValidatedManifest::validate(raw, &fixture.0)
+                .unwrap_err()
+                .field(),
+            "health.timeout_ms"
+        );
     }
 
     #[test]
