@@ -268,7 +268,7 @@ pub fn parse_json(input: &str) -> Result<RawManifest, ParseError> {
 
 /// A validated plugin manifest.
 ///
-/// Course stage: identity, resources, and health precede launch contracts.
+/// Course stage: arguments, environment, and restart validation follow.
 #[derive(Debug)]
 pub struct ValidatedManifest {
     /// Stable plugin identifier.
@@ -281,10 +281,14 @@ pub struct ValidatedManifest {
     pub resources: ResourceLimits,
     /// Liveness policy.
     pub health: HealthPolicy,
+    /// Process integration contract.
+    pub integration: ProcessIntegration,
+    /// Agent IPC policy.
+    pub ipc: IpcPolicy,
 }
 
 impl ValidatedManifest {
-    /// Validates this stage's schema, path, identity, resources, and health.
+    /// Validates this stage's fields and health/IPC integration contract.
     ///
     /// # Errors
     ///
@@ -301,13 +305,18 @@ impl ValidatedManifest {
         let executable = RelativeExecutablePath::verify(root, &raw.executable)?;
         let identity = RunIdentity::validate(raw.identity)?;
         let resources = ResourceLimits::validate(raw.resources)?;
+        let integration = ProcessIntegration::from(raw.integration);
         let health = HealthPolicy::validate(raw.health)?;
+        let ipc = IpcPolicy::validate(raw.ipc)?;
+        validate_integration_contract(&integration, &health, &ipc)?;
         Ok(Self {
             id,
             executable,
             identity,
             resources,
             health,
+            integration,
+            ipc,
         })
     }
 }
@@ -529,6 +538,126 @@ impl HealthPolicy {
             }),
         }
     }
+}
+
+/// Validated process integration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProcessIntegration {
+    /// Ordinary process integration without agent protocol access.
+    ExecOnly,
+    /// Authenticated SDK integration.
+    FaultkeepSdk {
+        /// Required protocol range.
+        protocol: ProtocolRequirement,
+    },
+}
+
+impl From<RawProcessIntegration> for ProcessIntegration {
+    fn from(raw: RawProcessIntegration) -> Self {
+        match raw {
+            RawProcessIntegration::ExecOnly => Self::ExecOnly,
+            RawProcessIntegration::FaultkeepSdk {
+                protocol_major,
+                minimum_minor,
+            } => Self::FaultkeepSdk {
+                protocol: ProtocolRequirement {
+                    major: protocol_major,
+                    minimum_minor,
+                },
+            },
+        }
+    }
+}
+
+/// Required SDK protocol range.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProtocolRequirement {
+    /// Required major version.
+    pub major: u16,
+    /// Minimum minor version.
+    pub minimum_minor: u16,
+}
+
+/// Validated IPC policy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IpcPolicy {
+    /// IPC disabled.
+    Disabled,
+    /// Authenticated Unix-domain socket.
+    AuthenticatedUds {
+        /// Single-component socket name.
+        socket: OsString,
+        /// Indirect authentication secret.
+        auth_secret: SecretReference,
+    },
+}
+
+impl IpcPolicy {
+    fn validate(raw: RawIpcPolicy) -> Result<Self, ValidationError> {
+        match raw {
+            RawIpcPolicy::Disabled => Ok(Self::Disabled),
+            RawIpcPolicy::AuthenticatedUds {
+                socket,
+                auth_secret_ref,
+            } => {
+                let path = Path::new(&socket);
+                if socket.is_empty() || path.components().count() != 1 || socket.len() > 100 {
+                    return Err(ValidationError::new(
+                        "ipc.socket",
+                        ValidationKind::InvalidPath,
+                    ));
+                }
+                let auth_secret = validate_secret("ipc.auth_secret_ref", auth_secret_ref)?;
+                Ok(Self::AuthenticatedUds {
+                    socket: socket.into(),
+                    auth_secret,
+                })
+            }
+        }
+    }
+}
+
+fn validate_secret(field: &'static str, value: String) -> Result<SecretReference, ValidationError> {
+    if value.is_empty()
+        || value.len() > 512
+        || value.as_bytes().contains(&0)
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err(ValidationError::new(field, ValidationKind::InvalidValue));
+    }
+    Ok(SecretReference(value))
+}
+
+fn validate_integration_contract(
+    integration: &ProcessIntegration,
+    health: &HealthPolicy,
+    ipc: &IpcPolicy,
+) -> Result<(), ValidationError> {
+    match integration {
+        ProcessIntegration::ExecOnly => {
+            if matches!(health, HealthPolicy::Sdk { .. }) {
+                return Err(ValidationError::new(
+                    "health.kind",
+                    ValidationKind::CrossField,
+                ));
+            }
+            if !matches!(ipc, IpcPolicy::Disabled) {
+                return Err(ValidationError::new("ipc.kind", ValidationKind::CrossField));
+            }
+        }
+        ProcessIntegration::FaultkeepSdk { protocol } => {
+            if protocol.major == 0 {
+                return Err(ValidationError::new(
+                    "integration.protocol_major",
+                    ValidationKind::OutOfRange,
+                ));
+            }
+            if !matches!(ipc, IpcPolicy::AuthenticatedUds { .. }) {
+                return Err(ValidationError::new("ipc.kind", ValidationKind::CrossField));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A validated plugin identifier.
@@ -960,6 +1089,120 @@ mod executable_course_tests {
                 timeout: Duration::from_millis(500)
             }
         );
+    }
+
+    fn authenticated_ipc(socket: &str, secret: &str) -> RawIpcPolicy {
+        RawIpcPolicy::AuthenticatedUds {
+            socket: socket.into(),
+            auth_secret_ref: secret.into(),
+        }
+    }
+
+    #[test]
+    fn ipc_checks_component_count_length_and_reference_grammar() {
+        let policy =
+            IpcPolicy::validate(authenticated_ipc("agent.sock", "synthetic/provider/ref")).unwrap();
+        assert!(matches!(policy, IpcPolicy::AuthenticatedUds { .. }));
+        assert!(!format!("{policy:?}").contains("synthetic/provider/ref"));
+        assert!(IpcPolicy::validate(authenticated_ipc(&"a".repeat(100), &"s".repeat(512))).is_ok());
+        for socket in [String::new(), "nested/agent.sock".into(), "a".repeat(101)] {
+            let error =
+                IpcPolicy::validate(authenticated_ipc(&socket, "synthetic/ref")).unwrap_err();
+            assert_eq!(error.field(), "ipc.socket");
+            assert_eq!(error.kind(), ValidationKind::InvalidPath);
+        }
+        for secret in [
+            String::new(),
+            "s".repeat(513),
+            "with space".into(),
+            "with\0nul".into(),
+            "with\tseparator".into(),
+            "with\u{a0}space".into(),
+        ] {
+            let error = IpcPolicy::validate(authenticated_ipc("agent.sock", &secret)).unwrap_err();
+            assert_eq!(error.field(), "ipc.auth_secret_ref");
+            assert_eq!(error.kind(), ValidationKind::InvalidValue);
+            assert!(!error.to_string().contains(&secret) || secret.is_empty());
+        }
+    }
+
+    #[test]
+    fn integration_requires_compatible_health_and_authenticated_ipc() {
+        let process = HealthPolicy::Process {
+            timeout: Duration::from_millis(100),
+        };
+        let sdk_health = HealthPolicy::Sdk {
+            timeout: Duration::from_millis(100),
+        };
+        let authenticated =
+            IpcPolicy::validate(authenticated_ipc("agent.sock", "synthetic/ref")).unwrap();
+        let sdk = ProcessIntegration::from(RawProcessIntegration::FaultkeepSdk {
+            protocol_major: 1,
+            minimum_minor: 7,
+        });
+        assert!(
+            validate_integration_contract(
+                &ProcessIntegration::ExecOnly,
+                &process,
+                &IpcPolicy::Disabled
+            )
+            .is_ok()
+        );
+        assert!(validate_integration_contract(&sdk, &process, &authenticated).is_ok());
+        assert!(validate_integration_contract(&sdk, &sdk_health, &authenticated).is_ok());
+        for (integration, health, ipc, field, kind) in [
+            (
+                ProcessIntegration::ExecOnly,
+                sdk_health,
+                IpcPolicy::Disabled,
+                "health.kind",
+                ValidationKind::CrossField,
+            ),
+            (
+                ProcessIntegration::ExecOnly,
+                process.clone(),
+                authenticated.clone(),
+                "ipc.kind",
+                ValidationKind::CrossField,
+            ),
+            (
+                sdk.clone(),
+                process.clone(),
+                IpcPolicy::Disabled,
+                "ipc.kind",
+                ValidationKind::CrossField,
+            ),
+            (
+                ProcessIntegration::FaultkeepSdk {
+                    protocol: ProtocolRequirement {
+                        major: 0,
+                        minimum_minor: 7,
+                    },
+                },
+                process,
+                authenticated,
+                "integration.protocol_major",
+                ValidationKind::OutOfRange,
+            ),
+        ] {
+            let error = validate_integration_contract(&integration, &health, &ipc).unwrap_err();
+            assert_eq!(error.field(), field);
+            assert_eq!(error.kind(), kind);
+        }
+        let fixture = Fixture::new();
+        let mut raw = raw_with_identity(identity());
+        raw.integration = RawProcessIntegration::FaultkeepSdk {
+            protocol_major: 1,
+            minimum_minor: 7,
+        };
+        assert_eq!(
+            ValidatedManifest::validate(raw.clone(), &fixture.0)
+                .unwrap_err()
+                .field(),
+            "ipc.kind"
+        );
+        raw.ipc = authenticated_ipc("agent.sock", "synthetic/ref");
+        assert!(ValidatedManifest::validate(raw, &fixture.0).is_ok());
     }
 
     #[test]
