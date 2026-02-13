@@ -11,6 +11,14 @@ use std::time::Duration;
 
 /// The only schema version understood by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+/// Maximum number of command-line arguments.
+pub const MAX_ARGUMENTS: usize = 256;
+/// Maximum aggregate encoded bytes in command-line arguments.
+pub const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
+/// Maximum number of environment entries.
+pub const MAX_ENVIRONMENT_ENTRIES: usize = 256;
+/// Maximum aggregate encoded bytes in environment names and values.
+pub const MAX_ENVIRONMENT_BYTES: usize = 64 * 1024;
 /// Maximum number of supplementary groups.
 pub const MAX_SUPPLEMENTARY_GROUPS: usize = 32;
 /// Maximum memory limit accepted by a manifest.
@@ -268,13 +276,17 @@ pub fn parse_json(input: &str) -> Result<RawManifest, ParseError> {
 
 /// A validated plugin manifest.
 ///
-/// Course stage: arguments, environment, and restart validation follow.
+/// Course stage: restart validation completes this boundary later.
 #[derive(Debug)]
 pub struct ValidatedManifest {
     /// Stable plugin identifier.
     pub id: PluginId,
     /// Executable path proven to reside below its configured root.
     pub executable: RelativeExecutablePath,
+    /// Validated process arguments.
+    pub arguments: Vec<OsString>,
+    /// Validated process environment.
+    pub environment: BTreeMap<OsString, EnvironmentValue>,
     /// Operating-system identity.
     pub identity: RunIdentity,
     /// Resource ceilings.
@@ -288,7 +300,7 @@ pub struct ValidatedManifest {
 }
 
 impl ValidatedManifest {
-    /// Validates this stage's fields and health/IPC integration contract.
+    /// Validates this stage's launch fields except restart policy.
     ///
     /// # Errors
     ///
@@ -303,6 +315,8 @@ impl ValidatedManifest {
         }
         let id = PluginId::new(&raw.id)?;
         let executable = RelativeExecutablePath::verify(root, &raw.executable)?;
+        let arguments = validate_arguments(raw.arguments)?;
+        let environment = validate_environment(raw.environment)?;
         let identity = RunIdentity::validate(raw.identity)?;
         let resources = ResourceLimits::validate(raw.resources)?;
         let integration = ProcessIntegration::from(raw.integration);
@@ -312,6 +326,8 @@ impl ValidatedManifest {
         Ok(Self {
             id,
             executable,
+            arguments,
+            environment,
             identity,
             resources,
             health,
@@ -615,6 +631,93 @@ impl IpcPolicy {
             }
         }
     }
+}
+
+fn validate_arguments(arguments: Vec<String>) -> Result<Vec<OsString>, ValidationError> {
+    if arguments.len() > MAX_ARGUMENTS {
+        return Err(ValidationError::new(
+            "arguments",
+            ValidationKind::TooManyItems,
+        ));
+    }
+    let bytes = arguments.iter().try_fold(0usize, |total, argument| {
+        total
+            .checked_add(argument.len())
+            .and_then(|sum| sum.checked_add(1))
+    });
+    if bytes.is_none_or(|bytes| bytes > MAX_ARGUMENT_BYTES)
+        || arguments
+            .iter()
+            .any(|argument| argument.as_bytes().contains(&0))
+    {
+        return Err(ValidationError::new(
+            "arguments",
+            ValidationKind::TooManyBytes,
+        ));
+    }
+    Ok(arguments.into_iter().map(OsString::from).collect())
+}
+
+fn validate_environment(
+    environment: BTreeMap<String, RawEnvironmentValue>,
+) -> Result<BTreeMap<OsString, EnvironmentValue>, ValidationError> {
+    if environment.len() > MAX_ENVIRONMENT_ENTRIES {
+        return Err(ValidationError::new(
+            "environment",
+            ValidationKind::TooManyItems,
+        ));
+    }
+    let mut bytes = 0usize;
+    let mut validated = BTreeMap::new();
+    for (name, value) in environment {
+        if name.is_empty()
+            || name.contains('=')
+            || name.as_bytes().contains(&0)
+            || !name
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| *byte == b'_' || byte.is_ascii_alphabetic())
+            || !name
+                .bytes()
+                .all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
+        {
+            return Err(ValidationError::new(
+                "environment.name",
+                ValidationKind::InvalidValue,
+            ));
+        }
+        bytes = bytes
+            .checked_add(name.len() + 1)
+            .ok_or_else(|| ValidationError::new("environment", ValidationKind::TooManyBytes))?;
+        let value = match value {
+            RawEnvironmentValue::Literal(value) => {
+                if value.as_bytes().contains(&0) {
+                    return Err(ValidationError::new(
+                        "environment.value",
+                        ValidationKind::InvalidValue,
+                    ));
+                }
+                bytes = bytes.checked_add(value.len()).ok_or_else(|| {
+                    ValidationError::new("environment", ValidationKind::TooManyBytes)
+                })?;
+                EnvironmentValue::Literal(value.into())
+            }
+            RawEnvironmentValue::Secret { secret_ref } => {
+                bytes = bytes.checked_add(secret_ref.len()).ok_or_else(|| {
+                    ValidationError::new("environment", ValidationKind::TooManyBytes)
+                })?;
+                EnvironmentValue::Secret(validate_secret("environment.secret_ref", secret_ref)?)
+            }
+        };
+        validated.insert(name.into(), value);
+    }
+    if bytes > MAX_ENVIRONMENT_BYTES {
+        return Err(ValidationError::new(
+            "environment",
+            ValidationKind::TooManyBytes,
+        ));
+    }
+    Ok(validated)
 }
 
 fn validate_secret(field: &'static str, value: String) -> Result<SecretReference, ValidationError> {
@@ -1124,6 +1227,103 @@ mod executable_course_tests {
             assert_eq!(error.kind(), ValidationKind::InvalidValue);
             assert!(!error.to_string().contains(&secret) || secret.is_empty());
         }
+    }
+
+    #[test]
+    fn argument_count_and_encoded_byte_limits_are_inclusive() {
+        assert!(validate_arguments(vec![String::new(); MAX_ARGUMENTS]).is_ok());
+        assert_eq!(
+            validate_arguments(vec![String::new(); MAX_ARGUMENTS + 1])
+                .unwrap_err()
+                .kind(),
+            ValidationKind::TooManyItems
+        );
+        assert!(validate_arguments(vec!["a".repeat(MAX_ARGUMENT_BYTES - 1)]).is_ok());
+        for argument in ["a".repeat(MAX_ARGUMENT_BYTES), "contains\0nul".into()] {
+            let error = validate_arguments(vec![argument]).unwrap_err();
+            assert_eq!(error.field(), "arguments");
+            assert_eq!(error.kind(), ValidationKind::TooManyBytes);
+        }
+        assert_eq!(
+            validate_arguments(vec!["public".into()]).unwrap(),
+            [OsString::from("public")]
+        );
+    }
+
+    #[test]
+    fn environment_names_values_counts_and_bytes_are_bounded() {
+        let literal = |name: &str, value: String| {
+            BTreeMap::from([(name.to_owned(), RawEnvironmentValue::Literal(value))])
+        };
+        for name in ["", "1START", "WITH=EQUAL", "WITH-DASH", "WITH\0NUL", "é"] {
+            let error = validate_environment(literal(name, "public".into())).unwrap_err();
+            assert_eq!(error.field(), "environment.name");
+            assert_eq!(error.kind(), ValidationKind::InvalidValue);
+        }
+        assert!(validate_environment(literal("_VALID_1", "public".into())).is_ok());
+        assert_eq!(
+            validate_environment(literal("VALID", "with\0nul".into()))
+                .unwrap_err()
+                .field(),
+            "environment.value"
+        );
+        let entries = (0..MAX_ENVIRONMENT_ENTRIES)
+            .map(|index| {
+                (
+                    format!("NAME_{index}"),
+                    RawEnvironmentValue::Literal(String::new()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert!(validate_environment(entries.clone()).is_ok());
+        let mut excessive = entries;
+        excessive.insert("EXTRA".into(), RawEnvironmentValue::Literal(String::new()));
+        assert_eq!(
+            validate_environment(excessive).unwrap_err().kind(),
+            ValidationKind::TooManyItems
+        );
+        assert!(validate_environment(literal("A", "v".repeat(MAX_ENVIRONMENT_BYTES - 2))).is_ok());
+        assert_eq!(
+            validate_environment(literal("A", "v".repeat(MAX_ENVIRONMENT_BYTES - 1)))
+                .unwrap_err()
+                .kind(),
+            ValidationKind::TooManyBytes
+        );
+    }
+
+    #[test]
+    fn environment_secrets_use_the_explicit_resolver_boundary() {
+        let raw = BTreeMap::from([(
+            "SECRET".into(),
+            RawEnvironmentValue::Secret {
+                secret_ref: "synthetic/provider/ref".into(),
+            },
+        )]);
+        let environment = validate_environment(raw).unwrap();
+        let EnvironmentValue::Secret(reference) = &environment[&OsString::from("SECRET")] else {
+            panic!("expected secret reference");
+        };
+        assert_eq!(reference.expose_to_resolver(), "synthetic/provider/ref");
+        assert!(!format!("{environment:?}").contains("synthetic/provider/ref"));
+        let invalid = BTreeMap::from([(
+            "SECRET".into(),
+            RawEnvironmentValue::Secret {
+                secret_ref: "contains whitespace".into(),
+            },
+        )]);
+        assert_eq!(
+            validate_environment(invalid).unwrap_err().field(),
+            "environment.secret_ref"
+        );
+        let fixture = Fixture::new();
+        let mut raw = raw_with_identity(identity());
+        raw.arguments = vec!["with\0nul".into()];
+        assert_eq!(
+            ValidatedManifest::validate(raw, &fixture.0)
+                .unwrap_err()
+                .field(),
+            "arguments"
+        );
     }
 
     #[test]
