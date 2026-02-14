@@ -27,6 +27,8 @@ pub const MAX_MEMORY_BYTES: u64 = 1 << 50;
 pub const MAX_TASKS: u32 = 1_048_576;
 /// Maximum CPU period accepted by a manifest.
 pub const MAX_CPU_PERIOD: Duration = Duration::from_secs(1);
+/// Maximum restart attempts in one restart window.
+pub const MAX_RESTART_ATTEMPTS: u32 = 10_000;
 
 /// Manifest shape produced by TOML or JSON decoding, before semantic validation.
 #[derive(Clone, Deserialize)]
@@ -275,8 +277,6 @@ pub fn parse_json(input: &str) -> Result<RawManifest, ParseError> {
 }
 
 /// A validated plugin manifest.
-///
-/// Course stage: restart validation completes this boundary later.
 #[derive(Debug)]
 pub struct ValidatedManifest {
     /// Stable plugin identifier.
@@ -287,25 +287,27 @@ pub struct ValidatedManifest {
     pub arguments: Vec<OsString>,
     /// Validated process environment.
     pub environment: BTreeMap<OsString, EnvironmentValue>,
+    /// Process integration contract.
+    pub integration: ProcessIntegration,
     /// Operating-system identity.
     pub identity: RunIdentity,
     /// Resource ceilings.
     pub resources: ResourceLimits,
     /// Liveness policy.
     pub health: HealthPolicy,
-    /// Process integration contract.
-    pub integration: ProcessIntegration,
     /// Agent IPC policy.
     pub ipc: IpcPolicy,
+    /// Restart policy.
+    pub restart: RestartPolicy,
 }
 
 impl ValidatedManifest {
-    /// Validates this stage's launch fields except restart policy.
+    /// Validates a parsed manifest and verifies its executable beneath `root`.
     ///
     /// # Errors
     ///
-    /// Returns a field-addressed error for unsupported schemas, invalid values,
-    /// or an executable that cannot be opened beneath the configured root.
+    /// Returns a field-addressed error for unsupported schemas, invalid values, or
+    /// an executable that cannot be safely opened as a regular file.
     pub fn validate(raw: RawManifest, root: &Path) -> Result<Self, ValidationError> {
         if raw.schema_version != CURRENT_SCHEMA_VERSION {
             return Err(ValidationError::new(
@@ -323,16 +325,18 @@ impl ValidatedManifest {
         let health = HealthPolicy::validate(raw.health)?;
         let ipc = IpcPolicy::validate(raw.ipc)?;
         validate_integration_contract(&integration, &health, &ipc)?;
+        let restart = RestartPolicy::validate(raw.restart)?;
         Ok(Self {
             id,
             executable,
             arguments,
             environment,
+            integration,
             identity,
             resources,
             health,
-            integration,
             ipc,
+            restart,
         })
     }
 }
@@ -928,6 +932,59 @@ impl fmt::Display for SecretReference {
     }
 }
 
+/// Validated restart policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RestartPolicy {
+    /// Attempts allowed during one rolling window.
+    pub max_attempts: u32,
+    /// Rolling window.
+    pub window: Duration,
+    /// Initial restart delay.
+    pub initial_backoff: Duration,
+    /// Maximum restart delay.
+    pub maximum_backoff: Duration,
+}
+
+impl RestartPolicy {
+    fn validate(raw: RawRestartPolicy) -> Result<Self, ValidationError> {
+        const MAX_WINDOW_MS: u64 = 86_400_000;
+        if raw.max_attempts > MAX_RESTART_ATTEMPTS {
+            return Err(ValidationError::new(
+                "restart.max_attempts",
+                ValidationKind::OutOfRange,
+            ));
+        }
+        if !(1..=MAX_WINDOW_MS).contains(&raw.window_ms) {
+            return Err(ValidationError::new(
+                "restart.window_ms",
+                ValidationKind::OutOfRange,
+            ));
+        }
+        if raw.max_attempts == 0 {
+            if raw.initial_backoff_ms != 0 || raw.maximum_backoff_ms != 0 {
+                return Err(ValidationError::new(
+                    "restart.initial_backoff_ms",
+                    ValidationKind::CrossField,
+                ));
+            }
+        } else if raw.initial_backoff_ms == 0
+            || raw.initial_backoff_ms > raw.maximum_backoff_ms
+            || raw.maximum_backoff_ms > raw.window_ms
+        {
+            return Err(ValidationError::new(
+                "restart.maximum_backoff_ms",
+                ValidationKind::CrossField,
+            ));
+        }
+        Ok(Self {
+            max_attempts: raw.max_attempts,
+            window: Duration::from_millis(raw.window_ms),
+            initial_backoff: Duration::from_millis(raw.initial_backoff_ms),
+            maximum_backoff: Duration::from_millis(raw.maximum_backoff_ms),
+        })
+    }
+}
+
 /// Stable category for a validation failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ValidationKind {
@@ -1247,6 +1304,91 @@ mod executable_course_tests {
         assert_eq!(
             validate_arguments(vec!["public".into()]).unwrap(),
             [OsString::from("public")]
+        );
+    }
+
+    fn restart() -> RawRestartPolicy {
+        RawRestartPolicy {
+            max_attempts: 5,
+            window_ms: 60_000,
+            initial_backoff_ms: 100,
+            maximum_backoff_ms: 5000,
+        }
+    }
+
+    #[test]
+    fn restart_disabled_and_inclusive_limits_convert_to_durations() {
+        let policy = RestartPolicy::validate(restart()).unwrap();
+        assert_eq!(policy.window, Duration::from_secs(60));
+        assert_eq!(policy.initial_backoff, Duration::from_millis(100));
+        assert_eq!(policy.maximum_backoff, Duration::from_secs(5));
+        assert!(
+            RestartPolicy::validate(RawRestartPolicy {
+                max_attempts: 0,
+                window_ms: 1,
+                initial_backoff_ms: 0,
+                maximum_backoff_ms: 0,
+            })
+            .is_ok()
+        );
+        assert!(
+            RestartPolicy::validate(RawRestartPolicy {
+                max_attempts: MAX_RESTART_ATTEMPTS,
+                window_ms: 86_400_000,
+                initial_backoff_ms: 86_400_000,
+                maximum_backoff_ms: 86_400_000,
+            })
+            .is_ok()
+        );
+        let fixture = Fixture::new();
+        let raw = raw_with_identity(identity());
+        assert_eq!(
+            ValidatedManifest::validate(raw, &fixture.0)
+                .unwrap()
+                .restart
+                .max_attempts,
+            0
+        );
+    }
+
+    #[test]
+    fn restart_attempt_window_and_backoff_constraints_are_rejected() {
+        let mut raw = restart();
+        raw.max_attempts = MAX_RESTART_ATTEMPTS + 1;
+        assert_eq!(
+            RestartPolicy::validate(raw).unwrap_err().field(),
+            "restart.max_attempts"
+        );
+        for window_ms in [0, 86_400_001] {
+            let mut raw = restart();
+            raw.window_ms = window_ms;
+            let error = RestartPolicy::validate(raw).unwrap_err();
+            assert_eq!(error.field(), "restart.window_ms");
+            assert_eq!(error.kind(), ValidationKind::OutOfRange);
+        }
+        for (attempts, initial, maximum, field) in [
+            (0, 1, 0, "restart.initial_backoff_ms"),
+            (0, 0, 1, "restart.initial_backoff_ms"),
+            (1, 0, 1, "restart.maximum_backoff_ms"),
+            (1, 2, 1, "restart.maximum_backoff_ms"),
+            (1, 1, 60_001, "restart.maximum_backoff_ms"),
+        ] {
+            let mut raw = restart();
+            raw.max_attempts = attempts;
+            raw.initial_backoff_ms = initial;
+            raw.maximum_backoff_ms = maximum;
+            let error = RestartPolicy::validate(raw).unwrap_err();
+            assert_eq!(error.field(), field);
+            assert_eq!(error.kind(), ValidationKind::CrossField);
+        }
+        let fixture = Fixture::new();
+        let mut raw = raw_with_identity(identity());
+        raw.restart.window_ms = 0;
+        assert_eq!(
+            ValidatedManifest::validate(raw, &fixture.0)
+                .unwrap_err()
+                .field(),
+            "restart.window_ms"
         );
     }
 
