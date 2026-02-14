@@ -16,6 +16,7 @@ pub const REMOVE_PENDING_MARKER: &str = ".remove-pending";
 
 const CURRENT_POINTER: &str = "current";
 const PREVIOUS_POINTER: &str = "previous";
+const SWITCH_JOURNAL: &str = ".switching";
 
 /// Configurable roots with intentionally separate trust and lifetime domains.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -325,6 +326,171 @@ impl StepObserver for NoopStepObserver {
     }
 }
 
+/// Runtime facts and idempotent process control used by reconciliation.
+pub trait RuntimeState {
+    /// Reports whether this exact release is healthy.
+    fn is_ready(&mut self, plugin: &str, release: &str) -> io::Result<bool>;
+
+    /// Reports whether a plugin process remains alive.
+    fn is_alive(&mut self, plugin: &str) -> io::Result<bool>;
+
+    /// Requests termination. Repeated requests must be harmless.
+    fn request_stop(&mut self, plugin: &str) -> io::Result<()>;
+}
+
+/// Result of reconciling one plugin.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReconcileOutcome {
+    /// No durable request was present.
+    Unchanged,
+    /// The disabled request is active and the plugin is stopped.
+    Disabled,
+    /// Termination was requested; pointer removal waits for observed exit.
+    StopPending,
+    /// Removal completed and its request marker was cleared.
+    Removed,
+}
+
+/// Restart-safe, idempotent reconciliation over durable plugin records.
+#[derive(Debug)]
+pub struct Reconciler<'a, R, S = NoopStepObserver> {
+    roots: &'a LayoutRoots,
+    runtime: R,
+    steps: S,
+}
+
+impl<'a, R> Reconciler<'a, R, NoopStepObserver>
+where
+    R: RuntimeState,
+{
+    /// Creates a reconciler without fault injection.
+    #[must_use]
+    pub fn new(roots: &'a LayoutRoots, runtime: R) -> Self {
+        Self {
+            roots,
+            runtime,
+            steps: NoopStepObserver,
+        }
+    }
+}
+
+impl<'a, R, S> Reconciler<'a, R, S>
+where
+    R: RuntimeState,
+    S: StepObserver,
+{
+    /// Creates a reconciler with a filesystem-step observer.
+    #[must_use]
+    pub fn with_step_observer(roots: &'a LayoutRoots, runtime: R, steps: S) -> Self {
+        Self {
+            roots,
+            runtime,
+            steps,
+        }
+    }
+
+    /// Reconciles every discovered plugin in deterministic order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first discovery, runtime, validation, or filesystem error.
+    pub fn reconcile_all(
+        &mut self,
+        policy: DiscoveryPolicy,
+    ) -> Result<Vec<(String, ReconcileOutcome)>, LayoutError> {
+        discover(self.roots, policy)?
+            .into_iter()
+            .map(|plugin| {
+                let outcome = self.reconcile_discovered(&plugin)?;
+                Ok((plugin.id, outcome))
+            })
+            .collect()
+    }
+
+    /// Reconciles one validated plugin record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid marker content, absent release content,
+    /// runtime observation failure, or a filesystem mutation failure.
+    pub fn reconcile(&mut self, id: &str) -> Result<ReconcileOutcome, LayoutError> {
+        let layout = self.roots.plugin(id)?;
+        ensure_directory(layout.root(), "plugin")?;
+        let discovered = discover_one(layout.root().to_path_buf(), DiscoveryPolicy::default())?;
+        self.reconcile_discovered(&discovered)
+    }
+
+    /// Returns the owned runtime observer after reconciliation.
+    #[must_use]
+    pub fn into_runtime(self) -> R {
+        self.runtime
+    }
+
+    fn reconcile_discovered(
+        &mut self,
+        plugin: &DiscoveredPlugin,
+    ) -> Result<ReconcileOutcome, LayoutError> {
+        if plugin.requests.remove_pending {
+            return self.reconcile_removal(plugin);
+        }
+        if plugin.requests.disabled {
+            if self.runtime.is_alive(&plugin.id).map_err(|source| {
+                runtime_error("inspect disabled process", plugin.layout.root(), source)
+            })? {
+                self.runtime.request_stop(&plugin.id).map_err(|source| {
+                    runtime_error("stop disabled process", plugin.layout.root(), source)
+                })?;
+                return Ok(ReconcileOutcome::StopPending);
+            }
+            return Ok(ReconcileOutcome::Disabled);
+        }
+        if plugin.requests.update_pending
+            || regular_file_exists(&plugin.layout.marker(SWITCH_JOURNAL))?
+        {
+            return Err(runtime_error(
+                "update not introduced in this course stage",
+                plugin.layout.root(),
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "update reconciliation arrives next",
+                ),
+            ));
+        }
+        Ok(ReconcileOutcome::Unchanged)
+    }
+
+    fn reconcile_removal(
+        &mut self,
+        plugin: &DiscoveredPlugin,
+    ) -> Result<ReconcileOutcome, LayoutError> {
+        if self.runtime.is_alive(&plugin.id).map_err(|source| {
+            runtime_error("inspect process for removal", plugin.layout.root(), source)
+        })? {
+            self.runtime.request_stop(&plugin.id).map_err(|source| {
+                runtime_error("request process removal", plugin.layout.root(), source)
+            })?;
+            if self.runtime.is_alive(&plugin.id).map_err(|source| {
+                runtime_error("confirm process removal", plugin.layout.root(), source)
+            })? {
+                return Ok(ReconcileOutcome::StopPending);
+            }
+        }
+        for name in [
+            CURRENT_POINTER,
+            PREVIOUS_POINTER,
+            SWITCH_JOURNAL,
+            UPDATE_PENDING_MARKER,
+        ] {
+            remove_durable(&plugin.layout.marker(name), &mut self.steps)?;
+        }
+        remove_durable(
+            &plugin.layout.marker(REMOVE_PENDING_MARKER),
+            &mut self.steps,
+        )?;
+        Ok(ReconcileOutcome::Removed)
+    }
+}
+
 #[cfg(test)]
 fn write_durable<S: StepObserver>(
     path: &Path,
@@ -387,7 +553,6 @@ fn regular_file_exists(path: &Path) -> Result<bool, LayoutError> {
     }
 }
 
-#[cfg(test)]
 fn remove_durable<S: StepObserver>(path: &Path, steps: &mut S) -> Result<(), LayoutError> {
     match fs::remove_file(path) {
         Ok(()) => {
@@ -406,7 +571,6 @@ fn remove_durable<S: StepObserver>(path: &Path, steps: &mut S) -> Result<(), Lay
     }
 }
 
-#[cfg(test)]
 fn sync_directory<S: StepObserver>(path: &Path, steps: &mut S) -> Result<(), LayoutError> {
     std::fs::File::open(path)
         .and_then(|directory| directory.sync_all())
@@ -418,7 +582,6 @@ fn sync_directory<S: StepObserver>(path: &Path, steps: &mut S) -> Result<(), Lay
     observe(steps, FilesystemStep::SyncDirectory, path)
 }
 
-#[cfg(test)]
 fn observe<S: StepObserver>(
     steps: &mut S,
     step: FilesystemStep,
@@ -446,6 +609,14 @@ fn ensure_directory(path: &Path, description: &'static str) -> Result<(), Layout
             description,
             path: path.to_path_buf(),
         })
+    }
+}
+
+fn runtime_error(operation: &'static str, path: &Path, source: io::Error) -> LayoutError {
+    LayoutError::Io {
+        operation,
+        path: path.to_path_buf(),
+        source,
     }
 }
 
