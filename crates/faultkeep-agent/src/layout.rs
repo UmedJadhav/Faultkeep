@@ -7,6 +7,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Marker requesting that a plugin remain stopped.
+pub const DISABLED_MARKER: &str = ".disabled";
+/// Marker requesting publication of the release named by its contents.
+pub const UPDATE_PENDING_MARKER: &str = ".update-pending";
+/// Marker requesting process termination and pointer removal.
+pub const REMOVE_PENDING_MARKER: &str = ".remove-pending";
+
 const CURRENT_POINTER: &str = "current";
 const PREVIOUS_POINTER: &str = "previous";
 
@@ -143,6 +150,164 @@ impl PluginLayout {
     pub fn previous(&self) -> PathBuf {
         self.root.join(PREVIOUS_POINTER)
     }
+    fn marker(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+}
+
+/// Ownership check applied during discovery.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OwnershipPolicy {
+    /// Accept directories regardless of numeric owner.
+    #[default]
+    Any,
+    /// Require the specified Unix user ID.
+    UnixUser(u32),
+}
+
+/// Deterministic plugin discovery settings.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DiscoveryPolicy {
+    /// Ownership required for every discovered plugin directory.
+    pub ownership: OwnershipPolicy,
+}
+
+/// Marker requests observed for a plugin.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MarkerRequests {
+    /// The plugin must remain stopped.
+    pub disabled: bool,
+    /// A release change is requested.
+    pub update_pending: bool,
+    /// Removal is requested.
+    pub remove_pending: bool,
+}
+
+/// One validated plugin directory found on disk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoveredPlugin {
+    /// Canonical plugin identifier.
+    pub id: String,
+    /// Validated plugin paths.
+    pub layout: PluginLayout,
+    /// Requests present at scan time. Their presence does not prove completion.
+    pub requests: MarkerRequests,
+}
+
+/// Scans plugin directories in bytewise identifier order.
+///
+/// Every entry must be a real directory (not a symlink) with trusted ownership.
+/// A malformed entry rejects the scan rather than silently hiding state.
+///
+/// # Errors
+///
+/// Returns an error for unreadable roots, invalid identifiers, non-directories,
+/// or ownership that violates `policy`.
+pub fn discover(
+    roots: &LayoutRoots,
+    policy: DiscoveryPolicy,
+) -> Result<Vec<DiscoveredPlugin>, LayoutError> {
+    ensure_directory(roots.plugins(), "plugins root")?;
+    let entries = fs::read_dir(roots.plugins()).map_err(|source| LayoutError::Io {
+        operation: "scan plugins",
+        path: roots.plugins().to_path_buf(),
+        source,
+    })?;
+    let mut paths = entries
+        .map(|entry| {
+            entry
+                .map(|value| value.path())
+                .map_err(|source| LayoutError::Io {
+                    operation: "read plugin entry",
+                    path: roots.plugins().to_path_buf(),
+                    source,
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    paths.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+
+    paths
+        .into_iter()
+        .map(|path| discover_one(path, policy))
+        .collect()
+}
+
+fn discover_one(path: PathBuf, policy: DiscoveryPolicy) -> Result<DiscoveredPlugin, LayoutError> {
+    let metadata = fs::symlink_metadata(&path).map_err(|source| LayoutError::Io {
+        operation: "inspect plugin entry",
+        path: path.clone(),
+        source,
+    })?;
+    if !metadata.file_type().is_dir() {
+        return Err(LayoutError::NotDirectory { path });
+    }
+    enforce_ownership(&path, &metadata, policy.ownership)?;
+    let id = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| LayoutError::InvalidPluginId {
+            value: path.clone(),
+        })?
+        .to_owned();
+    validate_component(&id, ComponentKind::Plugin)?;
+    let layout = PluginLayout { root: path };
+    let requests = MarkerRequests {
+        disabled: regular_file_exists(&layout.marker(DISABLED_MARKER))?,
+        update_pending: regular_file_exists(&layout.marker(UPDATE_PENDING_MARKER))?,
+        remove_pending: regular_file_exists(&layout.marker(REMOVE_PENDING_MARKER))?,
+    };
+    Ok(DiscoveredPlugin {
+        id,
+        layout,
+        requests,
+    })
+}
+
+#[cfg(unix)]
+fn enforce_ownership(
+    path: &Path,
+    metadata: &fs::Metadata,
+    policy: OwnershipPolicy,
+) -> Result<(), LayoutError> {
+    use std::os::unix::fs::MetadataExt;
+    match policy {
+        OwnershipPolicy::Any => Ok(()),
+        OwnershipPolicy::UnixUser(expected) if metadata.uid() == expected => Ok(()),
+        OwnershipPolicy::UnixUser(expected) => Err(LayoutError::UntrustedOwner {
+            path: path.to_path_buf(),
+            expected,
+            actual: metadata.uid(),
+        }),
+    }
+}
+
+#[cfg(not(unix))]
+fn enforce_ownership(
+    path: &Path,
+    _metadata: &fs::Metadata,
+    policy: OwnershipPolicy,
+) -> Result<(), LayoutError> {
+    match policy {
+        OwnershipPolicy::Any => Ok(()),
+        OwnershipPolicy::UnixUser(_) => Err(LayoutError::OwnershipUnsupported {
+            path: path.to_path_buf(),
+        }),
+    }
+}
+
+fn regular_file_exists(path: &Path) -> Result<bool, LayoutError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => Err(LayoutError::ExpectedRegularFile {
+            path: path.to_path_buf(),
+        }),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(LayoutError::Io {
+            operation: "inspect durable file",
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 fn ensure_directory(path: &Path, description: &'static str) -> Result<(), LayoutError> {
@@ -191,46 +356,101 @@ fn validate_component(value: &str, kind: ComponentKind) -> Result<(), LayoutErro
     }
 }
 
-/// Failure to initialize or resolve a layout path.
+/// Durable layout, discovery, or reconciliation failure.
 #[derive(Debug)]
 pub enum LayoutError {
-    /// Rejected plugin identifier.
+    /// A plugin identifier was not a single canonical path component.
     InvalidPluginId {
-        /// Rejected value.
+        /// Rejected identifier value.
         value: PathBuf,
     },
-    /// Rejected release digest.
+    /// A release identifier was not a lowercase SHA-256 digest.
     InvalidReleaseId {
-        /// Rejected value.
+        /// Rejected digest value.
         value: String,
     },
-    /// Required real directory was absent or had another type.
+    /// A discovered entry was not a directory.
+    NotDirectory {
+        /// Rejected directory entry.
+        path: PathBuf,
+    },
+    /// A required path existed but was not a directory.
     ExpectedDirectory {
-        /// Directory role.
+        /// Role of the expected directory.
         description: &'static str,
         /// Rejected path.
         path: PathBuf,
     },
-    /// Filesystem operation failed.
+    /// A marker or pointer existed but was not a regular file.
+    ExpectedRegularFile {
+        /// Rejected marker or pointer path.
+        path: PathBuf,
+    },
+    /// A Unix directory owner did not match policy.
+    UntrustedOwner {
+        /// Rejected path.
+        path: PathBuf,
+        /// Required numeric owner.
+        expected: u32,
+        /// Observed numeric owner.
+        actual: u32,
+    },
+    /// Numeric Unix ownership cannot be checked on this platform.
+    OwnershipUnsupported {
+        /// Path whose owner could not be checked.
+        path: PathBuf,
+    },
+    /// A filesystem or runtime operation failed.
     Io {
-        /// Attempted operation.
+        /// Operation being attempted.
         operation: &'static str,
-        /// Associated path.
+        /// Path associated with the operation.
         path: PathBuf,
         /// Underlying error.
         source: io::Error,
     },
 }
+
 impl fmt::Display for LayoutError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidPluginId { value } => {
                 write!(formatter, "invalid plugin identifier {}", value.display())
             }
-            Self::InvalidReleaseId { value } => write!(formatter, "invalid release digest {value}"),
-            Self::ExpectedDirectory { description, path } => write!(
+            Self::InvalidReleaseId { value } => {
+                write!(formatter, "invalid release digest {value}")
+            }
+            Self::NotDirectory { path } => {
+                write!(
+                    formatter,
+                    "plugin entry is not a directory: {}",
+                    path.display()
+                )
+            }
+            Self::ExpectedDirectory { description, path } => {
+                write!(
+                    formatter,
+                    "{description} is not a directory: {}",
+                    path.display()
+                )
+            }
+            Self::ExpectedRegularFile { path } => write!(
                 formatter,
-                "{description} is not a directory: {}",
+                "durable marker or pointer is not a regular file: {}",
+                path.display()
+            ),
+            Self::UntrustedOwner {
+                path,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "untrusted owner for {}: expected {expected}, observed {actual}",
+                path.display()
+            ),
+            Self::OwnershipUnsupported { path } => write!(
+                formatter,
+                "ownership checking is unsupported for {}",
                 path.display()
             ),
             Self::Io {
@@ -245,6 +465,7 @@ impl fmt::Display for LayoutError {
         }
     }
 }
+
 impl Error for LayoutError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
