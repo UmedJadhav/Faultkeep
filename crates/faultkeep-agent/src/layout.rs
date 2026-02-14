@@ -325,6 +325,53 @@ impl StepObserver for NoopStepObserver {
     }
 }
 
+#[cfg(test)]
+fn write_durable<S: StepObserver>(
+    path: &Path,
+    value: &str,
+    steps: &mut S,
+) -> Result<(), LayoutError> {
+    let parent = path.parent().ok_or_else(|| LayoutError::UnsafePath {
+        path: path.to_path_buf(),
+    })?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| LayoutError::UnsafePath {
+            path: path.to_path_buf(),
+        })?
+        .to_string_lossy();
+    let temporary = parent.join(format!(".{name}.tmp"));
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(|source| LayoutError::Io {
+            operation: "create temporary durable file",
+            path: temporary.clone(),
+            source,
+        })?;
+    writeln!(file, "{value}").map_err(|source| LayoutError::Io {
+        operation: "write temporary durable file",
+        path: temporary.clone(),
+        source,
+    })?;
+    file.sync_all().map_err(|source| LayoutError::Io {
+        operation: "sync temporary durable file",
+        path: temporary.clone(),
+        source,
+    })?;
+    observe(steps, FilesystemStep::WriteTemporary, &temporary)?;
+    fs::rename(&temporary, path).map_err(|source| LayoutError::Io {
+        operation: "publish durable file",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    observe(steps, FilesystemStep::PublishRename, path)?;
+    sync_directory(parent, steps)
+}
+
 fn regular_file_exists(path: &Path) -> Result<bool, LayoutError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => Ok(true),
@@ -485,6 +532,11 @@ pub enum LayoutError {
         /// Injected error.
         source: io::Error,
     },
+    /// An internal path did not have a safe parent and filename.
+    UnsafePath {
+        /// Rejected path.
+        path: PathBuf,
+    },
     /// A filesystem or runtime operation failed.
     Io {
         /// Operation being attempted.
@@ -543,6 +595,9 @@ impl fmt::Display for LayoutError {
                 "failure injected after {step:?} for {}: {source}",
                 path.display()
             ),
+            Self::UnsafePath { path } => {
+                write!(formatter, "unsafe internal path {}", path.display())
+            }
             Self::Io {
                 operation,
                 path,
@@ -603,6 +658,48 @@ mod course_mutation_tests {
             } else {
                 Ok(())
             }
+        }
+    }
+    #[test]
+    fn publication_orders_file_sync_rename_and_parent_sync() {
+        let root = Root::new();
+        let path = root.0.join("current");
+        let mut trace = Trace::default();
+        write_durable(&path, "digest", &mut trace).expect("publish");
+        assert_eq!(
+            trace.0,
+            [
+                FilesystemStep::WriteTemporary,
+                FilesystemStep::PublishRename,
+                FilesystemStep::SyncDirectory
+            ]
+        );
+        assert_eq!(fs::read_to_string(&path).expect("pointer"), "digest\n");
+        assert!(!root.0.join(".current.tmp").exists());
+    }
+    #[test]
+    fn retry_after_each_publication_boundary_restores_the_pointer() {
+        for step in [
+            FilesystemStep::WriteTemporary,
+            FilesystemStep::PublishRename,
+            FilesystemStep::SyncDirectory,
+        ] {
+            let root = Root::new();
+            let path = root.0.join("current");
+            fs::write(&path, "old").expect("old pointer");
+            assert!(matches!(
+                write_durable(&path, "new", &mut Fail(step)),
+                Err(LayoutError::InjectedFailure { .. })
+            ));
+            let expected = if step == FilesystemStep::WriteTemporary {
+                "old"
+            } else {
+                "new\n"
+            };
+            assert_eq!(fs::read_to_string(&path).expect("pointer"), expected);
+            write_durable(&path, "new", &mut NoopStepObserver).expect("retry");
+            assert_eq!(fs::read_to_string(&path).expect("pointer"), "new\n");
+            assert!(!root.0.join(".current.tmp").exists());
         }
     }
     #[test]
