@@ -75,6 +75,68 @@ impl Envelope {
             DecodedMessageKind::Known,
         )
     }
+    /// Checks version, identity, and configured message limits.
+    ///
+    /// Unknown protobuf fields, payload types, and message-kind values are
+    /// intentionally tolerated so a newer peer can be handled explicitly by
+    /// the application layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError`] when the version is incompatible, required
+    /// correlation fields are absent, or a configured limit is exceeded.
+    pub fn validate(
+        &self,
+        compatibility: ProtocolCompatibility,
+        limits: ProtocolLimits,
+    ) -> Result<(), ProtocolError> {
+        compatibility.check(self.protocol_major, self.protocol_minor)?;
+        limits.validate()?;
+
+        if self.plugin_id.is_empty() {
+            return Err(ProtocolError::MissingField("plugin_id"));
+        }
+        if self.message_kind == MessageKind::Unspecified as i32 {
+            return Err(ProtocolError::MissingField("message_kind"));
+        }
+        if self.plugin_id.len() > limits.max_identifier_bytes {
+            return Err(ProtocolError::FieldTooLarge {
+                field: "plugin_id",
+                actual: self.plugin_id.len(),
+                maximum: limits.max_identifier_bytes,
+            });
+        }
+        if self.payload_type.len() > limits.max_identifier_bytes {
+            return Err(ProtocolError::FieldTooLarge {
+                field: "payload_type",
+                actual: self.payload_type.len(),
+                maximum: limits.max_identifier_bytes,
+            });
+        }
+        if self.trace_parent.len() > limits.max_trace_parent_bytes {
+            return Err(ProtocolError::FieldTooLarge {
+                field: "trace_parent",
+                actual: self.trace_parent.len(),
+                maximum: limits.max_trace_parent_bytes,
+            });
+        }
+        if self.payload_bytes.len() > limits.max_payload_bytes {
+            return Err(ProtocolError::FieldTooLarge {
+                field: "payload_bytes",
+                actual: self.payload_bytes.len(),
+                maximum: limits.max_payload_bytes,
+            });
+        }
+
+        let encoded = self.encoded_len();
+        if encoded > limits.max_message_bytes {
+            return Err(ProtocolError::MessageTooLarge {
+                actual: encoded,
+                maximum: limits.max_message_bytes,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Stable kinds understood by this release.
@@ -242,6 +304,40 @@ impl Default for StreamPolicy {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ProtocolError {
+    /// Stream ended in the middle of a header or payload.
+    UnexpectedEof {
+        /// Bytes retained by the decoder.
+        buffered: usize,
+        /// Total bytes required to complete the current frame.
+        expected: usize,
+    },
+    /// The peer announced an empty frame.
+    EmptyFrame,
+    /// A frame exceeded its configured maximum.
+    FrameTooLarge {
+        /// Observed frame length.
+        actual: usize,
+        /// Configured maximum.
+        maximum: usize,
+    },
+    /// An encoded envelope exceeded its configured maximum.
+    MessageTooLarge {
+        /// Observed message length.
+        actual: usize,
+        /// Configured maximum.
+        maximum: usize,
+    },
+    /// A string or byte field exceeded its configured maximum.
+    FieldTooLarge {
+        /// Field name.
+        field: &'static str,
+        /// Observed byte length.
+        actual: usize,
+        /// Configured maximum.
+        maximum: usize,
+    },
+    /// A required correlation field was absent.
+    MissingField(&'static str),
     /// The peer version is not compatible.
     IncompatibleVersion {
         /// Peer major revision.
@@ -255,11 +351,37 @@ pub enum ProtocolError {
     },
     /// Limits or keepalive values are internally inconsistent.
     InvalidConfiguration,
+    /// The decoder already observed unrecoverable stream corruption.
+    DecoderPoisoned,
+    /// Protobuf encoding failed.
+    Encode(prost::EncodeError),
+    /// Protobuf decoding failed.
+    Decode(prost::DecodeError),
 }
 
 impl fmt::Display for ProtocolError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnexpectedEof { buffered, expected } => write!(
+                formatter,
+                "stream ended with {buffered} buffered bytes; {expected} bytes were required"
+            ),
+            Self::EmptyFrame => formatter.write_str("empty protocol frame"),
+            Self::FrameTooLarge { actual, maximum } => {
+                write!(formatter, "frame is {actual} bytes; maximum is {maximum}")
+            }
+            Self::MessageTooLarge { actual, maximum } => {
+                write!(formatter, "message is {actual} bytes; maximum is {maximum}")
+            }
+            Self::FieldTooLarge {
+                field,
+                actual,
+                maximum,
+            } => write!(
+                formatter,
+                "field {field} is {actual} bytes; maximum is {maximum}"
+            ),
+            Self::MissingField(field) => write!(formatter, "required field {field} is missing"),
             Self::IncompatibleVersion {
                 major,
                 minor,
@@ -270,8 +392,19 @@ impl fmt::Display for ProtocolError {
                 "peer protocol {major}.{minor} is incompatible with major {expected_major} and minimum minor {minimum_minor}"
             ),
             Self::InvalidConfiguration => formatter.write_str("invalid protocol configuration"),
+            Self::DecoderPoisoned => formatter.write_str("protocol decoder is poisoned"),
+            Self::Encode(error) => write!(formatter, "protobuf encoding failed: {error}"),
+            Self::Decode(error) => write!(formatter, "protobuf decoding failed: {error}"),
         }
     }
 }
 
-impl Error for ProtocolError {}
+impl Error for ProtocolError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Encode(error) => Some(error),
+            Self::Decode(error) => Some(error),
+            _ => None,
+        }
+    }
+}

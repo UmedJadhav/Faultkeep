@@ -7,6 +7,119 @@ use faultkeep_agent::protocol::{
     ProtocolCompatibility, ProtocolError, ProtocolLimits, StreamPolicy,
 };
 use prost::Message;
+
+fn valid_message() -> Envelope {
+    Envelope {
+        plugin_id: "p".into(),
+        message_kind: MessageKind::Request as i32,
+        ..Envelope::current()
+    }
+}
+
+#[test]
+fn validation_requires_plugin_and_kind_but_not_lifecycle_or_payload_semantics() {
+    let compatibility = ProtocolCompatibility::default();
+    let limits = ProtocolLimits::default();
+    let mut message = Envelope::current();
+    assert!(matches!(
+        message.validate(compatibility, limits),
+        Err(ProtocolError::MissingField("plugin_id"))
+    ));
+    message.plugin_id = "not/a/manifest/id".into();
+    assert!(matches!(
+        message.validate(compatibility, limits),
+        Err(ProtocolError::MissingField("message_kind"))
+    ));
+    message.message_kind = -1;
+    message.deadline_unix_ms = 1;
+    message.trace_parent = "not a trace parent".into();
+    assert!(message.validate(compatibility, limits).is_ok());
+    assert_eq!(message.generation, 0);
+    assert_eq!(message.request_id, 0);
+}
+
+#[test]
+fn every_field_limit_accepts_exact_bytes_and_rejects_one_more() {
+    let compatibility = ProtocolCompatibility::default();
+    let limits = ProtocolLimits {
+        max_frame_bytes: 128,
+        max_message_bytes: 128,
+        max_payload_bytes: 4,
+        max_identifier_bytes: 4,
+        max_trace_parent_bytes: 4,
+    };
+    for field in ["plugin_id", "payload_type", "trace_parent", "payload_bytes"] {
+        for size in [4, 5] {
+            let mut message = valid_message();
+            match field {
+                "plugin_id" => message.plugin_id = "x".repeat(size),
+                "payload_type" => message.payload_type = "x".repeat(size),
+                "trace_parent" => message.trace_parent = "x".repeat(size),
+                _ => message.payload_bytes = vec![0; size],
+            }
+            let result = message.validate(compatibility, limits);
+            if size == 4 {
+                assert!(result.is_ok());
+            } else {
+                assert!(
+                    matches!(result, Err(ProtocolError::FieldTooLarge { field: actual_field, actual: 5, maximum: 4 }) if actual_field == field)
+                );
+            }
+        }
+    }
+    let message = Envelope {
+        plugin_id: "ééé".into(),
+        ..valid_message()
+    };
+    assert!(matches!(
+        message.validate(compatibility, limits),
+        Err(ProtocolError::FieldTooLarge {
+            field: "plugin_id",
+            actual: 6,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn encoded_message_limit_includes_schema_overhead() {
+    let message = valid_message();
+    let encoded = message.encoded_len();
+    let mut limits = ProtocolLimits {
+        max_frame_bytes: 128,
+        max_message_bytes: encoded,
+        max_payload_bytes: 1,
+        ..ProtocolLimits::default()
+    };
+    assert!(
+        message
+            .validate(ProtocolCompatibility::default(), limits)
+            .is_ok()
+    );
+    limits.max_message_bytes -= 1;
+    assert!(
+        matches!(message.validate(ProtocolCompatibility::default(), limits), Err(ProtocolError::MessageTooLarge { actual, maximum }) if actual == encoded && maximum == encoded - 1)
+    );
+}
+
+#[test]
+fn validation_checks_version_then_configuration_then_required_fields() {
+    let mut message = Envelope::current();
+    message.protocol_major += 1;
+    let limits = ProtocolLimits {
+        max_frame_bytes: 0,
+        ..ProtocolLimits::default()
+    };
+    assert!(matches!(
+        message.validate(ProtocolCompatibility::default(), limits),
+        Err(ProtocolError::IncompatibleVersion { .. })
+    ));
+    message.protocol_major = PROTOCOL_MAJOR;
+    assert!(matches!(
+        message.validate(ProtocolCompatibility::default(), limits),
+        Err(ProtocolError::InvalidConfiguration)
+    ));
+}
 use std::time::Duration;
 
 #[test]
