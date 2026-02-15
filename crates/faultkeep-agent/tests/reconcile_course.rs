@@ -40,10 +40,11 @@ struct Runtime {
     alive: bool,
     stops: usize,
     exit_after: usize,
+    ready: bool,
 }
 impl RuntimeState for Runtime {
     fn is_ready(&mut self, _: &str, _: &str) -> io::Result<bool> {
-        Ok(false)
+        Ok(self.ready)
     }
     fn is_alive(&mut self, _: &str) -> io::Result<bool> {
         Ok(self.alive)
@@ -71,6 +72,7 @@ fn disabled_marker_waits_for_a_later_exit_observation_and_preserves_requests() {
             alive: true,
             stops: 0,
             exit_after: 1,
+            ready: false,
         },
     );
     assert_eq!(
@@ -107,6 +109,7 @@ fn removal_has_precedence_and_keeps_state_until_exit_then_is_idempotent() {
             alive: true,
             stops: 0,
             exit_after: 2,
+            ready: false,
         },
     );
     assert_eq!(
@@ -129,17 +132,71 @@ fn removal_has_precedence_and_keeps_state_until_exit_then_is_idempotent() {
     assert_eq!(reconciler.into_runtime().stops, 2);
 }
 #[test]
-fn unimplemented_updates_fail_explicitly_without_consuming_intent() {
+fn updates_publish_or_rollback_based_on_exact_release_readiness() {
+    for ready in [true, false] {
+        let root = Root::new();
+        let roots = root.roots();
+        roots.initialize().expect("roots");
+        let old = "1".repeat(64);
+        let new = "2".repeat(64);
+        fs::create_dir(roots.release(&new).expect("release")).expect("release directory");
+        let plugin = roots.plugin("worker-a").expect("plugin");
+        fs::create_dir(plugin.root()).expect("record");
+        fs::write(plugin.current(), &old).expect("current");
+        fs::write(plugin.root().join(UPDATE_PENDING_MARKER), &new).expect("intent");
+        let mut reconciler = Reconciler::new(
+            &roots,
+            Runtime {
+                ready,
+                ..Runtime::default()
+            },
+        );
+        let expected = if ready {
+            ReconcileOutcome::Updated {
+                release: new.clone(),
+            }
+        } else {
+            ReconcileOutcome::RolledBack {
+                release: Some(old.clone()),
+            }
+        };
+        assert_eq!(reconciler.reconcile("worker-a").expect("update"), expected);
+        assert_eq!(
+            fs::read_to_string(plugin.current())
+                .expect("current")
+                .trim(),
+            if ready { &new } else { &old }
+        );
+        assert_eq!(
+            fs::read_to_string(plugin.previous())
+                .expect("previous")
+                .trim(),
+            old
+        );
+        assert!(!plugin.root().join(UPDATE_PENDING_MARKER).exists());
+        assert!(!plugin.root().join(".switching").exists());
+        assert_eq!(
+            reconciler.reconcile("worker-a").expect("repeat"),
+            ReconcileOutcome::Unchanged
+        );
+    }
+}
+#[test]
+fn unhealthy_initial_install_removes_current_without_inventing_previous() {
     let root = Root::new();
     let roots = root.roots();
     roots.initialize().expect("roots");
+    let new = "2".repeat(64);
+    fs::create_dir(roots.release(&new).expect("release")).expect("directory");
     let plugin = roots.plugin("worker-a").expect("plugin");
     fs::create_dir(plugin.root()).expect("record");
-    fs::write(plugin.root().join(UPDATE_PENDING_MARKER), "pending").expect("update");
-    assert!(
+    fs::write(plugin.root().join(UPDATE_PENDING_MARKER), new).expect("intent");
+    assert_eq!(
         Reconciler::new(&roots, Runtime::default())
             .reconcile("worker-a")
-            .is_err()
+            .expect("rollback"),
+        ReconcileOutcome::RolledBack { release: None }
     );
-    assert!(plugin.root().join(UPDATE_PENDING_MARKER).exists());
+    assert!(!plugin.current().exists());
+    assert!(!plugin.previous().exists());
 }

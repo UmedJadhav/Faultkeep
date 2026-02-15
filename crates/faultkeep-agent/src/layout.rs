@@ -349,6 +349,16 @@ pub enum ReconcileOutcome {
     StopPending,
     /// Removal completed and its request marker was cleared.
     Removed,
+    /// The requested release is healthy and published.
+    Updated {
+        /// Published healthy release digest.
+        release: String,
+    },
+    /// The new release was unhealthy and the previous pointer was restored.
+    RolledBack {
+        /// Restored digest, or `None` when an initial installation was removed.
+        release: Option<String>,
+    },
 }
 
 /// Restart-safe, idempotent reconciliation over durable plugin records.
@@ -447,14 +457,7 @@ where
         if plugin.requests.update_pending
             || regular_file_exists(&plugin.layout.marker(SWITCH_JOURNAL))?
         {
-            return Err(runtime_error(
-                "update not introduced in this course stage",
-                plugin.layout.root(),
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "update reconciliation arrives next",
-                ),
-            ));
+            return self.reconcile_update(plugin);
         }
         Ok(ReconcileOutcome::Unchanged)
     }
@@ -489,9 +492,89 @@ where
         )?;
         Ok(ReconcileOutcome::Removed)
     }
+    fn reconcile_update(
+        &mut self,
+        plugin: &DiscoveredPlugin,
+    ) -> Result<ReconcileOutcome, LayoutError> {
+        let journal = read_optional_release(&plugin.layout.marker(SWITCH_JOURNAL))?;
+        let requested = read_optional_release(&plugin.layout.marker(UPDATE_PENDING_MARKER))?;
+        let target = journal
+            .as_deref()
+            .or(requested.as_deref())
+            .ok_or_else(|| LayoutError::MissingUpdateIntent {
+                path: plugin.layout.root().to_path_buf(),
+            })?
+            .to_owned();
+        let release = self.roots.release(&target)?;
+        ensure_directory(&release, "requested release")?;
+
+        let current = read_optional_release(&plugin.layout.current())?;
+        let mut previous = read_optional_release(&plugin.layout.previous())?;
+        if journal.is_none() && current.as_deref() != Some(target.as_str()) {
+            if let Some(ref current_release) = current {
+                write_durable(&plugin.layout.previous(), current_release, &mut self.steps)?;
+                previous = Some(current_release.clone());
+            }
+            write_durable(
+                &plugin.layout.marker(SWITCH_JOURNAL),
+                &target,
+                &mut self.steps,
+            )?;
+        }
+        if current.as_deref() != Some(target.as_str()) {
+            write_durable(&plugin.layout.current(), &target, &mut self.steps)?;
+        }
+
+        if self
+            .runtime
+            .is_ready(&plugin.id, &target)
+            .map_err(|source| {
+                runtime_error("inspect release readiness", plugin.layout.root(), source)
+            })?
+        {
+            remove_durable(&plugin.layout.marker(SWITCH_JOURNAL), &mut self.steps)?;
+            remove_durable(
+                &plugin.layout.marker(UPDATE_PENDING_MARKER),
+                &mut self.steps,
+            )?;
+            return Ok(ReconcileOutcome::Updated { release: target });
+        }
+
+        match previous.as_deref() {
+            Some(rollback) => {
+                write_durable(&plugin.layout.current(), rollback, &mut self.steps)?;
+            }
+            None => remove_durable(&plugin.layout.current(), &mut self.steps)?,
+        }
+        remove_durable(&plugin.layout.marker(SWITCH_JOURNAL), &mut self.steps)?;
+        remove_durable(
+            &plugin.layout.marker(UPDATE_PENDING_MARKER),
+            &mut self.steps,
+        )?;
+        Ok(ReconcileOutcome::RolledBack { release: previous })
+    }
 }
 
-#[cfg(test)]
+fn read_optional_release(path: &Path) -> Result<Option<String>, LayoutError> {
+    if !regular_file_exists(path)? {
+        return Ok(None);
+    }
+    let value = match fs::read_to_string(path) {
+        Ok(value) => value,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(LayoutError::Io {
+                operation: "read durable pointer",
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let value = value.trim();
+    validate_component(value, ComponentKind::Release)?;
+    Ok(Some(value.to_owned()))
+}
+
 fn write_durable<S: StepObserver>(
     path: &Path,
     value: &str,
@@ -708,6 +791,11 @@ pub enum LayoutError {
         /// Rejected path.
         path: PathBuf,
     },
+    /// A switch journal existed without a recoverable target request.
+    MissingUpdateIntent {
+        /// Plugin record missing a recoverable target.
+        path: PathBuf,
+    },
     /// A filesystem or runtime operation failed.
     Io {
         /// Operation being attempted.
@@ -768,6 +856,9 @@ impl fmt::Display for LayoutError {
             ),
             Self::UnsafePath { path } => {
                 write!(formatter, "unsafe internal path {}", path.display())
+            }
+            Self::MissingUpdateIntent { path } => {
+                write!(formatter, "missing update intent for {}", path.display())
             }
             Self::Io {
                 operation,
