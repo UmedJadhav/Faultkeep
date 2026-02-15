@@ -1,9 +1,84 @@
 //! Configuration boundaries before introducing protobuf and framing.
 
 use faultkeep_agent::protocol::{
+    DecodedMessageKind, Envelope, MessageKind, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+};
+use faultkeep_agent::protocol::{
     ProtocolCompatibility, ProtocolError, ProtocolLimits, StreamPolicy,
 };
+use prost::Message;
 use std::time::Duration;
+
+#[test]
+fn current_envelope_is_an_unpopulated_versioned_template() {
+    let envelope = Envelope::current();
+    assert_eq!(envelope.protocol_major, PROTOCOL_MAJOR);
+    assert_eq!(envelope.protocol_minor, PROTOCOL_MINOR);
+    assert_eq!(
+        envelope.kind(),
+        DecodedMessageKind::Known(MessageKind::Unspecified)
+    );
+    assert!(envelope.plugin_id.is_empty());
+    assert_eq!(envelope.generation, 0);
+    assert_eq!(envelope.request_id, 0);
+    assert_eq!(envelope.deadline_unix_ms, 0);
+    assert!(envelope.payload_type.is_empty());
+    assert!(envelope.payload_bytes.is_empty());
+    assert!(envelope.trace_parent.is_empty());
+}
+
+#[test]
+fn stable_tags_and_unknown_kinds_survive_protobuf_round_trip() {
+    let message = Envelope {
+        protocol_major: 1,
+        protocol_minor: 1,
+        plugin_id: "p".into(),
+        generation: 2,
+        request_id: 3,
+        message_kind: 99,
+        deadline_unix_ms: 4,
+        payload_type: "t".into(),
+        payload_bytes: vec![5],
+        trace_parent: "x".into(),
+    };
+    let mut bytes = message.encode_to_vec();
+    assert_eq!(
+        bytes,
+        [
+            8, 1, 16, 1, 26, 1, b'p', 32, 2, 40, 3, 48, 99, 56, 4, 66, 1, b't', 74, 1, 5, 82, 1,
+            b'x'
+        ]
+    );
+    bytes.extend([0x98, 0x06, 0x2a]);
+    let decoded = Envelope::decode(bytes.as_slice()).expect("unknown fields are accepted");
+    assert_eq!(decoded, message);
+    assert_eq!(decoded.kind(), DecodedMessageKind::Unknown(99));
+}
+
+#[test]
+fn every_known_kind_retains_its_numeric_wire_value() {
+    for kind in [
+        MessageKind::Unspecified,
+        MessageKind::Registration,
+        MessageKind::Request,
+        MessageKind::Response,
+        MessageKind::Event,
+        MessageKind::Keepalive,
+    ] {
+        let message = Envelope {
+            message_kind: kind as i32,
+            ..Envelope::current()
+        };
+        assert_eq!(message.kind(), DecodedMessageKind::Known(kind));
+    }
+    for number in [-1, i32::MIN, i32::MAX] {
+        let message = Envelope {
+            message_kind: number,
+            ..Envelope::current()
+        };
+        assert_eq!(message.kind(), DecodedMessageKind::Unknown(number));
+    }
+}
 
 #[test]
 fn compatibility_accepts_future_minor_but_rejects_old_minor_and_other_major() {
