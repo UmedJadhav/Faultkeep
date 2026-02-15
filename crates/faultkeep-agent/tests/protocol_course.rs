@@ -1,5 +1,6 @@
 //! Configuration boundaries before introducing protobuf and framing.
 
+use faultkeep_agent::protocol::FrameEncoder;
 use faultkeep_agent::protocol::{
     DecodedMessageKind, Envelope, MessageKind, PROTOCOL_MAJOR, PROTOCOL_MINOR,
 };
@@ -7,6 +8,80 @@ use faultkeep_agent::protocol::{
     ProtocolCompatibility, ProtocolError, ProtocolLimits, StreamPolicy,
 };
 use prost::Message;
+
+#[test]
+fn encoder_prefix_counts_only_the_protobuf_and_body_round_trips() {
+    let message = valid_message();
+    let encoder = FrameEncoder::new(ProtocolCompatibility::default(), ProtocolLimits::default())
+        .expect("default limits are valid");
+    let frame = encoder.encode(&message).expect("valid envelope encodes");
+    assert_eq!(
+        &frame[..4],
+        &u32::try_from(message.encoded_len())
+            .expect("tiny message")
+            .to_be_bytes()
+    );
+    assert_eq!(&frame[4..], message.encode_to_vec());
+    assert_eq!(
+        Envelope::decode(&frame[4..]).expect("valid protobuf"),
+        message
+    );
+}
+
+#[test]
+fn encoder_validates_configuration_and_envelope_before_emitting_bytes() {
+    let compatibility = ProtocolCompatibility::default();
+    assert!(matches!(
+        FrameEncoder::new(
+            compatibility,
+            ProtocolLimits {
+                max_frame_bytes: 0,
+                ..ProtocolLimits::default()
+            }
+        ),
+        Err(ProtocolError::InvalidConfiguration)
+    ));
+    let encoder =
+        FrameEncoder::new(compatibility, ProtocolLimits::default()).expect("valid limits");
+    assert!(matches!(
+        encoder.encode(&Envelope::current()),
+        Err(ProtocolError::MissingField("plugin_id"))
+    ));
+    let message = Envelope {
+        protocol_major: PROTOCOL_MAJOR + 1,
+        ..valid_message()
+    };
+    assert!(matches!(
+        encoder.encode(&message),
+        Err(ProtocolError::IncompatibleVersion { .. })
+    ));
+}
+
+#[test]
+fn encoder_accepts_exact_message_limit_and_reports_total_overhead() {
+    let message = valid_message();
+    let length = message.encoded_len();
+    let limits = ProtocolLimits {
+        max_frame_bytes: length,
+        max_message_bytes: length,
+        max_payload_bytes: 1,
+        ..ProtocolLimits::default()
+    };
+    let encoder =
+        FrameEncoder::new(ProtocolCompatibility::default(), limits).expect("valid limits");
+    assert_eq!(
+        encoder.encode(&message).expect("exact limit").len(),
+        length + 4
+    );
+    let bigger = Envelope {
+        payload_bytes: vec![0],
+        ..message
+    };
+    assert!(matches!(
+        encoder.encode(&bigger),
+        Err(ProtocolError::MessageTooLarge { .. })
+    ));
+}
 
 fn valid_message() -> Envelope {
     Envelope {

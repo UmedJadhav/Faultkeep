@@ -300,6 +300,56 @@ impl Default for StreamPolicy {
     }
 }
 
+/// Encodes validated envelopes as big-endian length-prefixed protobuf frames.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameEncoder {
+    compatibility: ProtocolCompatibility,
+    limits: ProtocolLimits,
+}
+
+impl FrameEncoder {
+    /// Creates an encoder after validating its limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::InvalidConfiguration`] for inconsistent limits.
+    pub fn new(
+        compatibility: ProtocolCompatibility,
+        limits: ProtocolLimits,
+    ) -> Result<Self, ProtocolError> {
+        limits.validate()?;
+        Ok(Self {
+            compatibility,
+            limits,
+        })
+    }
+
+    /// Encodes one envelope with a four-byte length prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError`] when validation fails, the frame is too large,
+    /// or protobuf encoding fails.
+    pub fn encode(&self, envelope: &Envelope) -> Result<Vec<u8>, ProtocolError> {
+        envelope.validate(self.compatibility, self.limits)?;
+        let encoded_len = envelope.encoded_len();
+        if encoded_len > self.limits.max_frame_bytes {
+            return Err(ProtocolError::FrameTooLarge {
+                actual: encoded_len,
+                maximum: self.limits.max_frame_bytes,
+            });
+        }
+        let wire_len = u32::try_from(encoded_len).map_err(|_| ProtocolError::FrameTooLarge {
+            actual: encoded_len,
+            maximum: u32::MAX as usize,
+        })?;
+        let mut frame = Vec::with_capacity(4 + encoded_len);
+        frame.extend_from_slice(&wire_len.to_be_bytes());
+        envelope.encode(&mut frame).map_err(ProtocolError::Encode)?;
+        Ok(frame)
+    }
+}
+
 /// Wire-protocol failure.
 #[derive(Debug)]
 #[non_exhaustive]
