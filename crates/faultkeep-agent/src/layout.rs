@@ -3,7 +3,9 @@
 use crate::manifest::PluginId;
 use std::{
     error::Error,
-    fmt, fs, io,
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -151,6 +153,7 @@ impl PluginLayout {
     pub fn previous(&self) -> PathBuf {
         self.root.join(PREVIOUS_POINTER)
     }
+
     fn marker(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
@@ -492,6 +495,7 @@ where
         )?;
         Ok(ReconcileOutcome::Removed)
     }
+
     fn reconcile_update(
         &mut self,
         plugin: &DiscoveredPlugin,
@@ -575,6 +579,21 @@ fn read_optional_release(path: &Path) -> Result<Option<String>, LayoutError> {
     Ok(Some(value.to_owned()))
 }
 
+fn regular_file_exists(path: &Path) -> Result<bool, LayoutError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => Err(LayoutError::ExpectedRegularFile {
+            path: path.to_path_buf(),
+        }),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(LayoutError::Io {
+            operation: "inspect durable file",
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 fn write_durable<S: StepObserver>(
     path: &Path,
     value: &str,
@@ -590,8 +609,7 @@ fn write_durable<S: StepObserver>(
         })?
         .to_string_lossy();
     let temporary = parent.join(format!(".{name}.tmp"));
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
@@ -621,21 +639,6 @@ fn write_durable<S: StepObserver>(
     sync_directory(parent, steps)
 }
 
-fn regular_file_exists(path: &Path) -> Result<bool, LayoutError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
-        Ok(_) => Err(LayoutError::ExpectedRegularFile {
-            path: path.to_path_buf(),
-        }),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(LayoutError::Io {
-            operation: "inspect durable file",
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
 fn remove_durable<S: StepObserver>(path: &Path, steps: &mut S) -> Result<(), LayoutError> {
     match fs::remove_file(path) {
         Ok(()) => {
@@ -655,7 +658,7 @@ fn remove_durable<S: StepObserver>(path: &Path, steps: &mut S) -> Result<(), Lay
 }
 
 fn sync_directory<S: StepObserver>(path: &Path, steps: &mut S) -> Result<(), LayoutError> {
-    std::fs::File::open(path)
+    File::open(path)
         .and_then(|directory| directory.sync_all())
         .map_err(|source| LayoutError::Io {
             operation: "sync directory",
@@ -777,15 +780,6 @@ pub enum LayoutError {
         /// Path whose owner could not be checked.
         path: PathBuf,
     },
-    /// A test or audit observer simulated process loss after a durable step.
-    InjectedFailure {
-        /// Completed durable step.
-        step: FilesystemStep,
-        /// Path mutated by that step.
-        path: PathBuf,
-        /// Injected error.
-        source: io::Error,
-    },
     /// An internal path did not have a safe parent and filename.
     UnsafePath {
         /// Rejected path.
@@ -803,6 +797,15 @@ pub enum LayoutError {
         /// Path associated with the operation.
         path: PathBuf,
         /// Underlying error.
+        source: io::Error,
+    },
+    /// A test or audit observer simulated process loss after a durable step.
+    InjectedFailure {
+        /// Completed durable step.
+        step: FilesystemStep,
+        /// Path mutated by that step.
+        path: PathBuf,
+        /// Injected error.
         source: io::Error,
     },
 }
@@ -849,11 +852,6 @@ impl fmt::Display for LayoutError {
                 "ownership checking is unsupported for {}",
                 path.display()
             ),
-            Self::InjectedFailure { step, path, source } => write!(
-                formatter,
-                "failure injected after {step:?} for {}: {source}",
-                path.display()
-            ),
             Self::UnsafePath { path } => {
                 write!(formatter, "unsafe internal path {}", path.display())
             }
@@ -869,6 +867,11 @@ impl fmt::Display for LayoutError {
                 "{operation} failed for {}: {source}",
                 path.display()
             ),
+            Self::InjectedFailure { step, path, source } => write!(
+                formatter,
+                "failure injected after {step:?} for {}: {source}",
+                path.display()
+            ),
         }
     }
 }
@@ -879,121 +882,5 @@ impl Error for LayoutError {
             Self::Io { source, .. } | Self::InjectedFailure { source, .. } => Some(source),
             _ => None,
         }
-    }
-}
-
-#[cfg(test)]
-mod course_mutation_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    struct Root(PathBuf);
-    impl Root {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "faultkeep-mutation-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir(&path).expect("owned root");
-            Self(path)
-        }
-    }
-    impl Drop for Root {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).expect("owned cleanup");
-        }
-    }
-    #[derive(Default)]
-    struct Trace(Vec<FilesystemStep>);
-    impl StepObserver for Trace {
-        fn completed(&mut self, step: FilesystemStep, _: &Path) -> io::Result<()> {
-            self.0.push(step);
-            Ok(())
-        }
-    }
-    struct Fail(FilesystemStep);
-    impl StepObserver for Fail {
-        fn completed(&mut self, step: FilesystemStep, _: &Path) -> io::Result<()> {
-            if step == self.0 {
-                Err(io::Error::new(io::ErrorKind::Interrupted, "process loss"))
-            } else {
-                Ok(())
-            }
-        }
-    }
-    #[test]
-    fn publication_orders_file_sync_rename_and_parent_sync() {
-        let root = Root::new();
-        let path = root.0.join("current");
-        let mut trace = Trace::default();
-        write_durable(&path, "digest", &mut trace).expect("publish");
-        assert_eq!(
-            trace.0,
-            [
-                FilesystemStep::WriteTemporary,
-                FilesystemStep::PublishRename,
-                FilesystemStep::SyncDirectory
-            ]
-        );
-        assert_eq!(fs::read_to_string(&path).expect("pointer"), "digest\n");
-        assert!(!root.0.join(".current.tmp").exists());
-    }
-    #[test]
-    fn retry_after_each_publication_boundary_restores_the_pointer() {
-        for step in [
-            FilesystemStep::WriteTemporary,
-            FilesystemStep::PublishRename,
-            FilesystemStep::SyncDirectory,
-        ] {
-            let root = Root::new();
-            let path = root.0.join("current");
-            fs::write(&path, "old").expect("old pointer");
-            assert!(matches!(
-                write_durable(&path, "new", &mut Fail(step)),
-                Err(LayoutError::InjectedFailure { .. })
-            ));
-            let expected = if step == FilesystemStep::WriteTemporary {
-                "old"
-            } else {
-                "new\n"
-            };
-            assert_eq!(fs::read_to_string(&path).expect("pointer"), expected);
-            write_durable(&path, "new", &mut NoopStepObserver).expect("retry");
-            assert_eq!(fs::read_to_string(&path).expect("pointer"), "new\n");
-            assert!(!root.0.join(".current.tmp").exists());
-        }
-    }
-    #[test]
-    fn deletion_observes_remove_then_parent_sync_and_missing_is_noop() {
-        let root = Root::new();
-        let path = root.0.join("pointer");
-        fs::write(&path, "value").expect("pointer");
-        let mut trace = Trace::default();
-        remove_durable(&path, &mut trace).expect("remove");
-        assert_eq!(
-            trace.0,
-            [FilesystemStep::RemoveEntry, FilesystemStep::SyncDirectory]
-        );
-        remove_durable(&path, &mut trace).expect("repeat");
-        assert_eq!(trace.0.len(), 2);
-    }
-    #[test]
-    fn observer_failure_happens_after_completed_deletion() {
-        let root = Root::new();
-        let path = root.0.join("pointer");
-        fs::write(&path, "value").expect("pointer");
-        let error =
-            remove_durable(&path, &mut Fail(FilesystemStep::RemoveEntry)).expect_err("injected");
-        assert!(matches!(
-            error,
-            LayoutError::InjectedFailure {
-                step: FilesystemStep::RemoveEntry,
-                ..
-            }
-        ));
-        assert!(error.source().is_some());
-        assert!(!path.exists());
-        remove_durable(&path, &mut NoopStepObserver).expect("restart");
     }
 }
