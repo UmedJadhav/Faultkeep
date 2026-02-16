@@ -1,6 +1,124 @@
 //! Configuration boundaries before introducing protobuf and framing.
 
+use faultkeep_agent::protocol::FrameDecoder;
 use faultkeep_agent::protocol::FrameEncoder;
+
+fn decoder(limits: ProtocolLimits) -> FrameDecoder {
+    FrameDecoder::new(ProtocolCompatibility::default(), limits).expect("valid limits")
+}
+
+#[test]
+fn decoder_retains_every_partial_boundary_and_reports_exact_eof_counts() {
+    let limits = ProtocolLimits::default();
+    let message = valid_message();
+    let frame = FrameEncoder::new(ProtocolCompatibility::default(), limits)
+        .expect("valid limits")
+        .encode(&message)
+        .expect("valid message");
+    for split in 0..=frame.len() {
+        let mut decoder = decoder(limits);
+        let mut output = decoder.feed(&frame[..split]).expect("partial input");
+        if split > 0 && split < frame.len() {
+            let expected = if split < 4 { 4 } else { frame.len() };
+            assert!(
+                matches!(decoder.finish(), Err(ProtocolError::UnexpectedEof { buffered, expected: actual }) if buffered == split && actual == expected)
+            );
+        } else {
+            assert!(decoder.finish().is_ok());
+        }
+        output.extend(decoder.feed(&frame[split..]).expect("remaining input"));
+        assert_eq!(output.as_slice(), std::slice::from_ref(&message));
+        assert!(decoder.finish().is_ok());
+    }
+}
+
+#[test]
+fn decoder_rejects_announced_lengths_and_remains_poisoned() {
+    let limits = ProtocolLimits {
+        max_frame_bytes: 32,
+        max_message_bytes: 16,
+        max_payload_bytes: 8,
+        ..ProtocolLimits::default()
+    };
+    for length in [0_u32, 17, 33, u32::MAX] {
+        let mut decoder = decoder(limits);
+        let error = decoder
+            .feed(&length.to_be_bytes())
+            .expect_err("rejected header");
+        match length {
+            0 => assert!(matches!(error, ProtocolError::EmptyFrame)),
+            17 => assert!(matches!(
+                error,
+                ProtocolError::MessageTooLarge {
+                    actual: 17,
+                    maximum: 16
+                }
+            )),
+            _ => assert!(matches!(
+                error,
+                ProtocolError::FrameTooLarge { maximum: 32, .. }
+            )),
+        }
+        assert!(matches!(
+            decoder.feed(&[]),
+            Err(ProtocolError::DecoderPoisoned)
+        ));
+        assert!(matches!(
+            decoder.finish(),
+            Err(ProtocolError::DecoderPoisoned)
+        ));
+    }
+}
+
+#[test]
+fn malformed_protobuf_and_invalid_envelopes_poison_the_stream() {
+    for protobuf in [vec![0xff], Envelope::current().encode_to_vec()] {
+        let mut bytes = u32::try_from(protobuf.len())
+            .expect("tiny body")
+            .to_be_bytes()
+            .to_vec();
+        bytes.extend(&protobuf);
+        let mut decoder = decoder(ProtocolLimits::default());
+        let error = decoder.feed(&bytes).expect_err("invalid body");
+        if protobuf == [0xff] {
+            assert!(matches!(error, ProtocolError::Decode(_)));
+            assert!(std::error::Error::source(&error).is_some());
+        } else {
+            assert!(matches!(error, ProtocolError::MissingField("plugin_id")));
+        }
+        assert!(matches!(
+            decoder.feed(&[]),
+            Err(ProtocolError::DecoderPoisoned)
+        ));
+    }
+}
+
+#[test]
+fn decoder_returns_multiple_complete_frames_and_keeps_a_partial_tail() {
+    let limits = ProtocolLimits::default();
+    let message = valid_message();
+    let frame = FrameEncoder::new(ProtocolCompatibility::default(), limits)
+        .expect("valid limits")
+        .encode(&message)
+        .expect("valid message");
+    let mut input = frame.clone();
+    input.extend(&frame);
+    input.extend(&frame[..2]);
+    let mut decoder = decoder(limits);
+    assert_eq!(
+        decoder.feed(&input).expect("complete frames"),
+        [message.clone(), message.clone()]
+    );
+    assert!(matches!(
+        decoder.finish(),
+        Err(ProtocolError::UnexpectedEof {
+            buffered: 2,
+            expected: 4
+        })
+    ));
+    assert_eq!(decoder.feed(&frame[2..]).expect("complete tail"), [message]);
+    assert!(decoder.finish().is_ok());
+}
 use faultkeep_agent::protocol::{
     DecodedMessageKind, Envelope, MessageKind, PROTOCOL_MAJOR, PROTOCOL_MINOR,
 };

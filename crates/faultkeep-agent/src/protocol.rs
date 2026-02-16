@@ -350,6 +350,147 @@ impl FrameEncoder {
     }
 }
 
+/// Stateful decoder for a length-prefixed protobuf stream.
+///
+/// All partial header and payload bytes are owned by the decoder. Dropping a
+/// read future between calls therefore cannot discard protocol state.
+#[derive(Debug)]
+pub struct FrameDecoder {
+    compatibility: ProtocolCompatibility,
+    limits: ProtocolLimits,
+    header: [u8; 4],
+    header_len: usize,
+    expected_len: Option<usize>,
+    frame: Vec<u8>,
+    poisoned: bool,
+}
+
+impl FrameDecoder {
+    /// Creates a decoder after validating its limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::InvalidConfiguration`] for inconsistent limits.
+    pub fn new(
+        compatibility: ProtocolCompatibility,
+        limits: ProtocolLimits,
+    ) -> Result<Self, ProtocolError> {
+        limits.validate()?;
+        Ok(Self {
+            compatibility,
+            limits,
+            header: [0; 4],
+            header_len: 0,
+            expected_len: None,
+            frame: Vec::new(),
+            poisoned: false,
+        })
+    }
+
+    /// Consumes any number of stream bytes and returns every complete envelope.
+    ///
+    /// Partial headers and payloads remain buffered for the next call. The
+    /// decoder allocates no more than the configured maximum frame size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError`] for malformed or oversized input. Such an error
+    /// poisons the decoder because the stream can no longer be resynchronized.
+    pub fn feed(&mut self, input: &[u8]) -> Result<Vec<Envelope>, ProtocolError> {
+        if self.poisoned {
+            return Err(ProtocolError::DecoderPoisoned);
+        }
+
+        match self.feed_inner(input) {
+            Ok(envelopes) => Ok(envelopes),
+            Err(error) => {
+                self.poisoned = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Reports whether the stream ended at a frame boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::UnexpectedEof`] when a header or payload is
+    /// incomplete, or [`ProtocolError::DecoderPoisoned`] after an earlier error.
+    pub fn finish(&self) -> Result<(), ProtocolError> {
+        if self.poisoned {
+            return Err(ProtocolError::DecoderPoisoned);
+        }
+        if self.header_len != 0 || self.expected_len.is_some() {
+            return Err(ProtocolError::UnexpectedEof {
+                buffered: self.header_len + self.frame.len(),
+                expected: self.expected_len.map_or(4, |length| 4 + length),
+            });
+        }
+        Ok(())
+    }
+
+    fn feed_inner(&mut self, input: &[u8]) -> Result<Vec<Envelope>, ProtocolError> {
+        let mut envelopes = Vec::new();
+        let mut cursor = 0;
+
+        while cursor < input.len() {
+            if self.expected_len.is_none() {
+                let needed = 4 - self.header_len;
+                let copied = needed.min(input.len() - cursor);
+                self.header[self.header_len..self.header_len + copied]
+                    .copy_from_slice(&input[cursor..cursor + copied]);
+                self.header_len += copied;
+                cursor += copied;
+
+                if self.header_len != 4 {
+                    continue;
+                }
+
+                let frame_len = u32::from_be_bytes(self.header) as usize;
+                if frame_len == 0 {
+                    return Err(ProtocolError::EmptyFrame);
+                }
+                if frame_len > self.limits.max_frame_bytes {
+                    return Err(ProtocolError::FrameTooLarge {
+                        actual: frame_len,
+                        maximum: self.limits.max_frame_bytes,
+                    });
+                }
+                if frame_len > self.limits.max_message_bytes {
+                    return Err(ProtocolError::MessageTooLarge {
+                        actual: frame_len,
+                        maximum: self.limits.max_message_bytes,
+                    });
+                }
+                self.frame.clear();
+                self.frame.reserve(frame_len);
+                self.expected_len = Some(frame_len);
+            }
+
+            let expected_len = self
+                .expected_len
+                .expect("a complete header always establishes a frame length");
+            let needed = expected_len - self.frame.len();
+            let copied = needed.min(input.len() - cursor);
+            self.frame
+                .extend_from_slice(&input[cursor..cursor + copied]);
+            cursor += copied;
+
+            if self.frame.len() == expected_len {
+                let encoded = std::mem::take(&mut self.frame);
+                self.expected_len = None;
+                self.header_len = 0;
+                let envelope =
+                    Envelope::decode(encoded.as_slice()).map_err(ProtocolError::Decode)?;
+                envelope.validate(self.compatibility, self.limits)?;
+                envelopes.push(envelope);
+            }
+        }
+
+        Ok(envelopes)
+    }
+}
+
 /// Wire-protocol failure.
 #[derive(Debug)]
 #[non_exhaustive]
