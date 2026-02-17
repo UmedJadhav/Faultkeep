@@ -1,4 +1,4 @@
-//! Versioned correlation schema and resource contracts for local agent streams.
+//! Versioned, bounded wire protocol for local agent streams.
 
 use prost::Message;
 use std::{error::Error, fmt, num::NonZeroUsize, time::Duration};
@@ -75,6 +75,7 @@ impl Envelope {
             DecodedMessageKind::Known,
         )
     }
+
     /// Checks version, identity, and configured message limits.
     ///
     /// Unknown protobuf fields, payload types, and message-kind values are
