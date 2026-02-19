@@ -1,11 +1,163 @@
 //! Portable tests for local launch identity contracts.
 
 use faultkeep_agent::admission::{
-    AdmittedIdentity, FirstMessage, Generation, LaunchExpectation, PeerCredentials,
-    ProcessIdentity, Registration,
+    AdmissionError, AdmissionRegistry, AdmittedIdentity, FirstMessage, Generation,
+    LaunchExpectation, PeerCredentials, ProcessIdentity, Registration,
 };
 use faultkeep_agent::manifest::PluginId;
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Duration;
 use std::time::Instant;
+
+fn launch(value: u64, expires_at: Instant) -> LaunchExpectation {
+    LaunchExpectation {
+        plugin: PluginId::new("worker").expect("valid plugin"),
+        generation: Generation::new(value).expect("nonzero"),
+        process: ProcessIdentity::new(123, value).expect("valid process"),
+        uid: 456,
+        gid: 789,
+        expires_at,
+    }
+}
+
+fn peer() -> PeerCredentials {
+    PeerCredentials {
+        pid: 123,
+        uid: 456,
+        gid: 789,
+    }
+}
+
+fn claim(expected: &LaunchExpectation) -> FirstMessage<'_> {
+    FirstMessage::Registration(Registration {
+        plugin: &expected.plugin,
+        generation: expected.generation,
+    })
+}
+
+#[test]
+fn rejection_does_not_consume_but_success_and_expiry_do() {
+    let now = Instant::now();
+    let expected = launch(1, now + Duration::from_secs(1));
+    let registry = AdmissionRegistry::new();
+    registry.install(expected.clone()).expect("install");
+    assert_eq!(
+        registry.admit(FirstMessage::Other, peer(), now),
+        Err(AdmissionError::RegistrationRequired)
+    );
+    let mismatches = [
+        (
+            PeerCredentials { pid: 124, ..peer() },
+            AdmissionError::ProcessMismatch,
+        ),
+        (
+            PeerCredentials { uid: 457, ..peer() },
+            AdmissionError::UserMismatch,
+        ),
+        (
+            PeerCredentials { gid: 790, ..peer() },
+            AdmissionError::GroupMismatch,
+        ),
+    ];
+    for (wrong, error) in mismatches {
+        assert_eq!(registry.admit(claim(&expected), wrong, now), Err(error));
+    }
+    let unknown = PluginId::new("unknown").expect("valid");
+    assert_eq!(
+        registry.admit(
+            FirstMessage::Registration(Registration {
+                plugin: &unknown,
+                generation: expected.generation
+            }),
+            peer(),
+            now
+        ),
+        Err(AdmissionError::NoExpectation)
+    );
+    let admitted = registry
+        .admit(claim(&expected), peer(), now)
+        .expect("admit");
+    assert_eq!(admitted.process, expected.process);
+    assert_eq!(
+        registry.admit(claim(&expected), peer(), now),
+        Err(AdmissionError::NoExpectation)
+    );
+    let expired = launch(2, now);
+    registry.install(expired.clone()).expect("install");
+    assert_eq!(
+        registry.admit(claim(&expired), peer(), now),
+        Err(AdmissionError::ExpectationExpired)
+    );
+    assert_eq!(
+        registry.admit(claim(&expired), peer(), now),
+        Err(AdmissionError::NoExpectation)
+    );
+}
+
+#[test]
+fn replacements_fence_previously_decoded_claims() {
+    let now = Instant::now();
+    let old = launch(1, now + Duration::from_secs(1));
+    let next = launch(2, old.expires_at);
+    let registry = AdmissionRegistry::new();
+    registry.install(old.clone()).expect("install");
+    let decoded = claim(&old);
+    registry.install(next.clone()).expect("replace");
+    assert_eq!(
+        registry.admit(decoded, peer(), now),
+        Err(AdmissionError::GenerationMismatch)
+    );
+    for stale in [old, next.clone()] {
+        assert_eq!(
+            registry.install(stale.clone()),
+            Err(AdmissionError::StaleExpectation {
+                current: next.generation,
+                proposed: stale.generation
+            })
+        );
+    }
+    assert_eq!(
+        registry
+            .admit(claim(&next), peer(), now)
+            .expect("admit")
+            .process
+            .nonce(),
+        2
+    );
+}
+
+#[test]
+fn concurrent_claims_have_one_winner() {
+    let now = Instant::now();
+    let expected = launch(1, now + Duration::from_secs(1));
+    let registry = Arc::new(AdmissionRegistry::new());
+    registry.install(expected.clone()).expect("install");
+    let barrier = Arc::new(Barrier::new(8));
+    let racers: Vec<_> = (0..8)
+        .map(|_| {
+            let registry = Arc::clone(&registry);
+            let barrier = Arc::clone(&barrier);
+            let expected = expected.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                registry.admit(claim(&expected), peer(), now)
+            })
+        })
+        .collect();
+    let outcomes: Vec<_> = racers
+        .into_iter()
+        .map(|racer| racer.join().expect("join"))
+        .collect();
+    assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|result| **result == Err(AdmissionError::NoExpectation))
+            .count(),
+        7
+    );
+}
 
 #[test]
 fn generations_are_nonzero_and_ordered() {

@@ -1,6 +1,10 @@
 //! One-shot admission for locally launched plugin processes.
 
 use crate::manifest::PluginId;
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 /// A monotonically increasing plugin process generation.
@@ -112,3 +116,150 @@ pub struct AdmittedIdentity {
     /// Stable identity of the launched process.
     pub process: ProcessIdentity,
 }
+/// Atomic store for current, unconsumed launch expectations.
+#[derive(Debug, Default)]
+pub struct AdmissionRegistry {
+    expectations: Mutex<BTreeMap<PluginId, LaunchExpectation>>,
+}
+
+impl AdmissionRegistry {
+    /// Creates an empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Installs a launch expectation, replacing only an older generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdmissionError::StaleExpectation`] if the same or a newer
+    /// generation is already current, or [`AdmissionError::RegistryPoisoned`]
+    /// if a prior panic poisoned the registry.
+    pub fn install(&self, expectation: LaunchExpectation) -> Result<(), AdmissionError> {
+        let mut expectations = self.lock()?;
+        if let Some(current) = expectations.get(&expectation.plugin)
+            && current.generation >= expectation.generation
+        {
+            return Err(AdmissionError::StaleExpectation {
+                current: current.generation,
+                proposed: expectation.generation,
+            });
+        }
+        expectations.insert(expectation.plugin.clone(), expectation);
+        Ok(())
+    }
+
+    /// Authenticates and atomically consumes the expectation for a stream.
+    ///
+    /// The caller must invoke this exactly once for the first decoded message.
+    /// Failed authentication never consumes a live expectation. An expired
+    /// expectation is removed immediately and cannot be replayed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection when the first message is not registration,
+    /// no current expectation exists, the deadline passed, or any reported or
+    /// kernel-authenticated identity component differs.
+    pub fn admit(
+        &self,
+        first: FirstMessage<'_>,
+        peer: PeerCredentials,
+        now: Instant,
+    ) -> Result<AdmittedIdentity, AdmissionError> {
+        let FirstMessage::Registration(registration) = first else {
+            return Err(AdmissionError::RegistrationRequired);
+        };
+        let mut expectations = self.lock()?;
+        let Some(expected) = expectations.get(registration.plugin) else {
+            return Err(AdmissionError::NoExpectation);
+        };
+        if now >= expected.expires_at {
+            expectations.remove(registration.plugin);
+            return Err(AdmissionError::ExpectationExpired);
+        }
+        if registration.generation != expected.generation {
+            return Err(AdmissionError::GenerationMismatch);
+        }
+        if peer.pid != expected.process.pid() {
+            return Err(AdmissionError::ProcessMismatch);
+        }
+        if peer.uid != expected.uid {
+            return Err(AdmissionError::UserMismatch);
+        }
+        if peer.gid != expected.gid {
+            return Err(AdmissionError::GroupMismatch);
+        }
+
+        let consumed = expectations
+            .remove(registration.plugin)
+            .ok_or(AdmissionError::NoExpectation)?;
+        Ok(AdmittedIdentity {
+            plugin: consumed.plugin,
+            generation: consumed.generation,
+            process: consumed.process,
+        })
+    }
+
+    fn lock(
+        &self,
+    ) -> Result<MutexGuard<'_, BTreeMap<PluginId, LaunchExpectation>>, AdmissionError> {
+        self.expectations
+            .lock()
+            .map_err(|_| AdmissionError::RegistryPoisoned)
+    }
+}
+
+/// A peer-admission rejection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AdmissionError {
+    /// The first message was not registration.
+    RegistrationRequired,
+    /// The registration did not contain a valid plugin or generation.
+    InvalidRegistration,
+    /// No launch expectation exists for the reported plugin.
+    NoExpectation,
+    /// The launch expectation reached its deadline.
+    ExpectationExpired,
+    /// The reported generation is not current.
+    GenerationMismatch,
+    /// The kernel-authenticated PID differs from the launched process.
+    ProcessMismatch,
+    /// The kernel-authenticated UID differs from the launch identity.
+    UserMismatch,
+    /// The kernel-authenticated GID differs from the launch identity.
+    GroupMismatch,
+    /// An expectation attempted to replace the same or a newer generation.
+    StaleExpectation {
+        /// Current generation.
+        current: Generation,
+        /// Rejected generation.
+        proposed: Generation,
+    },
+    /// A prior panic poisoned the registry lock.
+    RegistryPoisoned,
+}
+
+impl fmt::Display for AdmissionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RegistrationRequired => {
+                formatter.write_str("registration must be the first message")
+            }
+            Self::InvalidRegistration => formatter.write_str("registration identity is invalid"),
+            Self::NoExpectation => formatter.write_str("no current launch expectation"),
+            Self::ExpectationExpired => formatter.write_str("launch expectation expired"),
+            Self::GenerationMismatch => {
+                formatter.write_str("registration generation does not match")
+            }
+            Self::ProcessMismatch => formatter.write_str("peer process does not match"),
+            Self::UserMismatch => formatter.write_str("peer user does not match"),
+            Self::GroupMismatch => formatter.write_str("peer group does not match"),
+            Self::StaleExpectation { .. } => formatter.write_str("launch expectation is not newer"),
+            Self::RegistryPoisoned => formatter.write_str("admission registry is poisoned"),
+        }
+    }
+}
+
+impl Error for AdmissionError {}
