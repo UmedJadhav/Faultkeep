@@ -1,9 +1,13 @@
 //! One-shot admission for locally launched plugin processes.
 
-use crate::manifest::PluginId;
+use crate::{
+    manifest::PluginId,
+    protocol::{DecodedMessageKind, Envelope, MessageKind},
+};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::io;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -69,6 +73,39 @@ pub struct PeerCredentials {
     pub uid: u32,
     /// Peer primary group ID.
     pub gid: u32,
+}
+
+impl PeerCredentials {
+    /// Reads the credentials captured by Linux when the socket connected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operating-system error when the descriptor is not a
+    /// connected socket or its peer credentials cannot be read.
+    #[cfg(target_os = "linux")]
+    pub fn from_socket(socket: impl std::os::fd::AsFd) -> io::Result<Self> {
+        let credentials = rustix::net::sockopt::socket_peercred(socket)?;
+        let pid = u32::try_from(credentials.pid.as_raw_pid())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "peer PID is negative"))?;
+        Ok(Self {
+            pid,
+            uid: credentials.uid.as_raw(),
+            gid: credentials.gid.as_raw(),
+        })
+    }
+
+    /// Reports that peer credential acquisition is unavailable off Linux.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`io::ErrorKind::Unsupported`].
+    #[cfg(not(target_os = "linux"))]
+    pub fn from_socket(_socket: impl std::os::fd::AsFd) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "peer credentials require Linux",
+        ))
+    }
 }
 
 /// A one-shot authorization created for a newly launched process.
@@ -199,6 +236,37 @@ impl AdmissionRegistry {
             generation: consumed.generation,
             process: consumed.process,
         })
+    }
+
+    /// Authenticates the first decoded protocol envelope and atomically consumes
+    /// its launch expectation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed rejection if the envelope is not a well-formed
+    /// registration or its reported and kernel-authenticated identity does not
+    /// match the current launch expectation.
+    pub fn admit_envelope(
+        &self,
+        envelope: &Envelope,
+        peer: PeerCredentials,
+        now: Instant,
+    ) -> Result<AdmittedIdentity, AdmissionError> {
+        if envelope.kind() != DecodedMessageKind::Known(MessageKind::Registration) {
+            return Err(AdmissionError::RegistrationRequired);
+        }
+        let plugin =
+            PluginId::new(&envelope.plugin_id).map_err(|_| AdmissionError::InvalidRegistration)?;
+        let generation =
+            Generation::new(envelope.generation).ok_or(AdmissionError::InvalidRegistration)?;
+        self.admit(
+            FirstMessage::Registration(Registration {
+                plugin: &plugin,
+                generation,
+            }),
+            peer,
+            now,
+        )
     }
 
     fn lock(

@@ -5,6 +5,77 @@ use faultkeep_agent::admission::{
     LaunchExpectation, PeerCredentials, ProcessIdentity, Registration,
 };
 use faultkeep_agent::manifest::PluginId;
+use faultkeep_agent::protocol::{Envelope, MessageKind};
+
+#[test]
+fn decoded_envelopes_validate_identity_before_consuming() {
+    let now = Instant::now();
+    let expected = launch(7, now + Duration::from_secs(1));
+    let registry = AdmissionRegistry::new();
+    registry.install(expected.clone()).expect("install");
+    let mut envelope = Envelope::current();
+    envelope.plugin_id = "worker".to_owned();
+    envelope.generation = 7;
+    for kind in [MessageKind::Request as i32, 999] {
+        envelope.message_kind = kind;
+        assert_eq!(
+            registry.admit_envelope(&envelope, peer(), now),
+            Err(AdmissionError::RegistrationRequired)
+        );
+    }
+    envelope.message_kind = MessageKind::Registration as i32;
+    envelope.generation = 0;
+    assert_eq!(
+        registry.admit_envelope(&envelope, peer(), now),
+        Err(AdmissionError::InvalidRegistration)
+    );
+    envelope.generation = 7;
+    envelope.plugin_id = "../worker".to_owned();
+    assert_eq!(
+        registry.admit_envelope(&envelope, peer(), now),
+        Err(AdmissionError::InvalidRegistration)
+    );
+    envelope.plugin_id = "worker".to_owned();
+    assert_eq!(
+        registry.admit_envelope(&envelope, PeerCredentials { pid: 124, ..peer() }, now),
+        Err(AdmissionError::ProcessMismatch)
+    );
+    assert_eq!(
+        registry
+            .admit_envelope(&envelope, peer(), now)
+            .expect("admit")
+            .generation,
+        expected.generation
+    );
+    assert_eq!(
+        registry.admit_envelope(&envelope, peer(), now),
+        Err(AdmissionError::NoExpectation)
+    );
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[test]
+fn non_linux_credential_acquisition_fails_explicitly() {
+    let (socket, _other) = std::os::unix::net::UnixStream::pair().expect("pair");
+    assert_eq!(
+        PeerCredentials::from_socket(&socket)
+            .expect_err("unsupported")
+            .kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_credential_acquisition_reads_connected_peer_pid() {
+    let (socket, _other) = std::os::unix::net::UnixStream::pair().expect("pair");
+    assert_eq!(
+        PeerCredentials::from_socket(&socket)
+            .expect("credentials")
+            .pid,
+        std::process::id()
+    );
+}
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
