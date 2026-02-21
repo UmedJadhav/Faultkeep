@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -331,3 +332,97 @@ impl fmt::Display for AdmissionError {
 }
 
 impl Error for AdmissionError {}
+
+/// Exact ownership and mode required for an IPC directory and socket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SocketAccessPolicy {
+    /// Required owner user ID.
+    pub uid: u32,
+    /// Required owner group ID.
+    pub gid: u32,
+    /// Required directory permission bits, excluding the file-type bits.
+    pub directory_mode: u32,
+    /// Required socket permission bits, excluding the file-type bits.
+    pub socket_mode: u32,
+}
+
+/// Unsafe ownership, file type, or mode on an IPC path.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SocketAccessError {
+    /// Metadata could not be read.
+    Io {
+        /// Path whose metadata was requested.
+        path: PathBuf,
+        /// Underlying operating-system error.
+        source: io::Error,
+    },
+    /// A path had the wrong filesystem type.
+    WrongFileType {
+        /// Rejected path.
+        path: PathBuf,
+        /// Required filesystem type.
+        expected: &'static str,
+    },
+    /// A path's owner or group did not match policy.
+    WrongOwner {
+        /// Rejected path.
+        path: PathBuf,
+        /// Required user ID.
+        expected_uid: u32,
+        /// Required group ID.
+        expected_gid: u32,
+        /// Observed user ID.
+        actual_uid: u32,
+        /// Observed group ID.
+        actual_gid: u32,
+    },
+    /// A path's permission mode did not match policy.
+    WrongMode {
+        /// Rejected path.
+        path: PathBuf,
+        /// Required permission bits.
+        expected: u32,
+        /// Observed permission bits.
+        actual: u32,
+    },
+    /// Configured permission bits would expose an IPC path too broadly.
+    UnsafePolicy {
+        /// Policy component that was unsafe.
+        component: &'static str,
+        /// Rejected permission bits.
+        mode: u32,
+    },
+    /// Filesystem metadata cannot be validated on this platform.
+    Unsupported,
+}
+
+impl fmt::Display for SocketAccessError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, .. } => write!(formatter, "cannot inspect {}", path.display()),
+            Self::WrongFileType { path, expected } => {
+                write!(formatter, "{} is not a {expected}", path.display())
+            }
+            Self::WrongOwner { path, .. } => {
+                write!(formatter, "{} has an unexpected owner", path.display())
+            }
+            Self::WrongMode { path, .. } => {
+                write!(formatter, "{} has an unexpected mode", path.display())
+            }
+            Self::UnsafePolicy { component, .. } => {
+                write!(formatter, "configured {component} mode is unsafe")
+            }
+            Self::Unsupported => formatter.write_str("socket access validation is unsupported"),
+        }
+    }
+}
+
+impl Error for SocketAccessError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}

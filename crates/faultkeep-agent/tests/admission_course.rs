@@ -4,8 +4,50 @@ use faultkeep_agent::admission::{
     AdmissionError, AdmissionRegistry, AdmittedIdentity, FirstMessage, Generation,
     LaunchExpectation, PeerCredentials, ProcessIdentity, Registration,
 };
+use faultkeep_agent::admission::{SocketAccessError, SocketAccessPolicy};
 use faultkeep_agent::manifest::PluginId;
 use faultkeep_agent::protocol::{Envelope, MessageKind};
+use std::error::Error;
+use std::path::PathBuf;
+
+#[test]
+fn socket_policy_retains_exact_owner_and_modes() {
+    let policy = SocketAccessPolicy {
+        uid: 100,
+        gid: 200,
+        directory_mode: 0o750,
+        socket_mode: 0o660,
+    };
+    assert_eq!(policy.uid, 100);
+    assert_eq!(policy.gid, 200);
+    assert_eq!(policy.directory_mode, 0o750);
+    assert_eq!(policy.socket_mode, 0o660);
+    assert_eq!(policy, policy.clone());
+}
+
+#[test]
+fn metadata_errors_preserve_underlying_io_source() {
+    let error = SocketAccessError::Io {
+        path: PathBuf::from("ipc/socket"),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+    };
+    assert!(error.to_string().contains("ipc/socket"));
+    assert_eq!(error.source().expect("source").to_string(), "missing");
+    let wrong = SocketAccessError::WrongMode {
+        path: PathBuf::from("ipc/socket"),
+        expected: 0o660,
+        actual: 0o666,
+    };
+    assert!(wrong.source().is_none());
+    assert!(matches!(
+        wrong,
+        SocketAccessError::WrongMode {
+            expected: 0o660,
+            actual: 0o666,
+            ..
+        }
+    ));
+}
 
 #[test]
 fn decoded_envelopes_validate_identity_before_consuming() {
