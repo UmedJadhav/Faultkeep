@@ -1,6 +1,8 @@
 //! Generation-fenced request routing with one mutable owner.
 
 use crate::{admission::Generation, manifest::PluginId};
+use std::error::Error;
+use std::fmt;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
@@ -112,4 +114,77 @@ pub struct Resolution {
     pub id: RequestId,
     /// Terminal result.
     pub outcome: RouteOutcome,
+}
+
+/// Rejection before a request becomes pending.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AdmissionError {
+    /// The identifier was previously admitted or is below the high-water mark.
+    DuplicateRequest,
+    /// No stream exists for the plugin.
+    Disconnected,
+    /// The request names a non-current generation.
+    StaleGeneration,
+    /// The global in-flight limit was reached.
+    GlobalOverloaded,
+    /// The plugin in-flight limit was reached.
+    PluginOverloaded,
+    /// The plugin writer queue was full.
+    WriterOverloaded,
+    /// The timeout was zero or could not be represented.
+    InvalidDeadline,
+}
+
+impl fmt::Display for AdmissionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::DuplicateRequest => "duplicate request identifier",
+            Self::Disconnected => "plugin stream is disconnected",
+            Self::StaleGeneration => "plugin generation is stale",
+            Self::GlobalOverloaded => "global request limit reached",
+            Self::PluginOverloaded => "plugin request limit reached",
+            Self::WriterOverloaded => "plugin writer queue is full",
+            Self::InvalidDeadline => "request deadline is invalid",
+        })
+    }
+}
+
+impl Error for AdmissionError {}
+
+/// Rejection of an inbound response without resolving its waiter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ResponseError {
+    /// The response repeats or arrives after a terminal transition.
+    DuplicateResponse,
+    /// The identifier has never been admitted.
+    UnknownRequest,
+    /// The response came from another plugin.
+    WrongPlugin,
+    /// The response came from another generation.
+    WrongGeneration,
+}
+
+impl fmt::Display for ResponseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::DuplicateResponse => "request was already resolved",
+            Self::UnknownRequest => "request is unknown",
+            Self::WrongPlugin => "response came from the wrong plugin",
+            Self::WrongGeneration => "response came from the wrong generation",
+        })
+    }
+}
+
+impl Error for ResponseError {}
+
+/// Stream registration rejection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ConnectError {
+    /// The generation is older than the active generation.
+    StaleGeneration,
+    /// The exact stream is already connected.
+    DuplicateStream,
 }

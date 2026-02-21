@@ -2,11 +2,49 @@
 
 use faultkeep_agent::admission::Generation;
 use faultkeep_agent::manifest::PluginId;
+use faultkeep_agent::routing::{AdmissionError, ConnectError, ResponseError};
 use faultkeep_agent::routing::{
     OutboundMessage, RequestId, Resolution, RouteOutcome, RouteRequest, RouterLimits,
 };
+use std::error::Error;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
+
+#[test]
+fn accepting_response_and_connection_rejections_are_distinct() {
+    let admission = [
+        AdmissionError::DuplicateRequest,
+        AdmissionError::Disconnected,
+        AdmissionError::StaleGeneration,
+        AdmissionError::GlobalOverloaded,
+        AdmissionError::PluginOverloaded,
+        AdmissionError::WriterOverloaded,
+        AdmissionError::InvalidDeadline,
+    ];
+    for error in admission {
+        assert!(!error.to_string().is_empty());
+        assert!(error.source().is_none());
+    }
+    let responses = [
+        ResponseError::DuplicateResponse,
+        ResponseError::UnknownRequest,
+        ResponseError::WrongPlugin,
+        ResponseError::WrongGeneration,
+    ];
+    for error in responses {
+        assert!(!error.to_string().is_empty());
+        assert!(error.source().is_none());
+    }
+    assert_ne!(ConnectError::DuplicateStream, ConnectError::StaleGeneration);
+    assert_ne!(
+        AdmissionError::GlobalOverloaded,
+        AdmissionError::PluginOverloaded
+    );
+    assert_ne!(
+        ResponseError::UnknownRequest,
+        ResponseError::DuplicateResponse
+    );
+}
 
 #[test]
 fn request_ids_forbid_zero_but_do_not_enforce_reuse_by_themselves() {
