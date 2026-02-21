@@ -155,6 +155,7 @@ pub struct AdmittedIdentity {
     /// Stable identity of the launched process.
     pub process: ProcessIdentity,
 }
+
 /// Atomic store for current, unconsumed launch expectations.
 #[derive(Debug, Default)]
 pub struct AdmissionRegistry {
@@ -278,6 +279,19 @@ impl AdmissionRegistry {
             .lock()
             .map_err(|_| AdmissionError::RegistryPoisoned)
     }
+}
+
+/// Exact ownership and mode required for an IPC directory and socket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SocketAccessPolicy {
+    /// Required owner user ID.
+    pub uid: u32,
+    /// Required owner group ID.
+    pub gid: u32,
+    /// Required directory permission bits, excluding the file-type bits.
+    pub directory_mode: u32,
+    /// Required socket permission bits, excluding the file-type bits.
+    pub socket_mode: u32,
 }
 
 /// Verifies that the IPC directory and socket have explicit safe metadata.
@@ -440,19 +454,6 @@ impl fmt::Display for AdmissionError {
 }
 
 impl Error for AdmissionError {}
-
-/// Exact ownership and mode required for an IPC directory and socket.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SocketAccessPolicy {
-    /// Required owner user ID.
-    pub uid: u32,
-    /// Required owner group ID.
-    pub gid: u32,
-    /// Required directory permission bits, excluding the file-type bits.
-    pub directory_mode: u32,
-    /// Required socket permission bits, excluding the file-type bits.
-    pub socket_mode: u32,
-}
 
 /// Unsafe ownership, file type, or mode on an IPC path.
 #[derive(Debug)]
