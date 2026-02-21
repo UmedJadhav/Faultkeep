@@ -4,3 +4,4 @@ pub mod admission;
 pub mod layout;
 pub mod manifest;
 pub mod protocol;
+pub mod routing;
