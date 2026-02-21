@@ -7,8 +7,9 @@ use crate::{
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -277,6 +278,113 @@ impl AdmissionRegistry {
             .lock()
             .map_err(|_| AdmissionError::RegistryPoisoned)
     }
+}
+
+/// Verifies that the IPC directory and socket have explicit safe metadata.
+///
+/// Symlinks and non-socket files are rejected. Modes must match the policy
+/// exactly, preventing newly added group or world access from going unnoticed.
+///
+/// # Errors
+///
+/// Returns a typed metadata or policy error for either path.
+#[cfg(unix)]
+pub fn validate_socket_access(
+    directory: &Path,
+    socket: &Path,
+    policy: SocketAccessPolicy,
+) -> Result<(), SocketAccessError> {
+    use std::os::unix::fs::FileTypeExt;
+
+    if policy.directory_mode & !0o770 != 0 {
+        return Err(SocketAccessError::UnsafePolicy {
+            component: "directory",
+            mode: policy.directory_mode,
+        });
+    }
+    if policy.socket_mode & !0o660 != 0 {
+        return Err(SocketAccessError::UnsafePolicy {
+            component: "socket",
+            mode: policy.socket_mode,
+        });
+    }
+
+    let directory_metadata = metadata(directory)?;
+    if !directory_metadata.file_type().is_dir() {
+        return Err(SocketAccessError::WrongFileType {
+            path: directory.to_path_buf(),
+            expected: "directory",
+        });
+    }
+    validate_metadata(
+        directory,
+        &directory_metadata,
+        policy.uid,
+        policy.gid,
+        policy.directory_mode,
+    )?;
+
+    let socket_metadata = metadata(socket)?;
+    if !socket_metadata.file_type().is_socket() {
+        return Err(SocketAccessError::WrongFileType {
+            path: socket.to_path_buf(),
+            expected: "Unix-domain socket",
+        });
+    }
+    validate_metadata(
+        socket,
+        &socket_metadata,
+        policy.uid,
+        policy.gid,
+        policy.socket_mode,
+    )
+}
+
+#[cfg(not(unix))]
+pub fn validate_socket_access(
+    _directory: &Path,
+    _socket: &Path,
+    _policy: SocketAccessPolicy,
+) -> Result<(), SocketAccessError> {
+    Err(SocketAccessError::Unsupported)
+}
+
+#[cfg(unix)]
+fn metadata(path: &Path) -> Result<fs::Metadata, SocketAccessError> {
+    fs::symlink_metadata(path).map_err(|source| SocketAccessError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+#[cfg(unix)]
+fn validate_metadata(
+    path: &Path,
+    metadata: &fs::Metadata,
+    expected_uid: u32,
+    expected_gid: u32,
+    expected_mode: u32,
+) -> Result<(), SocketAccessError> {
+    use std::os::unix::fs::MetadataExt;
+
+    if metadata.uid() != expected_uid || metadata.gid() != expected_gid {
+        return Err(SocketAccessError::WrongOwner {
+            path: path.to_path_buf(),
+            expected_uid,
+            expected_gid,
+            actual_uid: metadata.uid(),
+            actual_gid: metadata.gid(),
+        });
+    }
+    let actual_mode = metadata.mode() & 0o7777;
+    if actual_mode != expected_mode {
+        return Err(SocketAccessError::WrongMode {
+            path: path.to_path_buf(),
+            expected: expected_mode,
+            actual: actual_mode,
+        });
+    }
+    Ok(())
 }
 
 /// A peer-admission rejection.

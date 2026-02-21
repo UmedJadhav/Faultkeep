@@ -1,5 +1,7 @@
 //! Portable tests for local launch identity contracts.
 
+#[cfg(unix)]
+use faultkeep_agent::admission::validate_socket_access;
 use faultkeep_agent::admission::{
     AdmissionError, AdmissionRegistry, AdmittedIdentity, FirstMessage, Generation,
     LaunchExpectation, PeerCredentials, ProcessIdentity, Registration,
@@ -9,6 +11,121 @@ use faultkeep_agent::manifest::PluginId;
 use faultkeep_agent::protocol::{Envelope, MessageKind};
 use std::error::Error;
 use std::path::PathBuf;
+
+#[cfg(unix)]
+#[test]
+fn ipc_metadata_rejects_symlinks_owners_and_extra_permissions() {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!("fk-ipc-{}-{unique}", std::process::id()));
+    fs::create_dir(&directory).expect("create owned fixture");
+    let socket = directory.join("agent.sock");
+    let link = directory.join("link.sock");
+    struct OwnedFixture(PathBuf, PathBuf, PathBuf);
+    impl Drop for OwnedFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.1);
+            let _ = fs::remove_file(&self.2);
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+    let _fixture = OwnedFixture(directory.clone(), socket.clone(), link.clone());
+    let _listener = UnixListener::bind(&socket).expect("bind");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o750)).expect("mode");
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o660)).expect("mode");
+    let metadata = fs::metadata(&directory).expect("metadata");
+    let policy = SocketAccessPolicy {
+        uid: metadata.uid(),
+        gid: metadata.gid(),
+        directory_mode: 0o750,
+        socket_mode: 0o660,
+    };
+    validate_socket_access(&directory, &socket, policy).expect("safe exact metadata");
+    assert!(matches!(
+        validate_socket_access(
+            &directory,
+            &socket,
+            SocketAccessPolicy {
+                directory_mode: 0o777,
+                ..policy
+            }
+        ),
+        Err(SocketAccessError::UnsafePolicy {
+            component: "directory",
+            ..
+        })
+    ));
+    assert!(matches!(
+        validate_socket_access(
+            &directory,
+            &socket,
+            SocketAccessPolicy {
+                socket_mode: 0o666,
+                ..policy
+            }
+        ),
+        Err(SocketAccessError::UnsafePolicy {
+            component: "socket",
+            ..
+        })
+    ));
+    assert!(matches!(
+        validate_socket_access(
+            &directory,
+            &socket,
+            SocketAccessPolicy {
+                uid: policy.uid.wrapping_add(1),
+                ..policy
+            }
+        ),
+        Err(SocketAccessError::WrongOwner { .. })
+    ));
+    assert!(matches!(
+        validate_socket_access(
+            &directory,
+            &socket,
+            SocketAccessPolicy {
+                gid: policy.gid.wrapping_add(1),
+                ..policy
+            }
+        ),
+        Err(SocketAccessError::WrongOwner { .. })
+    ));
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o666)).expect("mode");
+    assert!(matches!(
+        validate_socket_access(&directory, &socket, policy),
+        Err(SocketAccessError::WrongMode { .. })
+    ));
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o660)).expect("restore");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o777)).expect("mode");
+    assert!(matches!(
+        validate_socket_access(&directory, &socket, policy),
+        Err(SocketAccessError::WrongMode { .. })
+    ));
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o750)).expect("restore");
+    symlink(&socket, &link).expect("symlink");
+    assert!(matches!(
+        validate_socket_access(&directory, &link, policy),
+        Err(SocketAccessError::WrongFileType { .. })
+    ));
+    assert!(matches!(
+        validate_socket_access(&link, &socket, policy),
+        Err(SocketAccessError::WrongFileType { .. })
+    ));
+    assert!(matches!(
+        validate_socket_access(&directory, &directory, policy),
+        Err(SocketAccessError::WrongFileType { .. })
+    ));
+    assert!(matches!(
+        validate_socket_access(&directory, &directory.join("missing"), policy),
+        Err(SocketAccessError::Io { .. })
+    ));
+}
 
 #[test]
 fn socket_policy_retains_exact_owner_and_modes() {
