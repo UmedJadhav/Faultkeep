@@ -6,6 +6,8 @@ use faultkeep_agent::routing::{
     AdmissionError, OutboundMessage, RequestId, RequestRouter, ResponseError, RouteOutcome,
     RouteRequest, RouterLimits,
 };
+use proptest::prelude::*;
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
@@ -241,4 +243,72 @@ fn delivered_cancellation_uses_prioritized_control_queue() {
         })
     );
     assert_eq!(router.pending_len(), 0);
+}
+
+proptest! {
+    #[test]
+    fn response_cancel_timeout_disconnect_race_has_one_winner(order in proptest::collection::vec(0_u8..4, 1..40)) {
+        let now = Instant::now();
+        let plugin = plugin("worker-a");
+        let generation = generation(1);
+        let id = RequestId::new(1).expect("constant is non-zero");
+        let mut router = RequestRouter::new(RouterLimits::default());
+        router.connect(plugin.clone(), generation).expect("stream must connect");
+        router.admit(now, request(now, 1, plugin.clone(), generation)).expect("request must be admitted");
+
+        let mut resolutions = Vec::new();
+        for action in order {
+            match action {
+                0 => {
+                    if let Ok(resolution) = router.respond(now, &plugin, generation, id, vec![1]) {
+                        resolutions.push(resolution);
+                    }
+                }
+                1 => resolutions.extend(router.cancel(id)),
+                2 => resolutions.extend(router.expire(now + Duration::from_secs(10))),
+                _ => resolutions.extend(router.disconnect(&plugin, generation)),
+            }
+        }
+        if router.pending_len() != 0 {
+            resolutions.extend(router.disconnect(&plugin, generation));
+        }
+
+        prop_assert_eq!(resolutions.len(), 1);
+        prop_assert_eq!(router.pending_len(), 0);
+    }
+
+    #[test]
+    fn every_accepted_request_resolves_once_and_pending_returns_to_zero(
+        actions in proptest::collection::vec(0_u8..3, 1..64)
+    ) {
+        let now = Instant::now();
+        let first = plugin("worker-a");
+        let second = plugin("worker-b");
+        let generation = generation(1);
+        let mut router = RequestRouter::new(limits(128, 128, 128));
+        router.connect(first.clone(), generation).expect("stream must connect");
+        router.connect(second.clone(), generation).expect("stream must connect");
+
+        let mut accepted = BTreeSet::new();
+        let mut resolved = Vec::new();
+        for (offset, action) in actions.into_iter().enumerate() {
+            let raw_id = u64::try_from(offset).expect("test size fits u64") + 1;
+            let id = RequestId::new(raw_id).expect("generated identifier is non-zero");
+            let destination = if offset % 2 == 0 { &first } else { &second };
+            router.admit(now, request(now, raw_id, destination.clone(), generation)).expect("bounded generated request must be admitted");
+            accepted.insert(id);
+            match action {
+                0 => resolved.push(router.respond(now, destination, generation, id, vec![]).expect("valid response must resolve")),
+                1 => resolved.extend(router.cancel(id)),
+                _ => {}
+            }
+        }
+        resolved.extend(router.disconnect(&first, generation));
+        resolved.extend(router.disconnect(&second, generation));
+
+        let resolved_ids: BTreeSet<_> = resolved.iter().map(|item| item.id).collect();
+        prop_assert_eq!(resolved.len(), accepted.len());
+        prop_assert_eq!(resolved_ids, accepted);
+        prop_assert_eq!(router.pending_len(), 0);
+    }
 }
