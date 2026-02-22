@@ -2,11 +2,144 @@
 
 use faultkeep_agent::admission::Generation;
 use faultkeep_agent::manifest::PluginId;
+use faultkeep_agent::routing::RequestRouter;
 use faultkeep_agent::routing::{AdmissionError, ConnectError, ResponseError};
 use faultkeep_agent::routing::{
     OutboundMessage, RequestId, Resolution, RouteOutcome, RouteRequest, RouterLimits,
 };
 use std::error::Error;
+
+fn routed(now: Instant, id: u64, plugin: &PluginId, generation: u64) -> RouteRequest {
+    RouteRequest {
+        id: RequestId::new(id).expect("nonzero"),
+        plugin: plugin.clone(),
+        generation: Generation::new(generation).expect("nonzero"),
+        operation: "run".to_owned(),
+        payload_type: "types/Run".to_owned(),
+        payload: vec![1],
+        deadline: now + Duration::from_secs(1),
+    }
+}
+
+fn one() -> NonZeroUsize {
+    NonZeroUsize::new(1).expect("constant")
+}
+
+#[test]
+fn admission_rejections_do_not_create_pending_state_or_consume_ids() {
+    let now = Instant::now();
+    let plugin = PluginId::new("worker").expect("valid");
+    let mut router = RequestRouter::new(RouterLimits::default());
+    assert_eq!(
+        router.admit(now, routed(now, 1, &plugin, 1)),
+        Err(AdmissionError::Disconnected)
+    );
+    router
+        .connect(plugin.clone(), Generation::new(2).expect("nonzero"))
+        .expect("connect");
+    assert_eq!(
+        router.admit(now, routed(now, 1, &plugin, 1)),
+        Err(AdmissionError::StaleGeneration)
+    );
+    let mut expired = routed(now, 1, &plugin, 2);
+    expired.deadline = now;
+    assert_eq!(
+        router.admit(now, expired),
+        Err(AdmissionError::InvalidDeadline)
+    );
+    assert_eq!(router.pending_len(), 0);
+    let accepted = routed(now, 1, &plugin, 2);
+    assert_eq!(router.admit(now, accepted.clone()), Ok(accepted.deadline));
+    assert_eq!(
+        router.admit(now, accepted),
+        Err(AdmissionError::DuplicateRequest)
+    );
+    assert_eq!(router.pending_len(), 1);
+}
+
+#[test]
+fn each_capacity_rejects_before_pending_mutation() {
+    let now = Instant::now();
+    let first = PluginId::new("first").expect("valid");
+    let second = PluginId::new("second").expect("valid");
+    for (limits, destination, error) in [
+        (
+            RouterLimits {
+                global_in_flight: one(),
+                ..RouterLimits::default()
+            },
+            &second,
+            AdmissionError::GlobalOverloaded,
+        ),
+        (
+            RouterLimits {
+                per_plugin_in_flight: one(),
+                ..RouterLimits::default()
+            },
+            &first,
+            AdmissionError::PluginOverloaded,
+        ),
+        (
+            RouterLimits {
+                writer_queue_capacity: one(),
+                ..RouterLimits::default()
+            },
+            &first,
+            AdmissionError::WriterOverloaded,
+        ),
+    ] {
+        let mut router = RequestRouter::new(limits);
+        for plugin in [&first, &second] {
+            router
+                .connect(plugin.clone(), Generation::new(1).expect("nonzero"))
+                .expect("connect");
+        }
+        router.admit(now, routed(now, 1, &first, 1)).expect("admit");
+        assert_eq!(
+            router.admit(now, routed(now, 2, destination, 1)),
+            Err(error)
+        );
+        assert_eq!(router.pending_len(), 1);
+    }
+}
+
+#[test]
+fn newer_stream_resolves_old_pending_and_preserves_request_high_water() {
+    let now = Instant::now();
+    let plugin = PluginId::new("worker").expect("valid");
+    let mut router = RequestRouter::new(RouterLimits::default());
+    let old = Generation::new(2).expect("nonzero");
+    router.connect(plugin.clone(), old).expect("connect");
+    router
+        .admit(now, routed(now, 5, &plugin, 2))
+        .expect("admit");
+    assert_eq!(
+        router.connect(plugin.clone(), old),
+        Err(ConnectError::DuplicateStream)
+    );
+    assert_eq!(
+        router.connect(plugin.clone(), Generation::new(1).expect("nonzero")),
+        Err(ConnectError::StaleGeneration)
+    );
+    let next = Generation::new(3).expect("nonzero");
+    let resolutions = router.connect(plugin.clone(), next).expect("replace");
+    assert_eq!(
+        resolutions,
+        vec![Resolution {
+            id: RequestId::new(5).expect("nonzero"),
+            outcome: RouteOutcome::StaleGeneration
+        }]
+    );
+    assert_eq!(router.pending_len(), 0);
+    assert_eq!(router.generation(&plugin), Some(next));
+    assert_eq!(
+        router.admit(now, routed(now, 4, &plugin, 3)),
+        Err(AdmissionError::DuplicateRequest)
+    );
+    router
+        .admit(now, routed(now, 6, &plugin, 3))
+        .expect("capacity freed");
+}
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 

@@ -1,6 +1,7 @@
 //! Generation-fenced request routing with one mutable owner.
 
 use crate::{admission::Generation, manifest::PluginId};
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -187,4 +188,183 @@ pub enum ConnectError {
     StaleGeneration,
     /// The exact stream is already connected.
     DuplicateStream,
+}
+
+#[derive(Debug)]
+struct StreamState {
+    generation: Generation,
+    data: VecDeque<OutboundMessage>,
+}
+
+#[derive(Debug)]
+struct Pending {
+    plugin: PluginId,
+    generation: Generation,
+}
+
+/// Mutable request state intended to live in one owner task.
+///
+/// All state transitions require `&mut self`; callers communicate with the
+/// owner through their runtime's bounded command channel. No pending-table
+/// lock is exposed or required.
+#[derive(Debug)]
+pub struct RequestRouter {
+    limits: RouterLimits,
+    streams: BTreeMap<PluginId, StreamState>,
+    pending: BTreeMap<RequestId, Pending>,
+    per_plugin: BTreeMap<PluginId, usize>,
+    highest_request: Option<RequestId>,
+}
+
+impl RequestRouter {
+    /// Creates an empty router with validated non-zero limits.
+    #[must_use]
+    pub fn new(limits: RouterLimits) -> Self {
+        Self {
+            limits,
+            streams: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            per_plugin: BTreeMap::new(),
+            highest_request: None,
+        }
+    }
+
+    /// Connects a generation and resolves requests belonging to a replaced one.
+    ///
+    /// # Errors
+    ///
+    /// Rejects duplicate or older streams.
+    pub fn connect(
+        &mut self,
+        plugin: PluginId,
+        generation: Generation,
+    ) -> Result<Vec<Resolution>, ConnectError> {
+        if let Some(current) = self.streams.get(&plugin) {
+            if generation < current.generation {
+                return Err(ConnectError::StaleGeneration);
+            }
+            if generation == current.generation {
+                return Err(ConnectError::DuplicateStream);
+            }
+        }
+        let resolutions = self.resolve_generation(&plugin, None, RouteOutcome::StaleGeneration);
+        self.streams.insert(
+            plugin,
+            StreamState {
+                generation,
+                data: VecDeque::with_capacity(self.limits.writer_queue_capacity.get()),
+            },
+        );
+        Ok(resolutions)
+    }
+
+    /// Admits and enqueues a request, fixing its deadline before queueing.
+    ///
+    /// # Errors
+    ///
+    /// Rejects reused identifiers, stale destinations, invalid deadlines, or
+    /// any exceeded bound without creating pending state.
+    pub fn admit(
+        &mut self,
+        now: Instant,
+        request: RouteRequest,
+    ) -> Result<Instant, AdmissionError> {
+        if self
+            .highest_request
+            .is_some_and(|highest| request.id <= highest)
+        {
+            return Err(AdmissionError::DuplicateRequest);
+        }
+        if request.deadline <= now {
+            return Err(AdmissionError::InvalidDeadline);
+        }
+        let deadline = request.deadline;
+        let stream = self
+            .streams
+            .get_mut(&request.plugin)
+            .ok_or(AdmissionError::Disconnected)?;
+        if stream.generation != request.generation {
+            return Err(AdmissionError::StaleGeneration);
+        }
+        if self.pending.len() >= self.limits.global_in_flight.get() {
+            return Err(AdmissionError::GlobalOverloaded);
+        }
+        if self.per_plugin.get(&request.plugin).copied().unwrap_or(0)
+            >= self.limits.per_plugin_in_flight.get()
+        {
+            return Err(AdmissionError::PluginOverloaded);
+        }
+        if stream.data.len() >= self.limits.writer_queue_capacity.get() {
+            return Err(AdmissionError::WriterOverloaded);
+        }
+
+        stream.data.push_back(OutboundMessage::Request {
+            id: request.id,
+            deadline,
+            operation: request.operation,
+            payload_type: request.payload_type,
+            payload: request.payload,
+        });
+        self.pending.insert(
+            request.id,
+            Pending {
+                plugin: request.plugin.clone(),
+                generation: request.generation,
+            },
+        );
+        *self.per_plugin.entry(request.plugin).or_default() += 1;
+        self.highest_request = Some(request.id);
+        Ok(deadline)
+    }
+
+    /// Number of requests without a terminal result.
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Current generation for an authenticated stream.
+    #[must_use]
+    pub fn generation(&self, plugin: &PluginId) -> Option<Generation> {
+        self.streams.get(plugin).map(|stream| stream.generation)
+    }
+
+    fn resolve_generation(
+        &mut self,
+        plugin: &PluginId,
+        generation: Option<Generation>,
+        outcome: RouteOutcome,
+    ) -> Vec<Resolution> {
+        let ids: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(id, pending)| {
+                (&pending.plugin == plugin
+                    && generation.is_none_or(|value| value == pending.generation))
+                .then_some(*id)
+            })
+            .collect();
+        ids.into_iter()
+            .map(|id| self.resolve(id, outcome.clone()))
+            .collect()
+    }
+
+    fn resolve(&mut self, id: RequestId, outcome: RouteOutcome) -> Resolution {
+        let pending = self
+            .pending
+            .remove(&id)
+            .expect("resolve is called only for a pending request");
+        if let Some(count) = self.per_plugin.get_mut(&pending.plugin) {
+            *count -= 1;
+            if *count == 0 {
+                self.per_plugin.remove(&pending.plugin);
+            }
+        }
+        if let Some(stream) = self.streams.get_mut(&pending.plugin) {
+            stream.data.retain(|message| {
+                !matches!(message, OutboundMessage::Request { id: queued, .. } if *queued == id)
+            });
+        }
+        Resolution { id, outcome }
+    }
 }
