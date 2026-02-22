@@ -3,6 +3,102 @@
 use faultkeep_agent::admission::Generation;
 use faultkeep_agent::manifest::PluginId;
 use faultkeep_agent::routing::RequestRouter;
+
+#[test]
+fn cancellation_removes_undelivered_work_and_prioritizes_bounded_control() {
+    let now = Instant::now();
+    let plugin = PluginId::new("worker").expect("valid");
+    let mut router = RequestRouter::new(RouterLimits {
+        control_queue_capacity: one(),
+        ..RouterLimits::default()
+    });
+    router
+        .connect(plugin.clone(), Generation::new(1).expect("nonzero"))
+        .expect("connect");
+    let id = |value| RequestId::new(value).expect("nonzero");
+    router
+        .admit(now, routed(now, 1, &plugin, 1))
+        .expect("admit");
+    assert_eq!(
+        router.cancel(id(1)).expect("cancel").outcome,
+        RouteOutcome::Cancelled
+    );
+    assert_eq!(router.next_write(&plugin), None);
+    assert_eq!(router.cancel(id(1)), None);
+    for value in [2, 3] {
+        router
+            .admit(now, routed(now, value, &plugin, 1))
+            .expect("admit");
+        assert!(router.next_write(&plugin).is_some());
+    }
+    router
+        .admit(now, routed(now, 4, &plugin, 1))
+        .expect("queued data");
+    for value in [2, 3] {
+        assert_eq!(
+            router
+                .cancel(id(value))
+                .expect("terminal cancellation even when control full")
+                .outcome,
+            RouteOutcome::Cancelled
+        );
+    }
+    assert_eq!(
+        router.next_write(&plugin),
+        Some(OutboundMessage::Cancel { id: id(2) })
+    );
+    assert!(
+        matches!(router.next_write(&plugin), Some(OutboundMessage::Request { id: queued, .. }) if queued == id(4))
+    );
+    assert_eq!(router.next_write(&plugin), None);
+    assert_eq!(router.pending_len(), 1);
+}
+
+#[test]
+fn expiry_and_disconnect_resolve_only_owned_pending_generations() {
+    let now = Instant::now();
+    let first = PluginId::new("first").expect("valid");
+    let second = PluginId::new("second").expect("valid");
+    let old = Generation::new(1).expect("nonzero");
+    let next = Generation::new(2).expect("nonzero");
+    let mut router = RequestRouter::new(RouterLimits::default());
+    for plugin in [&first, &second] {
+        router.connect(plugin.clone(), old).expect("connect");
+    }
+    router.admit(now, routed(now, 1, &first, 1)).expect("admit");
+    router
+        .admit(now, routed(now, 2, &second, 1))
+        .expect("admit");
+    assert_eq!(router.expire(now), vec![]);
+    let replaced = router.connect(first.clone(), next).expect("replace");
+    assert_eq!(replaced.len(), 1);
+    router
+        .admit(now, routed(now, 3, &first, 2))
+        .expect("admit replacement");
+    assert_eq!(router.disconnect(&first, old), vec![]);
+    assert_eq!(router.generation(&first), Some(next));
+    let disconnected = router.disconnect(&second, old);
+    assert_eq!(
+        disconnected,
+        vec![Resolution {
+            id: RequestId::new(2).expect("nonzero"),
+            outcome: RouteOutcome::Disconnected
+        }]
+    );
+    assert_eq!(router.generation(&second), None);
+    assert_eq!(router.pending_len(), 1);
+    let expired = router.expire(now + Duration::from_secs(1));
+    assert_eq!(
+        expired,
+        vec![Resolution {
+            id: RequestId::new(3).expect("nonzero"),
+            outcome: RouteOutcome::Timeout
+        }]
+    );
+    assert_eq!(router.expire(now + Duration::from_secs(2)), vec![]);
+    assert_eq!(router.next_write(&first), None);
+    assert_eq!(router.pending_len(), 0);
+}
 use faultkeep_agent::routing::{AdmissionError, ConnectError, ResponseError};
 use faultkeep_agent::routing::{
     OutboundMessage, RequestId, Resolution, RouteOutcome, RouteRequest, RouterLimits,

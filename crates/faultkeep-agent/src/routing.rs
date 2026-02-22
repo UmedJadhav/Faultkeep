@@ -376,6 +376,53 @@ impl RequestRouter {
         Ok(self.resolve(id, RouteOutcome::Response(payload)))
     }
 
+    /// Cancels a request once and queues best-effort propagation if delivered.
+    #[must_use]
+    pub fn cancel(&mut self, id: RequestId) -> Option<Resolution> {
+        let pending = self.pending.get(&id)?;
+        let plugin = pending.plugin.clone();
+        let delivered = pending.delivered;
+        if !delivered {
+            if let Some(stream) = self.streams.get_mut(&plugin) {
+                stream.data.retain(|message| {
+                    !matches!(message, OutboundMessage::Request { id: queued, .. } if *queued == id)
+                });
+            }
+        } else if let Some(stream) = self.streams.get_mut(&plugin)
+            && stream.control.len() < self.limits.control_queue_capacity.get()
+        {
+            stream.control.push_back(OutboundMessage::Cancel { id });
+        }
+        Some(self.resolve(id, RouteOutcome::Cancelled))
+    }
+
+    /// Resolves all deadlines at or before `now` exactly once.
+    #[must_use]
+    pub fn expire(&mut self, now: Instant) -> Vec<Resolution> {
+        let expired: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(id, pending)| (pending.deadline <= now).then_some(*id))
+            .collect();
+        expired
+            .into_iter()
+            .map(|id| self.resolve(id, RouteOutcome::Timeout))
+            .collect()
+    }
+
+    /// Disconnects exactly one generation and fails only its requests.
+    #[must_use]
+    pub fn disconnect(&mut self, plugin: &PluginId, generation: Generation) -> Vec<Resolution> {
+        if self
+            .streams
+            .get(plugin)
+            .is_some_and(|stream| stream.generation == generation)
+        {
+            self.streams.remove(plugin);
+        }
+        self.resolve_generation(plugin, Some(generation), RouteOutcome::Disconnected)
+    }
+
     /// Number of requests without a terminal result.
     #[must_use]
     pub fn pending_len(&self) -> usize {
