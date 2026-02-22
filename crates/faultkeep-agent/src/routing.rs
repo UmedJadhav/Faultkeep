@@ -194,12 +194,15 @@ pub enum ConnectError {
 struct StreamState {
     generation: Generation,
     data: VecDeque<OutboundMessage>,
+    control: VecDeque<OutboundMessage>,
 }
 
 #[derive(Debug)]
 struct Pending {
     plugin: PluginId,
     generation: Generation,
+    deadline: Instant,
+    delivered: bool,
 }
 
 /// Mutable request state intended to live in one owner task.
@@ -253,6 +256,7 @@ impl RequestRouter {
             StreamState {
                 generation,
                 data: VecDeque::with_capacity(self.limits.writer_queue_capacity.get()),
+                control: VecDeque::with_capacity(self.limits.control_queue_capacity.get()),
             },
         );
         Ok(resolutions)
@@ -310,11 +314,66 @@ impl RequestRouter {
             Pending {
                 plugin: request.plugin.clone(),
                 generation: request.generation,
+                deadline,
+                delivered: false,
             },
         );
         *self.per_plugin.entry(request.plugin).or_default() += 1;
         self.highest_request = Some(request.id);
         Ok(deadline)
+    }
+
+    /// Takes the next message for one stream, prioritizing control traffic.
+    ///
+    /// Separate per-plugin queues ensure a blocked writer cannot block another
+    /// plugin's writer or control traffic.
+    #[must_use]
+    pub fn next_write(&mut self, plugin: &PluginId) -> Option<OutboundMessage> {
+        let stream = self.streams.get_mut(plugin)?;
+        if let Some(message) = stream.control.pop_front() {
+            return Some(message);
+        }
+        let message = stream.data.pop_front()?;
+        if let OutboundMessage::Request { id, .. } = &message
+            && let Some(pending) = self.pending.get_mut(id)
+        {
+            pending.delivered = true;
+        }
+        Some(message)
+    }
+
+    /// Accepts a response only from its exact authenticated generation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unknown, duplicate, cross-plugin, and cross-generation replies.
+    pub fn respond(
+        &mut self,
+        now: Instant,
+        plugin: &PluginId,
+        generation: Generation,
+        id: RequestId,
+        payload: Vec<u8>,
+    ) -> Result<Resolution, ResponseError> {
+        let Some(pending) = self.pending.get(&id) else {
+            return Err(
+                if self.highest_request.is_some_and(|highest| id <= highest) {
+                    ResponseError::DuplicateResponse
+                } else {
+                    ResponseError::UnknownRequest
+                },
+            );
+        };
+        if &pending.plugin != plugin {
+            return Err(ResponseError::WrongPlugin);
+        }
+        if pending.generation != generation {
+            return Err(ResponseError::WrongGeneration);
+        }
+        if pending.deadline <= now {
+            return Ok(self.resolve(id, RouteOutcome::Timeout));
+        }
+        Ok(self.resolve(id, RouteOutcome::Response(payload)))
     }
 
     /// Number of requests without a terminal result.

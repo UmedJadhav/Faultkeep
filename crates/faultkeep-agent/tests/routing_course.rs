@@ -26,6 +26,118 @@ fn one() -> NonZeroUsize {
 }
 
 #[test]
+fn writer_handoff_preserves_deadline_and_only_frees_queue_capacity() {
+    let now = Instant::now();
+    let plugin = PluginId::new("worker").expect("valid");
+    let mut router = RequestRouter::new(RouterLimits {
+        writer_queue_capacity: one(),
+        ..RouterLimits::default()
+    });
+    router
+        .connect(plugin.clone(), Generation::new(1).expect("nonzero"))
+        .expect("connect");
+    let request = routed(now, 1, &plugin, 1);
+    let deadline = request.deadline;
+    router.admit(now, request).expect("admit");
+    assert_eq!(
+        router.admit(now, routed(now, 2, &plugin, 1)),
+        Err(AdmissionError::WriterOverloaded)
+    );
+    assert!(
+        matches!(router.next_write(&plugin), Some(OutboundMessage::Request { id, deadline: fixed, operation, payload_type, payload }) if id.get() == 1 && fixed == deadline && operation == "run" && payload_type == "types/Run" && payload == vec![1])
+    );
+    assert_eq!(router.pending_len(), 1);
+    assert_eq!(router.next_write(&plugin), None);
+    router
+        .admit(now, routed(now, 2, &plugin, 1))
+        .expect("queue capacity released");
+    assert_eq!(router.pending_len(), 2);
+}
+
+#[test]
+fn wrong_responses_leave_waiter_and_exact_response_resolves_once() {
+    let now = Instant::now();
+    let plugin = PluginId::new("worker").expect("valid");
+    let wrong = PluginId::new("other").expect("valid");
+    let generation = Generation::new(1).expect("nonzero");
+    let id = RequestId::new(1).expect("nonzero");
+    let mut router = RequestRouter::new(RouterLimits::default());
+    router.connect(plugin.clone(), generation).expect("connect");
+    assert_eq!(
+        router.respond(now, &plugin, generation, id, vec![]),
+        Err(ResponseError::UnknownRequest)
+    );
+    router
+        .admit(now, routed(now, 1, &plugin, 1))
+        .expect("admit");
+    assert_eq!(
+        router.respond(now, &wrong, generation, id, vec![]),
+        Err(ResponseError::WrongPlugin)
+    );
+    assert_eq!(
+        router.respond(
+            now,
+            &plugin,
+            Generation::new(2).expect("nonzero"),
+            id,
+            vec![]
+        ),
+        Err(ResponseError::WrongGeneration)
+    );
+    assert_eq!(router.pending_len(), 1);
+    let resolved = router
+        .respond(now, &plugin, generation, id, vec![2])
+        .expect("resolve");
+    assert_eq!(
+        resolved,
+        Resolution {
+            id,
+            outcome: RouteOutcome::Response(vec![2])
+        }
+    );
+    assert_eq!(router.pending_len(), 0);
+    assert_eq!(router.next_write(&plugin), None);
+    assert_eq!(
+        router.respond(now, &plugin, generation, id, vec![]),
+        Err(ResponseError::DuplicateResponse)
+    );
+}
+
+#[test]
+fn response_at_absolute_deadline_is_timeout_and_sparse_old_ids_are_duplicates() {
+    let now = Instant::now();
+    let plugin = PluginId::new("worker").expect("valid");
+    let generation = Generation::new(1).expect("nonzero");
+    let mut router = RequestRouter::new(RouterLimits::default());
+    router.connect(plugin.clone(), generation).expect("connect");
+    let request = routed(now, 5, &plugin, 1);
+    let deadline = request.deadline;
+    router.admit(now, request).expect("admit");
+    assert_eq!(
+        router.respond(
+            now,
+            &plugin,
+            generation,
+            RequestId::new(3).expect("nonzero"),
+            vec![]
+        ),
+        Err(ResponseError::DuplicateResponse)
+    );
+    let result = router
+        .respond(
+            deadline,
+            &plugin,
+            generation,
+            RequestId::new(5).expect("nonzero"),
+            vec![],
+        )
+        .expect("timeout");
+    assert_eq!(result.outcome, RouteOutcome::Timeout);
+    assert_eq!(router.pending_len(), 0);
+    assert_eq!(router.next_write(&plugin), None);
+}
+
+#[test]
 fn admission_rejections_do_not_create_pending_state_or_consume_ids() {
     let now = Instant::now();
     let plugin = PluginId::new("worker").expect("valid");
