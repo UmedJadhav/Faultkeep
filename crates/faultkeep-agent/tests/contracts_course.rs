@@ -1,7 +1,132 @@
 //! Portable contract validation teaching tests.
 
 use faultkeep_agent::contracts::{ContractError, ContractVersion, PayloadSchema};
+use faultkeep_agent::contracts::{OperationContract, PluginContract};
 use std::num::NonZeroUsize;
+use std::time::Duration;
+
+fn size(value: usize) -> NonZeroUsize {
+    NonZeroUsize::new(value).expect("nonzero")
+}
+
+fn operation(
+    name: &str,
+    bytes: usize,
+    deadline: Duration,
+) -> Result<OperationContract, ContractError> {
+    OperationContract::new(
+        name,
+        "types/Request",
+        "types/Response",
+        size(bytes),
+        deadline,
+        size(2),
+        true,
+    )
+}
+
+fn schemas() -> Vec<PayloadSchema> {
+    vec![
+        PayloadSchema::new("types/Request", size(100)).expect("schema"),
+        PayloadSchema::new("types/Response", size(200)).expect("schema"),
+    ]
+}
+
+#[test]
+fn operations_bound_names_and_deadlines_without_parsing_payloads() {
+    let deadline = Duration::from_secs(1);
+    assert_eq!(
+        operation("", 100, deadline),
+        Err(ContractError::InvalidOperation)
+    );
+    assert_eq!(
+        operation(&"x".repeat(129), 100, deadline),
+        Err(ContractError::InvalidOperation)
+    );
+    assert_eq!(
+        operation("run", 100, Duration::ZERO),
+        Err(ContractError::InvalidDeadline)
+    );
+    let declared = operation(&"x".repeat(128), 100, deadline).expect("boundary");
+    assert_eq!(declared.name().len(), 128);
+    assert_eq!(declared.request_type(), "types/Request");
+    assert_eq!(declared.response_type(), "types/Response");
+    assert!(declared.supports_cancellation());
+    assert_eq!(
+        OperationContract::new(
+            "run",
+            "bad type",
+            "types/Response",
+            size(1),
+            deadline,
+            size(1),
+            false
+        ),
+        Err(ContractError::InvalidPayloadType)
+    );
+}
+
+#[test]
+fn plugin_contract_validates_duplicates_references_and_inclusive_limits() {
+    let version = ContractVersion::new(1, 2).expect("version");
+    let declared = operation("run", 100, Duration::from_secs(1)).expect("operation");
+    let make =
+        |minimum, schemas, operations| PluginContract::new(version, minimum, schemas, operations);
+    assert!(matches!(
+        make(3, schemas(), vec![declared.clone()]),
+        Err(ContractError::InvalidVersion)
+    ));
+    assert!(matches!(
+        make(0, vec![], vec![declared.clone()]),
+        Err(ContractError::UnregisteredPayloadType)
+    ));
+    let mut duplicate = schemas();
+    duplicate.push(duplicate[0].clone());
+    assert!(matches!(
+        make(0, duplicate, vec![declared.clone()]),
+        Err(ContractError::DuplicatePayloadType)
+    ));
+    assert!(matches!(
+        make(0, vec![schemas()[0].clone()], vec![declared.clone()]),
+        Err(ContractError::UnregisteredPayloadType)
+    ));
+    assert!(matches!(
+        make(0, schemas(), vec![]),
+        Err(ContractError::InvalidOperation)
+    ));
+    assert!(matches!(
+        make(0, schemas(), vec![declared.clone(), declared.clone()]),
+        Err(ContractError::DuplicateOperation)
+    ));
+    let excessive =
+        operation("run", 101, Duration::from_secs(1)).expect("operation construction is separate");
+    assert!(matches!(
+        make(0, schemas(), vec![excessive]),
+        Err(ContractError::PayloadLimitMismatch)
+    ));
+    let contract = make(1, schemas(), vec![declared]).expect("inclusive limit");
+    assert!(contract.operation("run").is_some());
+    assert!(contract.operation("missing").is_none());
+    assert_eq!(
+        contract
+            .schema("types/Request")
+            .expect("schema")
+            .max_bytes(),
+        size(100)
+    );
+    for (major, minor, expected) in [
+        (1, 0, false),
+        (1, 1, true),
+        (1, 2, true),
+        (1, 3, false),
+        (2, 1, false),
+    ] {
+        assert_eq!(
+            contract.is_compatible(ContractVersion { major, minor }),
+            expected
+        );
+    }
+}
 
 #[test]
 fn contract_constructor_rejects_zero_major_but_fields_remain_public() {

@@ -1,8 +1,10 @@
 //! Validated plugin contracts and authorization-first proxy admission.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
+use std::time::Duration;
 
 /// A validated contract protocol version.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,6 +62,163 @@ impl PayloadSchema {
     #[must_use]
     pub const fn max_bytes(&self) -> NonZeroUsize {
         self.max_bytes
+    }
+}
+
+/// A validated operation exposed by a plugin.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationContract {
+    name: String,
+    request_type: String,
+    response_type: String,
+    max_request_bytes: NonZeroUsize,
+    max_deadline: Duration,
+    max_concurrency: NonZeroUsize,
+    supports_cancellation: bool,
+}
+
+impl OperationContract {
+    /// Builds one bounded operation declaration.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid names or a zero deadline.
+    pub fn new(
+        name: &str,
+        request_type: &str,
+        response_type: &str,
+        max_request_bytes: NonZeroUsize,
+        max_deadline: Duration,
+        max_concurrency: NonZeroUsize,
+        supports_cancellation: bool,
+    ) -> Result<Self, ContractError> {
+        if !valid_name(name, 128) {
+            return Err(ContractError::InvalidOperation);
+        }
+        if !valid_name(request_type, 256) || !valid_name(response_type, 256) {
+            return Err(ContractError::InvalidPayloadType);
+        }
+        if max_deadline.is_zero() {
+            return Err(ContractError::InvalidDeadline);
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            request_type: request_type.to_owned(),
+            response_type: response_type.to_owned(),
+            max_request_bytes,
+            max_deadline,
+            max_concurrency,
+            supports_cancellation,
+        })
+    }
+
+    /// Stable operation name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Registered request type.
+    #[must_use]
+    pub fn request_type(&self) -> &str {
+        &self.request_type
+    }
+
+    /// Registered response type.
+    #[must_use]
+    pub fn response_type(&self) -> &str {
+        &self.response_type
+    }
+
+    /// Whether caller cancellation should be forwarded to the plugin.
+    #[must_use]
+    pub const fn supports_cancellation(&self) -> bool {
+        self.supports_cancellation
+    }
+}
+
+/// A fully validated plugin wire contract.
+#[derive(Clone, Debug)]
+pub struct PluginContract {
+    version: ContractVersion,
+    minimum_compatible_minor: u32,
+    schemas: BTreeMap<String, PayloadSchema>,
+    operations: BTreeMap<String, OperationContract>,
+}
+
+impl PluginContract {
+    /// Validates schema uniqueness, operation uniqueness, and all references.
+    ///
+    /// # Errors
+    ///
+    /// Rejects inconsistent versions, duplicates, unregistered payload types,
+    /// and operation limits larger than the referenced schema limit.
+    pub fn new(
+        version: ContractVersion,
+        minimum_compatible_minor: u32,
+        schemas: impl IntoIterator<Item = PayloadSchema>,
+        operations: impl IntoIterator<Item = OperationContract>,
+    ) -> Result<Self, ContractError> {
+        if minimum_compatible_minor > version.minor {
+            return Err(ContractError::InvalidVersion);
+        }
+        let mut schema_map = BTreeMap::new();
+        for schema in schemas {
+            if schema_map.insert(schema.type_url.clone(), schema).is_some() {
+                return Err(ContractError::DuplicatePayloadType);
+            }
+        }
+        if schema_map.is_empty() {
+            return Err(ContractError::UnregisteredPayloadType);
+        }
+
+        let mut operation_map = BTreeMap::new();
+        for operation in operations {
+            let request_schema = schema_map
+                .get(&operation.request_type)
+                .ok_or(ContractError::UnregisteredPayloadType)?;
+            if !schema_map.contains_key(&operation.response_type) {
+                return Err(ContractError::UnregisteredPayloadType);
+            }
+            if operation.max_request_bytes > request_schema.max_bytes {
+                return Err(ContractError::PayloadLimitMismatch);
+            }
+            if operation_map
+                .insert(operation.name.clone(), operation)
+                .is_some()
+            {
+                return Err(ContractError::DuplicateOperation);
+            }
+        }
+        if operation_map.is_empty() {
+            return Err(ContractError::InvalidOperation);
+        }
+        Ok(Self {
+            version,
+            minimum_compatible_minor,
+            schemas: schema_map,
+            operations: operation_map,
+        })
+    }
+
+    /// Checks whether a requested version can use this contract.
+    #[must_use]
+    pub fn is_compatible(&self, requested: ContractVersion) -> bool {
+        requested.major == self.version.major
+            && requested.minor >= self.minimum_compatible_minor
+            && requested.minor <= self.version.minor
+    }
+
+    /// Finds a declared operation.
+    #[must_use]
+    pub fn operation(&self, name: &str) -> Option<&OperationContract> {
+        self.operations.get(name)
+    }
+
+    /// Finds a registered payload schema.
+    #[must_use]
+    pub fn schema(&self, type_url: &str) -> Option<&PayloadSchema> {
+        self.schemas.get(type_url)
     }
 }
 
