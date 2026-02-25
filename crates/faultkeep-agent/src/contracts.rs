@@ -261,6 +261,115 @@ impl fmt::Display for ContractError {
 
 impl Error for ContractError {}
 
+/// An authenticated caller principal safe to include in audit records.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct CallerIdentity(String);
+
+impl CallerIdentity {
+    /// Validates an audit-safe principal identifier.
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty, oversized, control-character, or whitespace values.
+    pub fn new(value: &str) -> Result<Self, ProxyConfigurationError> {
+        if !valid_name(value, 256) {
+            return Err(ProxyConfigurationError::InvalidCallerIdentity);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// Returns the principal identifier.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Transport exposure accepted by the external proxy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TransportSecurity {
+    /// Local operating-system transport only.
+    LocalOnly,
+    /// Off-host transport with both peer identities authenticated.
+    MutualTls {
+        /// Expected identity namespace for both authenticated peers.
+        trust_domain: String,
+    },
+}
+
+impl TransportSecurity {
+    /// Creates a remote policy that requires mutual TLS.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid trust-domain name.
+    pub fn remote_mutual_tls(trust_domain: &str) -> Result<Self, ProxyConfigurationError> {
+        if !valid_name(trust_domain, 253) {
+            return Err(ProxyConfigurationError::InvalidTrustDomain);
+        }
+        Ok(Self::MutualTls {
+            trust_domain: trust_domain.to_owned(),
+        })
+    }
+}
+
+/// Global proxy limits and remote-transport policy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProxyPolicy {
+    /// Maximum bytes accepted before contract-specific validation.
+    pub max_body_bytes: NonZeroUsize,
+    /// Maximum caller deadline accepted before contract-specific validation.
+    pub max_deadline: Duration,
+    /// Maximum requests concurrently admitted by this proxy.
+    pub max_concurrency: NonZeroUsize,
+    /// Allowed endpoint exposure.
+    pub transport: TransportSecurity,
+}
+
+impl ProxyPolicy {
+    /// Validates the policy.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a zero maximum deadline.
+    pub fn validate(&self) -> Result<(), ProxyConfigurationError> {
+        if self.max_deadline.is_zero() {
+            return Err(ProxyConfigurationError::InvalidDeadline);
+        }
+        if let TransportSecurity::MutualTls { trust_domain } = &self.transport
+            && !valid_name(trust_domain, 253)
+        {
+            return Err(ProxyConfigurationError::InvalidTrustDomain);
+        }
+        Ok(())
+    }
+}
+
+/// Proxy configuration failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ProxyConfigurationError {
+    /// Caller principal is not audit-safe.
+    InvalidCallerIdentity,
+    /// Remote trust domain is invalid.
+    InvalidTrustDomain,
+    /// Maximum deadline is zero.
+    InvalidDeadline,
+}
+
+impl fmt::Display for ProxyConfigurationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidCallerIdentity => "caller identity is invalid",
+            Self::InvalidTrustDomain => "trust domain is invalid",
+            Self::InvalidDeadline => "proxy deadline is invalid",
+        })
+    }
+}
+
+impl Error for ProxyConfigurationError {}
+
 fn valid_name(value: &str, maximum: usize) -> bool {
     !value.is_empty()
         && value.len() <= maximum

@@ -5,6 +5,58 @@ use faultkeep_agent::contracts::{OperationContract, PluginContract};
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+#[test]
+fn caller_and_transport_policy_validate_lexical_and_deadline_boundaries() {
+    use faultkeep_agent::contracts::{
+        CallerIdentity, ProxyConfigurationError, ProxyPolicy, TransportSecurity,
+    };
+    for invalid in [
+        "",
+        "contains space",
+        "line\nbreak",
+        "nonascii-é",
+        "bad@name",
+    ] {
+        assert_eq!(
+            CallerIdentity::new(invalid),
+            Err(ProxyConfigurationError::InvalidCallerIdentity)
+        );
+    }
+    assert!(CallerIdentity::new(&"a".repeat(256)).is_ok());
+    assert!(CallerIdentity::new(&"a".repeat(257)).is_err());
+    let caller = CallerIdentity::new("spiffe://example/client").expect("lexical identity");
+    assert_eq!(caller.as_str(), "spiffe://example/client");
+    // The trust domain is an allowlisted label, not a DNS parser or handshake.
+    assert!(TransportSecurity::remote_mutual_tls("a/b:c").is_ok());
+    assert!(TransportSecurity::remote_mutual_tls(&"a".repeat(253)).is_ok());
+    assert_eq!(
+        TransportSecurity::remote_mutual_tls(&"a".repeat(254)),
+        Err(ProxyConfigurationError::InvalidTrustDomain)
+    );
+    let mut policy = ProxyPolicy {
+        max_body_bytes: size(1),
+        max_deadline: Duration::from_nanos(1),
+        max_concurrency: size(1),
+        transport: TransportSecurity::LocalOnly,
+    };
+    assert_eq!(policy.validate(), Ok(()));
+    policy.max_deadline = Duration::ZERO;
+    assert_eq!(
+        policy.validate(),
+        Err(ProxyConfigurationError::InvalidDeadline)
+    );
+    policy.max_deadline = Duration::from_secs(1);
+    policy.transport = TransportSecurity::MutualTls {
+        trust_domain: String::new(),
+    };
+    assert_eq!(
+        policy.validate(),
+        Err(ProxyConfigurationError::InvalidTrustDomain)
+    );
+    policy.transport = TransportSecurity::remote_mutual_tls("example").expect("label");
+    assert_eq!(policy.validate(), Ok(()));
+}
+
 fn size(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).expect("nonzero")
 }
