@@ -6,6 +6,44 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 #[test]
+fn routing_outcomes_map_to_distinct_external_classes_and_audit_omits_body() {
+    use faultkeep_agent::contracts::{AuditRecord, CallerIdentity, ExternalOutcome, ProxyError};
+    use faultkeep_agent::manifest::PluginId;
+    use faultkeep_agent::routing::RouteOutcome;
+    let outcomes = [
+        (
+            RouteOutcome::Response(b"private-body".to_vec()),
+            ExternalOutcome::Success,
+        ),
+        (RouteOutcome::Timeout, ExternalOutcome::Timeout),
+        (RouteOutcome::Cancelled, ExternalOutcome::Cancelled),
+        (RouteOutcome::Disconnected, ExternalOutcome::Disconnected),
+        (
+            RouteOutcome::StaleGeneration,
+            ExternalOutcome::StaleGeneration,
+        ),
+    ];
+    for (route, expected) in outcomes {
+        assert_eq!(ExternalOutcome::from(&route), expected);
+    }
+    let audit = AuditRecord {
+        caller: CallerIdentity::new("example/client").expect("label"),
+        plugin: PluginId::new("worker").expect("plugin"),
+        operation: "run".to_owned(),
+        outcome: ExternalOutcome::Timeout,
+    };
+    assert!(!format!("{audit:?}").contains("private-body"));
+    assert_eq!(
+        ProxyError::Unauthorized.to_string(),
+        "request is unauthorized"
+    );
+    assert_eq!(
+        ProxyError::DuplicateRequest.to_string(),
+        "request identifier is already active"
+    );
+}
+
+#[test]
 fn caller_and_transport_policy_validate_lexical_and_deadline_boundaries() {
     use faultkeep_agent::contracts::{
         CallerIdentity, ProxyConfigurationError, ProxyPolicy, TransportSecurity,

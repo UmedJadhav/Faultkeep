@@ -1,10 +1,13 @@
 //! Validated plugin contracts and authorization-first proxy admission.
 
+use crate::admission::Generation;
+use crate::manifest::PluginId;
+use crate::routing::{RequestId, RouteOutcome};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A validated contract protocol version.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -369,6 +372,183 @@ impl fmt::Display for ProxyConfigurationError {
 }
 
 impl Error for ProxyConfigurationError {}
+
+/// Authorization decision point invoked before contract or route lookup.
+pub trait Authorizer {
+    /// Returns whether `caller` may invoke `operation` on `plugin`.
+    fn authorize(&self, caller: &CallerIdentity, plugin: &PluginId, operation: &str) -> bool;
+}
+
+/// External caller request before authorization and contract validation.
+#[derive(Clone, Debug)]
+pub struct ProxyRequest {
+    /// Correlation identifier passed to the router.
+    pub request_id: RequestId,
+    /// Authenticated caller.
+    pub caller: CallerIdentity,
+    /// Requested destination.
+    pub plugin: PluginId,
+    /// Requested active generation.
+    pub generation: Generation,
+    /// Requested operation.
+    pub operation: String,
+    /// Claimed request payload type.
+    pub payload_type: String,
+    /// Encoded request body.
+    pub body: Vec<u8>,
+    /// Requested contract revision.
+    pub contract_version: ContractVersion,
+    /// Requested relative deadline.
+    pub deadline: Duration,
+}
+
+/// Request ready for generation-fenced routing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthorizedRoute {
+    /// Correlation identifier.
+    pub request_id: RequestId,
+    /// Destination plugin.
+    pub plugin: PluginId,
+    /// Exact destination generation.
+    pub generation: Generation,
+    /// Validated operation.
+    pub operation: String,
+    /// Registered request type.
+    pub payload_type: String,
+    /// Validated encoded body.
+    pub body: Vec<u8>,
+    /// Deadline fixed when proxy admission succeeds.
+    pub deadline: Instant,
+}
+
+/// Successful proxy admission.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProxyAdmission {
+    /// Route to enqueue into the node router.
+    pub route: AuthorizedRoute,
+}
+
+/// Externally distinguishable request rejection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ProxyError {
+    /// Caller is not allowed to use the route.
+    Unauthorized,
+    /// No contract exists for the destination.
+    UnknownPlugin,
+    /// Contract revision is incompatible.
+    IncompatibleContract,
+    /// Operation is not declared by the contract.
+    UnsupportedOperation,
+    /// Payload type is not registered for the operation.
+    UnregisteredPayloadType,
+    /// Body exceeds a global, schema, or operation limit.
+    BodyTooLarge,
+    /// Deadline is zero, excessive, or not representable.
+    InvalidDeadline,
+    /// A global or operation concurrency bound was reached.
+    Overloaded,
+    /// Request identifier is already active.
+    DuplicateRequest,
+    /// Completion identifier is not active.
+    UnknownRequest,
+}
+
+impl fmt::Display for ProxyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Unauthorized => "request is unauthorized",
+            Self::UnknownPlugin => "plugin contract is unavailable",
+            Self::IncompatibleContract => "contract version is incompatible",
+            Self::UnsupportedOperation => "operation is unsupported",
+            Self::UnregisteredPayloadType => "payload type is not registered",
+            Self::BodyTooLarge => "request body is too large",
+            Self::InvalidDeadline => "request deadline is invalid",
+            Self::Overloaded => "proxy is overloaded",
+            Self::DuplicateRequest => "request identifier is already active",
+            Self::UnknownRequest => "request identifier is not active",
+        })
+    }
+}
+
+impl Error for ProxyError {}
+
+/// Stable external outcome and audit classification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ExternalOutcome {
+    /// Response completed successfully.
+    Success,
+    /// Authorization failed.
+    Unauthorized,
+    /// A concurrency or queue bound was reached.
+    Overloaded,
+    /// Destination generation was replaced.
+    StaleGeneration,
+    /// Deadline elapsed.
+    Timeout,
+    /// Destination disconnected.
+    Disconnected,
+    /// Caller cancelled the request.
+    Cancelled,
+    /// Operation is not in the contract.
+    UnsupportedOperation,
+    /// Another validation check rejected admission.
+    InvalidRequest,
+}
+
+impl From<&RouteOutcome> for ExternalOutcome {
+    fn from(value: &RouteOutcome) -> Self {
+        match value {
+            RouteOutcome::Response(_) => Self::Success,
+            RouteOutcome::Timeout => Self::Timeout,
+            RouteOutcome::Cancelled => Self::Cancelled,
+            RouteOutcome::Disconnected => Self::Disconnected,
+            RouteOutcome::StaleGeneration => Self::StaleGeneration,
+        }
+    }
+}
+
+/// Secret-free audit event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuditRecord {
+    /// Authenticated principal identifier.
+    pub caller: CallerIdentity,
+    /// Requested plugin.
+    pub plugin: PluginId,
+    /// Requested operation, when syntactically available.
+    pub operation: String,
+    /// Externally visible outcome.
+    pub outcome: ExternalOutcome,
+}
+
+/// Admission decision with an audit record for every rejection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ProxyDecision {
+    /// Request passed authorization, schema, size, deadline, and concurrency checks.
+    Accepted(ProxyAdmission),
+    /// Request was rejected before routing.
+    Rejected {
+        /// Typed external error.
+        error: ProxyError,
+        /// Secret-free audit event.
+        audit: AuditRecord,
+    },
+}
+
+/// Cancellation instruction returned to the routing layer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CancellationDirective {
+    /// Request to cancel.
+    pub request_id: RequestId,
+    /// Destination plugin.
+    pub plugin: PluginId,
+    /// Exact generation originally admitted.
+    pub generation: Generation,
+    /// Whether the plugin contract declares cancellation support.
+    pub notify_plugin: bool,
+}
 
 fn valid_name(value: &str, maximum: usize) -> bool {
     !value.is_empty()
