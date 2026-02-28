@@ -6,6 +6,34 @@ use faultkeep_agent::process::{
 use std::io;
 
 #[test]
+fn capture_retains_newest_bytes_across_chunk_boundaries() {
+    use faultkeep_agent::process::CapturedOutput;
+    let capacity = std::num::NonZeroUsize::new(4).expect("capacity");
+    for (chunks, expected, dropped) in [
+        (vec![&b""[..]], &b""[..], 0),
+        (vec![&b"abcd"[..]], &b"abcd"[..], 0),
+        (vec![&b"abc"[..], &b"def"[..]], &b"cdef"[..], 2),
+        (vec![&b"abc"[..], &b"123456"[..]], &b"3456"[..], 5),
+    ] {
+        assert_eq!(
+            CapturedOutput::capture_chunks(capacity, &chunks),
+            CapturedOutput {
+                bytes: expected.to_vec(),
+                dropped_bytes: dropped,
+            }
+        );
+    }
+    let full = b"abcdefghij";
+    let expected = CapturedOutput::capture_chunks(capacity, &[full]);
+    for split in 0..=full.len() {
+        assert_eq!(
+            CapturedOutput::capture_chunks(capacity, &[&full[..split], &full[split..]]),
+            expected
+        );
+    }
+}
+
+#[test]
 fn identity_constructor_rejects_root_but_public_fields_need_boundary_rechecks() {
     assert_eq!(
         ChildIdentity::new(0, 1),

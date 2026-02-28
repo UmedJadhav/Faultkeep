@@ -1,10 +1,12 @@
 //! Owned child-process lifecycle contracts for the node agent.
 
 use std::{
+    collections::VecDeque,
     ffi::OsString,
     fmt, io,
     num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
+    sync::Mutex,
 };
 
 /// A process identifier suitable for diagnostics, but not for signalling.
@@ -204,6 +206,20 @@ pub struct CapturedOutput {
     pub dropped_bytes: u64,
 }
 
+impl CapturedOutput {
+    /// Runs the bounded capture algorithm on supplied chunks.
+    ///
+    /// Provisional entry point superseded by live output readers.
+    #[must_use]
+    pub fn capture_chunks(capacity: NonZeroUsize, chunks: &[&[u8]]) -> Self {
+        let buffer = BoundedBuffer::new(capacity);
+        for chunk in chunks {
+            buffer.push(chunk);
+        }
+        buffer.snapshot()
+    }
+}
+
 /// Final, immutable lifecycle record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExitReport {
@@ -213,4 +229,50 @@ pub struct ExitReport {
     pub stdout: CapturedOutput,
     /// Captured standard error.
     pub stderr: CapturedOutput,
+}
+
+#[derive(Debug)]
+struct BoundedBuffer {
+    bytes: Mutex<VecDeque<u8>>,
+    capacity: usize,
+    dropped: Mutex<u64>,
+}
+
+impl BoundedBuffer {
+    fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            bytes: Mutex::new(VecDeque::with_capacity(capacity.get())),
+            capacity: capacity.get(),
+            dropped: Mutex::new(0),
+        }
+    }
+
+    fn push(&self, input: &[u8]) {
+        let mut bytes = lock(&self.bytes);
+        let discard = bytes
+            .len()
+            .saturating_add(input.len())
+            .saturating_sub(self.capacity);
+        let from_existing = discard.min(bytes.len());
+        bytes.drain(..from_existing);
+        let from_input = discard.saturating_sub(from_existing).min(input.len());
+        bytes.extend(&input[from_input..]);
+        drop(bytes);
+        let discarded = u64::try_from(discard).unwrap_or(u64::MAX);
+        let mut dropped = lock(&self.dropped);
+        *dropped = dropped.saturating_add(discarded);
+    }
+
+    fn snapshot(&self) -> CapturedOutput {
+        CapturedOutput {
+            bytes: lock(&self.bytes).iter().copied().collect(),
+            dropped_bytes: *lock(&self.dropped),
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
