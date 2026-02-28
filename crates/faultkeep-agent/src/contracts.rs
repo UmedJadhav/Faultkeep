@@ -550,6 +550,220 @@ pub struct CancellationDirective {
     pub notify_plugin: bool,
 }
 
+#[derive(Clone, Debug)]
+struct ActiveRequest {
+    caller: CallerIdentity,
+    plugin: PluginId,
+    generation: Generation,
+    operation: String,
+    supports_cancellation: bool,
+}
+
+/// Authorization-first contract gateway.
+#[derive(Debug)]
+pub struct ProxyGateway<A> {
+    policy: ProxyPolicy,
+    authorizer: A,
+    contracts: BTreeMap<PluginId, PluginContract>,
+    active: BTreeMap<RequestId, ActiveRequest>,
+    operation_counts: BTreeMap<(PluginId, String), usize>,
+}
+
+impl<A: Authorizer> ProxyGateway<A> {
+    /// Creates an empty gateway.
+    ///
+    /// # Errors
+    ///
+    /// Returns a policy validation error.
+    pub fn new(policy: ProxyPolicy, authorizer: A) -> Result<Self, ProxyConfigurationError> {
+        policy.validate()?;
+        Ok(Self {
+            policy,
+            authorizer,
+            contracts: BTreeMap::new(),
+            active: BTreeMap::new(),
+            operation_counts: BTreeMap::new(),
+        })
+    }
+
+    /// Installs or atomically replaces one validated contract.
+    pub fn install(&mut self, plugin: PluginId, contract: PluginContract) {
+        self.contracts.insert(plugin, contract);
+    }
+
+    /// Authorizes first, then validates the contract and all resource limits.
+    #[must_use]
+    pub fn admit(&mut self, now: Instant, request: ProxyRequest) -> ProxyDecision {
+        if !self
+            .authorizer
+            .authorize(&request.caller, &request.plugin, &request.operation)
+        {
+            return rejected(&request, ProxyError::Unauthorized);
+        }
+        if self.active.contains_key(&request.request_id) {
+            return rejected(&request, ProxyError::DuplicateRequest);
+        }
+        if request.body.len() > self.policy.max_body_bytes.get() {
+            return rejected(&request, ProxyError::BodyTooLarge);
+        }
+        if request.deadline.is_zero() || request.deadline > self.policy.max_deadline {
+            return rejected(&request, ProxyError::InvalidDeadline);
+        }
+        if self.active.len() >= self.policy.max_concurrency.get() {
+            return rejected(&request, ProxyError::Overloaded);
+        }
+        let Some(contract) = self.contracts.get(&request.plugin) else {
+            return rejected(&request, ProxyError::UnknownPlugin);
+        };
+        if !contract.is_compatible(request.contract_version) {
+            return rejected(&request, ProxyError::IncompatibleContract);
+        }
+        let Some(operation) = contract.operation(&request.operation) else {
+            return rejected(&request, ProxyError::UnsupportedOperation);
+        };
+        if operation.request_type != request.payload_type
+            || contract.schema(&request.payload_type).is_none()
+        {
+            return rejected(&request, ProxyError::UnregisteredPayloadType);
+        }
+        let schema = contract
+            .schema(&request.payload_type)
+            .expect("operation request schema was validated at construction");
+        if request.body.len() > schema.max_bytes.get()
+            || request.body.len() > operation.max_request_bytes.get()
+        {
+            return rejected(&request, ProxyError::BodyTooLarge);
+        }
+        if request.deadline > operation.max_deadline {
+            return rejected(&request, ProxyError::InvalidDeadline);
+        }
+        let key = (request.plugin.clone(), request.operation.clone());
+        if self.operation_counts.get(&key).copied().unwrap_or(0) >= operation.max_concurrency.get()
+        {
+            return rejected(&request, ProxyError::Overloaded);
+        }
+        let Some(deadline) = now.checked_add(request.deadline) else {
+            return rejected(&request, ProxyError::InvalidDeadline);
+        };
+
+        let active = ActiveRequest {
+            caller: request.caller,
+            plugin: request.plugin.clone(),
+            generation: request.generation,
+            operation: request.operation.clone(),
+            supports_cancellation: operation.supports_cancellation,
+        };
+        *self.operation_counts.entry(key).or_default() += 1;
+        self.active.insert(request.request_id, active);
+        ProxyDecision::Accepted(ProxyAdmission {
+            route: AuthorizedRoute {
+                request_id: request.request_id,
+                plugin: request.plugin,
+                generation: request.generation,
+                operation: request.operation,
+                payload_type: request.payload_type,
+                body: request.body,
+                deadline,
+            },
+        })
+    }
+
+    /// Records one terminal routing outcome and releases concurrency capacity.
+    ///
+    /// # Errors
+    ///
+    /// Rejects identifiers that are not active or already completed.
+    pub fn complete(
+        &mut self,
+        request_id: RequestId,
+        outcome: ExternalOutcome,
+    ) -> Result<AuditRecord, ProxyError> {
+        let active = self.remove_active(request_id)?;
+        Ok(AuditRecord {
+            caller: active.caller,
+            plugin: active.plugin,
+            operation: active.operation,
+            outcome,
+        })
+    }
+
+    /// Cancels an active proxy request and describes downstream propagation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects identifiers that are not active or already completed.
+    pub fn cancel(
+        &mut self,
+        request_id: RequestId,
+    ) -> Result<(CancellationDirective, AuditRecord), ProxyError> {
+        let active = self.remove_active(request_id)?;
+        let directive = CancellationDirective {
+            request_id,
+            plugin: active.plugin.clone(),
+            generation: active.generation,
+            notify_plugin: active.supports_cancellation,
+        };
+        let audit = AuditRecord {
+            caller: active.caller,
+            plugin: active.plugin,
+            operation: active.operation,
+            outcome: ExternalOutcome::Cancelled,
+        };
+        Ok((directive, audit))
+    }
+
+    /// Number of admitted calls without a terminal outcome.
+    #[must_use]
+    pub fn active_len(&self) -> usize {
+        self.active.len()
+    }
+
+    /// Returns the configured endpoint exposure.
+    #[must_use]
+    pub fn transport_security(&self) -> &TransportSecurity {
+        &self.policy.transport
+    }
+
+    fn remove_active(&mut self, request_id: RequestId) -> Result<ActiveRequest, ProxyError> {
+        let active = self
+            .active
+            .remove(&request_id)
+            .ok_or(ProxyError::UnknownRequest)?;
+        let key = (active.plugin.clone(), active.operation.clone());
+        if let Some(count) = self.operation_counts.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                self.operation_counts.remove(&key);
+            }
+        }
+        Ok(active)
+    }
+}
+
+fn rejected(request: &ProxyRequest, error: ProxyError) -> ProxyDecision {
+    let outcome = match error {
+        ProxyError::Unauthorized => ExternalOutcome::Unauthorized,
+        ProxyError::Overloaded => ExternalOutcome::Overloaded,
+        ProxyError::UnsupportedOperation => ExternalOutcome::UnsupportedOperation,
+        ProxyError::UnknownPlugin
+        | ProxyError::IncompatibleContract
+        | ProxyError::UnregisteredPayloadType
+        | ProxyError::BodyTooLarge
+        | ProxyError::InvalidDeadline
+        | ProxyError::DuplicateRequest
+        | ProxyError::UnknownRequest => ExternalOutcome::InvalidRequest,
+    };
+    ProxyDecision::Rejected {
+        error,
+        audit: AuditRecord {
+            caller: request.caller.clone(),
+            plugin: request.plugin.clone(),
+            operation: request.operation.clone(),
+            outcome,
+        },
+    }
+}
+
 fn valid_name(value: &str, maximum: usize) -> bool {
     !value.is_empty()
         && value.len() <= maximum
