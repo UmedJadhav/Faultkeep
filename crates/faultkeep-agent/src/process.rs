@@ -5,12 +5,20 @@ use std::{
     ffi::OsString,
     fmt,
     future::poll_fn,
-    io,
+    io::{self, Read},
     num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
+    process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio},
     sync::{Arc, Condvar, Mutex},
     task::Poll,
+    thread,
+    time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// A process identifier suitable for diagnostics, but not for signalling.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -132,6 +140,13 @@ pub enum SpawnError {
 }
 
 impl SpawnError {
+    fn io(operation: &'static str, error: &io::Error) -> Self {
+        Self::Io {
+            operation,
+            kind: error.kind(),
+        }
+    }
+
     /// Converts the error into the corresponding lifecycle classification.
     #[must_use]
     pub const fn exit_cause(&self) -> ExitCause {
@@ -297,6 +312,39 @@ impl ExitMonitor {
     }
 }
 
+/// Owned result of a successful spawn.
+#[derive(Debug)]
+pub struct SpawnedPlugin {
+    /// Diagnostic process identifier.
+    pub pid: ProcessId,
+    /// Monotonic start timestamp.
+    pub started_at: Instant,
+    /// Exactly-once exit monitor.
+    pub exit: ExitMonitor,
+}
+
+/// Abstraction over process creation.
+#[allow(async_fn_in_trait)]
+pub trait ProcessSpawner: Send + Sync {
+    /// Starts one process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when validation or operating-system process creation
+    /// fails.
+    async fn spawn(&self, spec: SpawnSpec) -> Result<SpawnedPlugin, SpawnError>;
+}
+
+/// Development spawner backed by [`std::process::Command`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StdProcessSpawner;
+
+impl ProcessSpawner for StdProcessSpawner {
+    async fn spawn(&self, spec: SpawnSpec) -> Result<SpawnedPlugin, SpawnError> {
+        spawn_owned(spec)
+    }
+}
+
 #[derive(Debug)]
 struct Shared {
     state: Mutex<ProcessState>,
@@ -305,8 +353,17 @@ struct Shared {
     stderr: BoundedBuffer,
 }
 
+impl Shared {
+    fn monitor(self: &Arc<Self>) -> ExitMonitor {
+        ExitMonitor {
+            shared: Arc::clone(self),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ProcessState {
+    child: Option<Child>,
     lifecycle: LifecycleState,
     report: Option<ExitReport>,
     wakers: Vec<std::task::Waker>,
@@ -352,6 +409,174 @@ impl BoundedBuffer {
     }
 }
 
+fn spawn_owned(spec: SpawnSpec) -> Result<SpawnedPlugin, SpawnError> {
+    validate_identity(spec.identity)?;
+    let started_at = Instant::now();
+    let mut command = Command::new(&spec.executable);
+    command.args(&spec.arguments);
+    if let Some(current_dir) = &spec.current_dir {
+        command.current_dir(current_dir);
+    }
+    if spec.clear_environment {
+        command.env_clear();
+    }
+    command.envs(spec.environment.iter().map(|(key, value)| (key, value)));
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_unix_command(&mut command, spec.identity, spec.scope);
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| SpawnError::io("spawn", &error))?;
+    let pid = NonZeroU32::new(child.id())
+        .map(ProcessId)
+        .ok_or(SpawnError::InvalidProcessId)?;
+    let stdout = child.stdout.take().ok_or(SpawnError::Io {
+        operation: "capture stdout",
+        kind: io::ErrorKind::Other,
+    })?;
+    let stderr = child.stderr.take().ok_or(SpawnError::Io {
+        operation: "capture stderr",
+        kind: io::ErrorKind::Other,
+    })?;
+    let shared = Arc::new(Shared {
+        state: Mutex::new(ProcessState {
+            child: Some(child),
+            lifecycle: LifecycleState::Running,
+            report: None,
+            wakers: Vec::new(),
+        }),
+        changed: Condvar::new(),
+        stdout: BoundedBuffer::new(spec.output_capacity),
+        stderr: BoundedBuffer::new(spec.output_capacity),
+    });
+
+    start_reaper(&shared, stdout, stderr);
+    Ok(SpawnedPlugin {
+        pid,
+        started_at,
+        exit: shared.monitor(),
+    })
+}
+
+#[cfg(unix)]
+fn validate_identity(identity: Option<ChildIdentity>) -> Result<(), SpawnError> {
+    if identity.is_some_and(|identity| identity.uid == 0 || identity.gid == 0) {
+        return Err(SpawnError::PrivilegedIdentity);
+    }
+    if identity.is_none()
+        && (rustix::process::geteuid().is_root() || rustix::process::getegid().is_root())
+    {
+        return Err(SpawnError::PrivilegedIdentity);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_identity(identity: Option<ChildIdentity>) -> Result<(), SpawnError> {
+    if identity.is_some_and(|identity| identity.uid == 0 || identity.gid == 0) {
+        Err(SpawnError::PrivilegedIdentity)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn configure_unix_command(
+    command: &mut Command,
+    identity: Option<ChildIdentity>,
+    scope: ProcessScope,
+) {
+    if let Some(identity) = identity {
+        command.uid(identity.uid).gid(identity.gid);
+    }
+    if scope == ProcessScope::ProcessGroup {
+        command.process_group(0);
+    }
+}
+
+#[cfg(not(unix))]
+fn configure_unix_command(
+    _command: &mut Command,
+    _identity: Option<ChildIdentity>,
+    _scope: ProcessScope,
+) {
+}
+
+fn start_reaper(shared: &Arc<Shared>, stdout: ChildStdout, stderr: ChildStderr) {
+    let stdout_shared = Arc::clone(shared);
+    let stdout_reader = thread::spawn(move || drain(stdout, &stdout_shared.stdout));
+    let stderr_shared = Arc::clone(shared);
+    let stderr_reader = thread::spawn(move || drain(stderr, &stderr_shared.stderr));
+    let reaper_shared = Arc::clone(shared);
+    thread::spawn(move || {
+        let status = loop {
+            let status = {
+                let mut state = lock(&reaper_shared.state);
+                try_reap_locked(&mut state)
+            };
+            if let Some(status) = status {
+                break status;
+            }
+            thread::sleep(REAPER_POLL_INTERVAL);
+        };
+        let _ = stdout_reader.join();
+        let _ = stderr_reader.join();
+        complete_reap(&reaper_shared, status);
+    });
+}
+
+fn try_reap_locked(state: &mut ProcessState) -> Option<ExitStatus> {
+    state
+        .child
+        .as_mut()
+        .and_then(|child| child.try_wait().ok().flatten())
+}
+
+fn drain(mut stream: impl Read, buffer: &BoundedBuffer) {
+    let mut chunk = [0_u8; 8 * 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => buffer.push(&chunk[..read]),
+        }
+    }
+}
+
+fn complete_reap(shared: &Shared, status: ExitStatus) {
+    let mut state = lock(&shared.state);
+    if state.report.is_some() {
+        return;
+    }
+    let _ = state.child.take();
+    let cause = classify_status(status);
+    state.report = Some(ExitReport {
+        cause,
+        stdout: shared.stdout.snapshot(),
+        stderr: shared.stderr.snapshot(),
+    });
+    state.lifecycle = LifecycleState::Exited;
+    let wakers = std::mem::take(&mut state.wakers);
+    drop(state);
+    shared.changed.notify_all();
+    for waker in wakers {
+        waker.wake();
+    }
+}
+
+fn classify_status(status: ExitStatus) -> ExitCause {
+    if let Some(code) = status.code() {
+        return ExitCause::Code(code);
+    }
+    #[cfg(unix)]
+    if let Some(signal) = status.signal() {
+        return ExitCause::Signal(signal);
+    }
+    ExitCause::Unknown
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -385,6 +610,7 @@ mod monitor_tests {
         let capacity = NonZeroUsize::new(4).expect("capacity");
         let shared = Arc::new(Shared {
             state: Mutex::new(ProcessState {
+                child: None,
                 lifecycle: LifecycleState::Running,
                 report: None,
                 wakers: Vec::new(),
