@@ -1,6 +1,7 @@
 //! Configuration and operating-system integration for the node agent.
 
 pub mod admission;
+pub mod artifact_store;
 pub mod contracts;
 pub mod layout;
 pub mod manifest;
