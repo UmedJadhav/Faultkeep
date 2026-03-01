@@ -416,6 +416,132 @@ impl ProcessSpawner for StdProcessSpawner {
     }
 }
 
+/// Supervisor that closes admission before bounded-parallel shutdown.
+#[derive(Debug)]
+pub struct ProcessSupervisor<S: ProcessSpawner> {
+    spawner: S,
+    admission: Arc<(Mutex<Admission>, Condvar)>,
+    shutdown_parallelism: NonZeroUsize,
+}
+
+impl<S> ProcessSupervisor<S>
+where
+    S: ProcessSpawner,
+{
+    /// Creates an accepting supervisor.
+    #[must_use]
+    pub fn new(spawner: S, shutdown_parallelism: NonZeroUsize) -> Self {
+        Self {
+            spawner,
+            admission: Arc::new((Mutex::new(Admission::default()), Condvar::new())),
+            shutdown_parallelism,
+        }
+    }
+
+    /// Starts and registers a process unless shutdown has begun.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError::AdmissionClosed`] after shutdown begins, or the
+    /// underlying spawn error.
+    pub async fn launch(&self, spec: SpawnSpec) -> Result<SpawnedPlugin, SpawnError> {
+        {
+            let (state, _) = &*self.admission;
+            let mut state = lock(state);
+            if !state.accepting {
+                return Err(SpawnError::AdmissionClosed);
+            }
+            state.in_flight = state.in_flight.saturating_add(1);
+        }
+
+        let spawned = self.spawner.spawn(spec).await;
+        let (state, changed) = &*self.admission;
+        let mut state = lock(state);
+        state.in_flight = state.in_flight.saturating_sub(1);
+        let accepted = state.accepting;
+        if accepted && let Ok(plugin) = &spawned {
+            state.processes.push(plugin.termination.clone());
+        }
+        changed.notify_all();
+        drop(state);
+
+        if !accepted && let Ok(plugin) = &spawned {
+            let _ = plugin.termination.terminate(Instant::now());
+            return Err(SpawnError::AdmissionClosed);
+        }
+        spawned
+    }
+
+    /// Rejects new launches, waits for racing launches to resolve, terminates
+    /// registered processes with bounded parallelism, and reaps every child.
+    #[must_use]
+    pub fn shutdown(&self, deadline: Instant) -> SupervisorShutdownReport {
+        let processes = {
+            let (state, changed) = &*self.admission;
+            let mut state = lock(state);
+            state.accepting = false;
+            while state.in_flight != 0 {
+                state = wait(changed, state);
+            }
+            std::mem::take(&mut state.processes)
+        };
+
+        if processes.is_empty() {
+            return SupervisorShutdownReport { exits: Vec::new() };
+        }
+
+        let process_count = processes.len();
+        let queue = Arc::new(Mutex::new(
+            processes.into_iter().enumerate().collect::<VecDeque<_>>(),
+        ));
+        let reports = Arc::new(Mutex::new(vec![None; process_count]));
+        let workers = self.shutdown_parallelism.get().min(process_count);
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                let queue = Arc::clone(&queue);
+                let reports = Arc::clone(&reports);
+                scope.spawn(move || {
+                    loop {
+                        let Some((index, process)) = lock(&queue).pop_front() else {
+                            break;
+                        };
+                        let report = process.terminate(deadline);
+                        lock(&reports)[index] = Some(report);
+                    }
+                });
+            }
+        });
+
+        let exits = lock(&reports).iter_mut().filter_map(Option::take).collect();
+        SupervisorShutdownReport { exits }
+    }
+}
+
+impl<S: ProcessSpawner> Drop for ProcessSupervisor<S> {
+    fn drop(&mut self) {
+        let (state, _) = &*self.admission;
+        let processes = {
+            let mut state = lock(state);
+            state.accepting = false;
+            std::mem::take(&mut state.processes)
+        };
+        for process in processes {
+            let mut state = lock(&process.shared.state);
+            if state.report.is_none() {
+                state.lifecycle = LifecycleState::Killing;
+                signal_locked(&mut state, process.shared.scope, SignalKind::Kill);
+            }
+        }
+    }
+}
+
+/// Results from a completed supervisor shutdown.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SupervisorShutdownReport {
+    /// Exit reports in launch-registration order.
+    pub exits: Vec<ExitReport>,
+}
+
 #[derive(Debug)]
 struct Shared {
     state: Mutex<ProcessState>,
@@ -477,6 +603,23 @@ impl ProcessIdentity {
             #[cfg(target_os = "linux")]
             Self::PidFd(_) => IdentityMechanism::PidFd,
             Self::OwnedChild => IdentityMechanism::OwnedChild,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Admission {
+    accepting: bool,
+    in_flight: usize,
+    processes: Vec<TerminationHandle>,
+}
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self {
+            accepting: true,
+            in_flight: 0,
+            processes: Vec::new(),
         }
     }
 }

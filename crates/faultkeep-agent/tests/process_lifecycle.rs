@@ -11,8 +11,8 @@ use std::{
 };
 
 use faultkeep_agent::process::{
-    ChildIdentity, ExitCause, LifecycleState, ProcessScope, ProcessSpawner, SpawnSpec,
-    StdProcessSpawner,
+    ChildIdentity, ExitCause, LifecycleState, ProcessScope, ProcessSpawner, ProcessSupervisor,
+    SpawnError, SpawnSpec, StdProcessSpawner,
 };
 
 fn ready<T>(future: impl Future<Output = T>) -> T {
@@ -140,4 +140,38 @@ fn process_group_termination_covers_child_tree() {
         .termination
         .terminate(Instant::now() + Duration::from_secs(1));
     assert!(matches!(report.cause, ExitCause::Signal(15 | 9)));
+}
+#[test]
+fn supervisor_rejects_launches_after_bounded_shutdown() {
+    let supervisor =
+        ProcessSupervisor::new(StdProcessSpawner, NonZeroUsize::new(2).expect("non-zero"));
+    for _ in 0..4 {
+        ready(supervisor.launch(shell("exec sleep 30"))).expect("child should spawn");
+    }
+
+    let report = supervisor.shutdown(Instant::now() + Duration::from_secs(1));
+    assert_eq!(report.exits.len(), 4);
+    assert!(
+        report
+            .exits
+            .iter()
+            .all(|exit| matches!(exit.cause, ExitCause::Signal(15 | 9)))
+    );
+    assert!(matches!(
+        ready(supervisor.launch(shell("exit 0"))),
+        Err(SpawnError::AdmissionClosed)
+    ));
+}
+
+#[test]
+fn dropping_supervisor_force_terminates_and_reaps_owned_children() {
+    let supervisor =
+        ProcessSupervisor::new(StdProcessSpawner, NonZeroUsize::new(1).expect("non-zero"));
+    let spawned = ready(supervisor.launch(shell("exec sleep 30"))).expect("child should spawn");
+    let exit = spawned.exit.clone();
+
+    drop(supervisor);
+
+    assert_eq!(exit.wait_blocking().cause, ExitCause::Signal(9));
+    assert_eq!(exit.state(), LifecycleState::Exited);
 }
