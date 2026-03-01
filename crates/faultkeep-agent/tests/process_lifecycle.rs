@@ -11,8 +11,8 @@ use std::{
 };
 
 use faultkeep_agent::process::{
-    ChildIdentity, ExitCause, LifecycleState, ProcessScope, ProcessSpawner, ProcessSupervisor,
-    SpawnError, SpawnSpec, StdProcessSpawner,
+    ChildIdentity, ExitCause, IdentityMechanism, LifecycleState, ProcessScope, ProcessSpawner,
+    ProcessSupervisor, SpawnError, SpawnSpec, StdProcessSpawner,
 };
 
 fn ready<T>(future: impl Future<Output = T>) -> T {
@@ -87,6 +87,7 @@ fn early_stream_close_does_not_delay_reaping() {
     assert!(report.stdout.bytes.is_empty());
     assert_eq!(report.stderr.bytes, b"still-drained");
 }
+
 #[test]
 fn graceful_termination_records_the_signal_and_reaps_once() {
     let spawned =
@@ -141,6 +142,7 @@ fn process_group_termination_covers_child_tree() {
         .terminate(Instant::now() + Duration::from_secs(1));
     assert!(matches!(report.cause, ExitCause::Signal(15 | 9)));
 }
+
 #[test]
 fn supervisor_rejects_launches_after_bounded_shutdown() {
     let supervisor =
@@ -174,4 +176,50 @@ fn dropping_supervisor_force_terminates_and_reaps_owned_children() {
 
     assert_eq!(exit.wait_blocking().cause, ExitCause::Signal(9));
     assert_eq!(exit.state(), LifecycleState::Exited);
+}
+
+#[test]
+fn diagnostic_pid_cannot_be_used_as_a_signal_capability() {
+    let spawned = ready(StdProcessSpawner.spawn(shell("exit 0"))).expect("child should spawn");
+    assert_ne!(spawned.pid.get(), 0);
+    assert!(matches!(
+        spawned.termination.identity_mechanism(),
+        IdentityMechanism::PidFd | IdentityMechanism::OwnedChild
+    ));
+    assert_eq!(spawned.exit.wait_blocking().cause, ExitCause::Code(0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supported_linux_kernel_uses_pidfd_identity() {
+    let spawned = ready(StdProcessSpawner.spawn(shell("exit 0"))).expect("child should spawn");
+    assert_eq!(
+        spawned.termination.identity_mechanism(),
+        IdentityMechanism::PidFd
+    );
+    assert_eq!(spawned.exit.wait_blocking().cause, ExitCause::Code(0));
+}
+
+#[test]
+fn repeated_spawn_and_exit_leaves_every_child_reaped() {
+    #[cfg(target_os = "linux")]
+    let descriptors_before = std::fs::read_dir("/proc/self/fd")
+        .expect("descriptor directory")
+        .count();
+
+    for _ in 0..1_000 {
+        let spawned = ready(StdProcessSpawner.spawn(shell("exit 0"))).expect("child should spawn");
+        assert_eq!(spawned.exit.wait_blocking().cause, ExitCause::Code(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let descriptors_after = std::fs::read_dir("/proc/self/fd")
+            .expect("descriptor directory")
+            .count();
+        assert!(
+            descriptors_after <= descriptors_before + 2,
+            "descriptor count grew from {descriptors_before} to {descriptors_after}"
+        );
+    }
 }

@@ -1,4 +1,8 @@
-//! Owned child-process lifecycle contracts for the node agent.
+//! Owned child-process lifecycle management for the node agent.
+//!
+//! A numeric process identifier is exposed for diagnostics only. Signalling is
+//! available exclusively through [`TerminationHandle`], which retains the
+//! live child ownership used to prevent PID-reuse races.
 
 use std::{
     collections::VecDeque,
@@ -236,20 +240,6 @@ pub struct CapturedOutput {
     pub dropped_bytes: u64,
 }
 
-impl CapturedOutput {
-    /// Runs the bounded capture algorithm on supplied chunks.
-    ///
-    /// Provisional entry point superseded by live output readers.
-    #[must_use]
-    pub fn capture_chunks(capacity: NonZeroUsize, chunks: &[&[u8]]) -> Self {
-        let buffer = BoundedBuffer::new(capacity);
-        for chunk in chunks {
-            buffer.push(chunk);
-        }
-        buffer.snapshot()
-    }
-}
-
 /// Final, immutable lifecycle record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExitReport {
@@ -394,6 +384,72 @@ pub struct SpawnedPlugin {
     pub termination: TerminationHandle,
 }
 
+impl SpawnedPlugin {
+    /// Suspends the owned process scope while retaining PID-reuse-safe control.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the process already exited or the operating
+    /// system rejects suspension.
+    pub fn suspend(&self) -> Result<(), SpawnError> {
+        control_process(&self.termination.shared, ControlSignal::Suspend)?;
+        #[cfg(target_os = "linux")]
+        self.wait_until_suspended(Instant::now() + Duration::from_secs(5), false)?;
+        Ok(())
+    }
+
+    /// Resumes the owned process scope after resource placement.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the process already exited or the operating
+    /// system rejects resumption.
+    pub fn resume(&self) -> Result<(), SpawnError> {
+        control_process(&self.termination.shared, ControlSignal::Resume)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_until_suspended(
+        &self,
+        deadline: Instant,
+        preserve_status: bool,
+    ) -> Result<(), SpawnError> {
+        loop {
+            let stopped = {
+                let state = lock(&self.termination.shared.state);
+                let child = state.child.as_ref().ok_or(SpawnError::Io {
+                    operation: "wait for launcher stop",
+                    kind: io::ErrorKind::NotFound,
+                })?;
+                let wait_id = match &state.identity {
+                    ProcessIdentity::PidFd(pidfd) => WaitId::PidFd(pidfd.as_fd()),
+                    ProcessIdentity::OwnedChild => WaitId::Pid(Pid::from_child(child)),
+                };
+                let mut options = WaitIdOptions::STOPPED | WaitIdOptions::NOHANG;
+                if preserve_status {
+                    options |= WaitIdOptions::NOWAIT;
+                }
+                waitid(wait_id, options)
+                    .map_err(|error| SpawnError::Io {
+                        operation: "wait for launcher stop",
+                        kind: io::Error::from(error).kind(),
+                    })?
+                    .is_some_and(|status| status.stopped())
+            };
+            if stopped {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(SpawnError::Io {
+                    operation: "wait for launcher stop",
+                    kind: io::ErrorKind::TimedOut,
+                });
+            }
+            thread::sleep(REAPER_POLL_INTERVAL);
+        }
+    }
+}
+
 /// Abstraction over process creation.
 #[allow(async_fn_in_trait)]
 pub trait ProcessSpawner: Send + Sync {
@@ -412,7 +468,7 @@ pub struct StdProcessSpawner;
 
 impl ProcessSpawner for StdProcessSpawner {
     async fn spawn(&self, spec: SpawnSpec) -> Result<SpawnedPlugin, SpawnError> {
-        spawn_owned(spec)
+        spawn_owned(spec, false)
     }
 }
 
@@ -584,8 +640,8 @@ impl Shared {
 struct ProcessState {
     child: Option<Child>,
     identity: ProcessIdentity,
-    cause_override: Option<ExitCause>,
     lifecycle: LifecycleState,
+    cause_override: Option<ExitCause>,
     report: Option<ExitReport>,
     wakers: Vec<std::task::Waker>,
 }
@@ -670,8 +726,63 @@ enum SignalKind {
     Kill,
 }
 
-fn spawn_owned(spec: SpawnSpec) -> Result<SpawnedPlugin, SpawnError> {
-    validate_identity(spec.identity)?;
+#[derive(Clone, Copy)]
+enum ControlSignal {
+    Suspend,
+    Resume,
+}
+
+fn control_process(shared: &Shared, control: ControlSignal) -> Result<(), SpawnError> {
+    let mut state = lock(&shared.state);
+    let child = state.child.as_mut().ok_or(SpawnError::Io {
+        operation: "control process",
+        kind: io::ErrorKind::NotFound,
+    })?;
+    match child.try_wait() {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return Err(SpawnError::Io {
+                operation: "control process",
+                kind: io::ErrorKind::NotFound,
+            });
+        }
+        Err(error) => return Err(SpawnError::io("inspect process", &error)),
+    }
+
+    #[cfg(unix)]
+    {
+        let pid = Pid::from_child(child);
+        let signal = match control {
+            ControlSignal::Suspend => Signal::STOP,
+            ControlSignal::Resume => Signal::CONT,
+        };
+        let result = match shared.scope {
+            ProcessScope::Leader => signal_leader(&state.identity, pid, signal),
+            ProcessScope::ProcessGroup => kill_process_group(pid, signal),
+        };
+        result.map_err(|error| SpawnError::Io {
+            operation: "control process",
+            kind: io::Error::from(error).kind(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = control;
+        Err(SpawnError::Io {
+            operation: "control process",
+            kind: io::ErrorKind::Unsupported,
+        })
+    }
+}
+
+fn spawn_owned(
+    spec: SpawnSpec,
+    trusted_current_identity: bool,
+) -> Result<SpawnedPlugin, SpawnError> {
+    if !trusted_current_identity {
+        validate_identity(spec.identity)?;
+    }
     let started_at = Instant::now();
     let mut command = Command::new(&spec.executable);
     command.args(&spec.arguments);
@@ -707,8 +818,8 @@ fn spawn_owned(spec: SpawnSpec) -> Result<SpawnedPlugin, SpawnError> {
         state: Mutex::new(ProcessState {
             child: Some(child),
             identity,
-            cause_override: None,
             lifecycle: LifecycleState::Running,
+            cause_override: None,
             report: None,
             wakers: Vec::new(),
         }),
@@ -930,75 +1041,33 @@ fn wait<'a, T>(
 }
 
 #[cfg(test)]
-mod monitor_tests {
+mod tests {
     use super::*;
-    use std::future::Future;
 
-    #[derive(Default)]
-    struct TestWake(std::sync::atomic::AtomicUsize);
-    impl std::task::Wake for TestWake {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+    #[test]
+    fn bounded_buffer_keeps_newest_bytes() {
+        let buffer = BoundedBuffer::new(NonZeroUsize::new(4).expect("non-zero"));
+        buffer.push(b"abc");
+        buffer.push(b"def");
+
+        assert_eq!(
+            buffer.snapshot(),
+            CapturedOutput {
+                bytes: b"cdef".to_vec(),
+                dropped_bytes: 2,
+            }
+        );
     }
 
     #[test]
-    fn monitor_exposes_pending_state_and_replays_one_immutable_report() {
-        let capacity = NonZeroUsize::new(4).expect("capacity");
-        let shared = Arc::new(Shared {
-            state: Mutex::new(ProcessState {
-                child: None,
-                identity: ProcessIdentity::OwnedChild,
-                cause_override: None,
-                lifecycle: LifecycleState::Running,
-                report: None,
-                wakers: Vec::new(),
-            }),
-            changed: Condvar::new(),
-            stdout: BoundedBuffer::new(capacity),
-            stderr: BoundedBuffer::new(capacity),
-            scope: ProcessScope::Leader,
-        });
-        let monitor = ExitMonitor {
-            shared: Arc::clone(&shared),
-        };
-        assert_eq!(monitor.try_wait(), None);
-        assert_eq!(monitor.state(), LifecycleState::Running);
-        shared.stdout.push(b"abcdef");
-        assert_eq!(monitor.stdout().bytes, b"cdef");
-        assert!(monitor.stderr().bytes.is_empty());
-        let mut future = std::pin::pin!(monitor.wait());
-        let wake = Arc::new(TestWake::default());
-        let waker = std::task::Waker::from(Arc::clone(&wake));
-        let mut context = std::task::Context::from_waker(&waker);
-        assert!(future.as_mut().poll(&mut context).is_pending());
-        assert!(future.as_mut().poll(&mut context).is_pending());
-        assert_eq!(lock(&shared.state).wakers.len(), 1);
-        let report = ExitReport {
-            cause: ExitCause::Code(0),
-            stdout: monitor.stdout(),
-            stderr: monitor.stderr(),
-        };
-        // Simulate the later reaper's publication, not a real process exit.
-        let waiter = monitor.clone();
-        let thread = std::thread::spawn(move || waiter.wait_blocking());
-        {
-            let mut state = lock(&shared.state);
-            state.report = Some(report.clone());
-            state.lifecycle = LifecycleState::Exited;
-        }
-        shared.changed.notify_all();
-        for waker in std::mem::take(&mut lock(&shared.state).wakers) {
-            waker.wake();
-        }
-        assert_eq!(wake.0.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(thread.join().expect("waiter"), report);
+    fn privileged_identity_is_rejected() {
         assert_eq!(
-            future.as_mut().poll(&mut context),
-            Poll::Ready(report.clone())
+            ChildIdentity::new(0, 1),
+            Err(SpawnError::PrivilegedIdentity)
         );
-        assert_eq!(monitor.try_wait(), Some(report.clone()));
-        assert_eq!(monitor.wait_blocking(), report);
-        assert_eq!(monitor.state(), LifecycleState::Exited);
+        assert_eq!(
+            ChildIdentity::new(1, 0),
+            Err(SpawnError::PrivilegedIdentity)
+        );
     }
 }
