@@ -7,10 +7,12 @@ use std::{
     num::NonZeroUsize,
     pin::pin,
     task::{Context, Poll, Waker},
+    time::{Duration, Instant},
 };
 
 use faultkeep_agent::process::{
-    ChildIdentity, ExitCause, LifecycleState, ProcessSpawner, SpawnSpec, StdProcessSpawner,
+    ChildIdentity, ExitCause, LifecycleState, ProcessScope, ProcessSpawner, SpawnSpec,
+    StdProcessSpawner,
 };
 
 fn ready<T>(future: impl Future<Output = T>) -> T {
@@ -34,6 +36,17 @@ fn test_identity() -> Option<ChildIdentity> {
         Some(ChildIdentity::new(65_534, 65_534).expect("nobody is unprivileged"))
     } else {
         None
+    }
+}
+
+fn wait_for_stdout(spawned: &faultkeep_agent::process::SpawnedPlugin, expected: &[u8]) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !spawned.exit.stdout().bytes.ends_with(expected) {
+        assert!(
+            Instant::now() < deadline,
+            "child readiness marker timed out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -73,4 +86,58 @@ fn early_stream_close_does_not_delay_reaping() {
     assert_eq!(report.cause, ExitCause::Code(0));
     assert!(report.stdout.bytes.is_empty());
     assert_eq!(report.stderr.bytes, b"still-drained");
+}
+#[test]
+fn graceful_termination_records_the_signal_and_reaps_once() {
+    let spawned =
+        ready(StdProcessSpawner.spawn(shell("exec sleep 30"))).expect("child should spawn");
+    let second_monitor = spawned.exit.clone();
+
+    let report = spawned
+        .termination
+        .terminate(Instant::now() + Duration::from_secs(1));
+    assert_eq!(report.cause, ExitCause::Signal(15));
+    assert_eq!(second_monitor.wait_blocking(), report);
+    assert_eq!(spawned.exit.wait_blocking(), report);
+}
+
+#[test]
+fn ignored_graceful_signal_escalates_to_forceful_termination() {
+    let spawned = ready(StdProcessSpawner.spawn(shell(
+        "trap '' TERM; printf ready; while :; do sleep 1; done",
+    )))
+    .expect("child should spawn");
+    wait_for_stdout(&spawned, b"ready");
+
+    let report = spawned
+        .termination
+        .terminate(Instant::now() + Duration::from_millis(30));
+    assert_eq!(report.cause, ExitCause::Signal(9));
+    assert_eq!(spawned.exit.state(), LifecycleState::Exited);
+}
+
+#[test]
+fn readiness_timeout_remains_distinct_after_signal_escalation() {
+    let spawned = ready(StdProcessSpawner.spawn(shell(
+        "trap '' TERM; printf ready; while :; do sleep 1; done",
+    )))
+    .expect("child should spawn");
+    wait_for_stdout(&spawned, b"ready");
+
+    let report = spawned
+        .termination
+        .terminate_for_readiness_timeout(Instant::now() + Duration::from_millis(30));
+    assert_eq!(report.cause, ExitCause::ReadinessTimeout);
+}
+
+#[test]
+fn process_group_termination_covers_child_tree() {
+    let mut spec = shell("sleep 30 & wait");
+    spec.scope = ProcessScope::ProcessGroup;
+    let spawned = ready(StdProcessSpawner.spawn(spec)).expect("child should spawn");
+
+    let report = spawned
+        .termination
+        .terminate(Instant::now() + Duration::from_secs(1));
+    assert!(matches!(report.cause, ExitCause::Signal(15 | 9)));
 }

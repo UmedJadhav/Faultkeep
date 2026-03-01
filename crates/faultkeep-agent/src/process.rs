@@ -18,6 +18,18 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 
+#[cfg(unix)]
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+
+#[cfg(target_os = "linux")]
+use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
+#[cfg(target_os = "linux")]
+use rustix::process::{WaitId, WaitIdOptions, waitid};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
+
 const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// A process identifier suitable for diagnostics, but not for signalling.
@@ -312,6 +324,63 @@ impl ExitMonitor {
     }
 }
 
+/// Capability-bearing handle for graceful or forceful termination.
+#[derive(Clone, Debug)]
+pub struct TerminationHandle {
+    shared: Arc<Shared>,
+}
+
+impl TerminationHandle {
+    /// Returns the platform identity mechanism.
+    #[must_use]
+    pub fn identity_mechanism(&self) -> IdentityMechanism {
+        lock(&self.shared.state).identity.mechanism()
+    }
+
+    /// Requests graceful termination, escalates at `deadline`, and waits for a
+    /// final reap record.
+    #[must_use]
+    pub fn terminate(&self, deadline: Instant) -> ExitReport {
+        self.terminate_inner(deadline, false)
+    }
+
+    /// Terminates a process whose readiness deadline expired.
+    #[must_use]
+    pub fn terminate_for_readiness_timeout(&self, deadline: Instant) -> ExitReport {
+        self.terminate_inner(deadline, true)
+    }
+
+    fn terminate_inner(&self, deadline: Instant, readiness_timeout: bool) -> ExitReport {
+        if let Some(report) = self.shared.monitor().try_wait() {
+            return report;
+        }
+
+        {
+            let mut state = lock(&self.shared.state);
+            if readiness_timeout {
+                state.cause_override = Some(ExitCause::ReadinessTimeout);
+            }
+            if state.lifecycle == LifecycleState::Running {
+                state.lifecycle = LifecycleState::Terminating;
+                signal_locked(&mut state, self.shared.scope, SignalKind::Terminate);
+            }
+        }
+
+        if let Some(report) = self.shared.wait_until(deadline) {
+            return report;
+        }
+
+        {
+            let mut state = lock(&self.shared.state);
+            if state.report.is_none() {
+                state.lifecycle = LifecycleState::Killing;
+                signal_locked(&mut state, self.shared.scope, SignalKind::Kill);
+            }
+        }
+        self.shared.monitor().wait_blocking()
+    }
+}
+
 /// Owned result of a successful spawn.
 #[derive(Debug)]
 pub struct SpawnedPlugin {
@@ -321,6 +390,8 @@ pub struct SpawnedPlugin {
     pub started_at: Instant,
     /// Exactly-once exit monitor.
     pub exit: ExitMonitor,
+    /// Capability-bearing termination control.
+    pub termination: TerminationHandle,
 }
 
 /// Abstraction over process creation.
@@ -351,6 +422,7 @@ struct Shared {
     changed: Condvar,
     stdout: BoundedBuffer,
     stderr: BoundedBuffer,
+    scope: ProcessScope,
 }
 
 impl Shared {
@@ -359,14 +431,54 @@ impl Shared {
             shared: Arc::clone(self),
         }
     }
+
+    fn wait_until(&self, deadline: Instant) -> Option<ExitReport> {
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(report) = &state.report {
+                return Some(report.clone());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (next, result) = self
+                .changed
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+            if result.timed_out() && state.report.is_none() {
+                return None;
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
 struct ProcessState {
     child: Option<Child>,
+    identity: ProcessIdentity,
+    cause_override: Option<ExitCause>,
     lifecycle: LifecycleState,
     report: Option<ExitReport>,
     wakers: Vec<std::task::Waker>,
+}
+
+#[derive(Debug)]
+enum ProcessIdentity {
+    #[cfg(target_os = "linux")]
+    PidFd(OwnedFd),
+    OwnedChild,
+}
+
+impl ProcessIdentity {
+    const fn mechanism(&self) -> IdentityMechanism {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::PidFd(_) => IdentityMechanism::PidFd,
+            Self::OwnedChild => IdentityMechanism::OwnedChild,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -409,6 +521,12 @@ impl BoundedBuffer {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SignalKind {
+    Terminate,
+    Kill,
+}
+
 fn spawn_owned(spec: SpawnSpec) -> Result<SpawnedPlugin, SpawnError> {
     validate_identity(spec.identity)?;
     let started_at = Instant::now();
@@ -441,9 +559,12 @@ fn spawn_owned(spec: SpawnSpec) -> Result<SpawnedPlugin, SpawnError> {
         operation: "capture stderr",
         kind: io::ErrorKind::Other,
     })?;
+    let identity = process_identity(&child);
     let shared = Arc::new(Shared {
         state: Mutex::new(ProcessState {
             child: Some(child),
+            identity,
+            cause_override: None,
             lifecycle: LifecycleState::Running,
             report: None,
             wakers: Vec::new(),
@@ -451,6 +572,7 @@ fn spawn_owned(spec: SpawnSpec) -> Result<SpawnedPlugin, SpawnError> {
         changed: Condvar::new(),
         stdout: BoundedBuffer::new(spec.output_capacity),
         stderr: BoundedBuffer::new(spec.output_capacity),
+        scope: spec.scope,
     });
 
     start_reaper(&shared, stdout, stderr);
@@ -458,6 +580,7 @@ fn spawn_owned(spec: SpawnSpec) -> Result<SpawnedPlugin, SpawnError> {
         pid,
         started_at,
         exit: shared.monitor(),
+        termination: TerminationHandle { shared },
     })
 }
 
@@ -505,6 +628,19 @@ fn configure_unix_command(
 ) {
 }
 
+fn process_identity(child: &Child) -> ProcessIdentity {
+    #[cfg(target_os = "linux")]
+    {
+        let pid = Pid::from_child(child);
+        if let Ok(pidfd) = pidfd_open(pid, PidfdFlags::empty()) {
+            return ProcessIdentity::PidFd(pidfd);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = child;
+    ProcessIdentity::OwnedChild
+}
+
 fn start_reaper(shared: &Arc<Shared>, stdout: ChildStdout, stderr: ChildStderr) {
     let stdout_shared = Arc::clone(shared);
     let stdout_reader = thread::spawn(move || drain(stdout, &stdout_shared.stdout));
@@ -529,6 +665,17 @@ fn start_reaper(shared: &Arc<Shared>, stdout: ChildStdout, stderr: ChildStderr) 
 }
 
 fn try_reap_locked(state: &mut ProcessState) -> Option<ExitStatus> {
+    #[cfg(target_os = "linux")]
+    if let ProcessIdentity::PidFd(pidfd) = &state.identity {
+        let readiness = waitid(
+            WaitId::PidFd(pidfd.as_fd()),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        );
+        if matches!(readiness, Ok(None)) {
+            return None;
+        }
+    }
+
     state
         .child
         .as_mut()
@@ -551,7 +698,9 @@ fn complete_reap(shared: &Shared, status: ExitStatus) {
         return;
     }
     let _ = state.child.take();
-    let cause = classify_status(status);
+    let cause = state
+        .cause_override
+        .unwrap_or_else(|| classify_status(status));
     state.report = Some(ExitReport {
         cause,
         stdout: shared.stdout.snapshot(),
@@ -575,6 +724,51 @@ fn classify_status(status: ExitStatus) -> ExitCause {
         return ExitCause::Signal(signal);
     }
     ExitCause::Unknown
+}
+
+fn signal_locked(state: &mut ProcessState, scope: ProcessScope, signal: SignalKind) {
+    let Some(child) = state.child.as_mut() else {
+        return;
+    };
+    match child.try_wait() {
+        Ok(Some(_)) | Err(_) => return,
+        Ok(None) => {}
+    }
+
+    #[cfg(unix)]
+    {
+        let pid = Pid::from_child(child);
+        let signal = match signal {
+            SignalKind::Terminate => Signal::TERM,
+            SignalKind::Kill => Signal::KILL,
+        };
+        let result = match scope {
+            ProcessScope::Leader => signal_leader(&state.identity, pid, signal),
+            ProcessScope::ProcessGroup => kill_process_group(pid, signal),
+        };
+        if let Err(error) = result {
+            // ESRCH is an expected exit race. The reaper remains authoritative.
+            if error != rustix::io::Errno::SRCH {
+                // Signal errors are reconciled by escalation and the owned wait.
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    if matches!(signal, SignalKind::Kill) || scope == ProcessScope::Leader {
+        let _ = child.kill();
+    }
+}
+
+#[cfg(unix)]
+fn signal_leader(identity: &ProcessIdentity, pid: Pid, signal: Signal) -> rustix::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let ProcessIdentity::PidFd(pidfd) = identity {
+        return pidfd_send_signal(pidfd, signal);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = identity;
+    kill_process(pid, signal)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -611,6 +805,8 @@ mod monitor_tests {
         let shared = Arc::new(Shared {
             state: Mutex::new(ProcessState {
                 child: None,
+                identity: ProcessIdentity::OwnedChild,
+                cause_override: None,
                 lifecycle: LifecycleState::Running,
                 report: None,
                 wakers: Vec::new(),
@@ -618,6 +814,7 @@ mod monitor_tests {
             changed: Condvar::new(),
             stdout: BoundedBuffer::new(capacity),
             stderr: BoundedBuffer::new(capacity),
+            scope: ProcessScope::Leader,
         });
         let monitor = ExitMonitor {
             shared: Arc::clone(&shared),
