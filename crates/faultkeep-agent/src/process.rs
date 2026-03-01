@@ -3,10 +3,13 @@
 use std::{
     collections::VecDeque,
     ffi::OsString,
-    fmt, io,
+    fmt,
+    future::poll_fn,
+    io,
     num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Condvar, Mutex},
+    task::Poll,
 };
 
 /// A process identifier suitable for diagnostics, but not for signalling.
@@ -231,6 +234,84 @@ pub struct ExitReport {
     pub stderr: CapturedOutput,
 }
 
+/// Awaitable view of a process's exactly-once reap result.
+#[derive(Clone, Debug)]
+pub struct ExitMonitor {
+    shared: Arc<Shared>,
+}
+
+impl ExitMonitor {
+    /// Waits without blocking the executor thread.
+    pub async fn wait(&self) -> ExitReport {
+        poll_fn(|context| {
+            let mut state = lock(&self.shared.state);
+            if let Some(report) = &state.report {
+                return Poll::Ready(report.clone());
+            }
+            if !state
+                .wakers
+                .iter()
+                .any(|waker| waker.will_wake(context.waker()))
+            {
+                state.wakers.push(context.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Waits on the calling thread.
+    #[must_use]
+    pub fn wait_blocking(&self) -> ExitReport {
+        let mut state = lock(&self.shared.state);
+        loop {
+            if let Some(report) = &state.report {
+                return report.clone();
+            }
+            state = wait(&self.shared.changed, state);
+        }
+    }
+
+    /// Returns the report when the child has already been reaped.
+    #[must_use]
+    pub fn try_wait(&self) -> Option<ExitReport> {
+        lock(&self.shared.state).report.clone()
+    }
+
+    /// Returns the current lifecycle state.
+    #[must_use]
+    pub fn state(&self) -> LifecycleState {
+        lock(&self.shared.state).lifecycle
+    }
+
+    /// Returns a point-in-time snapshot of bounded standard output.
+    #[must_use]
+    pub fn stdout(&self) -> CapturedOutput {
+        self.shared.stdout.snapshot()
+    }
+
+    /// Returns a point-in-time snapshot of bounded standard error.
+    #[must_use]
+    pub fn stderr(&self) -> CapturedOutput {
+        self.shared.stderr.snapshot()
+    }
+}
+
+#[derive(Debug)]
+struct Shared {
+    state: Mutex<ProcessState>,
+    changed: Condvar,
+    stdout: BoundedBuffer,
+    stderr: BoundedBuffer,
+}
+
+#[derive(Debug)]
+struct ProcessState {
+    lifecycle: LifecycleState,
+    report: Option<ExitReport>,
+    wakers: Vec<std::task::Waker>,
+}
+
 #[derive(Debug)]
 struct BoundedBuffer {
     bytes: Mutex<VecDeque<u8>>,
@@ -275,4 +356,83 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn wait<'a, T>(
+    condvar: &Condvar,
+    guard: std::sync::MutexGuard<'a, T>,
+) -> std::sync::MutexGuard<'a, T> {
+    condvar
+        .wait(guard)
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::*;
+    use std::future::Future;
+
+    #[derive(Default)]
+    struct TestWake(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for TestWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn monitor_exposes_pending_state_and_replays_one_immutable_report() {
+        let capacity = NonZeroUsize::new(4).expect("capacity");
+        let shared = Arc::new(Shared {
+            state: Mutex::new(ProcessState {
+                lifecycle: LifecycleState::Running,
+                report: None,
+                wakers: Vec::new(),
+            }),
+            changed: Condvar::new(),
+            stdout: BoundedBuffer::new(capacity),
+            stderr: BoundedBuffer::new(capacity),
+        });
+        let monitor = ExitMonitor {
+            shared: Arc::clone(&shared),
+        };
+        assert_eq!(monitor.try_wait(), None);
+        assert_eq!(monitor.state(), LifecycleState::Running);
+        shared.stdout.push(b"abcdef");
+        assert_eq!(monitor.stdout().bytes, b"cdef");
+        assert!(monitor.stderr().bytes.is_empty());
+        let mut future = std::pin::pin!(monitor.wait());
+        let wake = Arc::new(TestWake::default());
+        let waker = std::task::Waker::from(Arc::clone(&wake));
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(future.as_mut().poll(&mut context).is_pending());
+        assert!(future.as_mut().poll(&mut context).is_pending());
+        assert_eq!(lock(&shared.state).wakers.len(), 1);
+        let report = ExitReport {
+            cause: ExitCause::Code(0),
+            stdout: monitor.stdout(),
+            stderr: monitor.stderr(),
+        };
+        // Simulate the later reaper's publication, not a real process exit.
+        let waiter = monitor.clone();
+        let thread = std::thread::spawn(move || waiter.wait_blocking());
+        {
+            let mut state = lock(&shared.state);
+            state.report = Some(report.clone());
+            state.lifecycle = LifecycleState::Exited;
+        }
+        shared.changed.notify_all();
+        for waker in std::mem::take(&mut lock(&shared.state).wakers) {
+            waker.wake();
+        }
+        assert_eq!(wake.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(thread.join().expect("waiter"), report);
+        assert_eq!(
+            future.as_mut().poll(&mut context),
+            Poll::Ready(report.clone())
+        );
+        assert_eq!(monitor.try_wait(), Some(report.clone()));
+        assert_eq!(monitor.wait_blocking(), report);
+        assert_eq!(monitor.state(), LifecycleState::Exited);
+    }
 }
