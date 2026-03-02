@@ -1,6 +1,8 @@
 //! Temporary stage checks for artifact identifiers.
 
-use faultkeep_agent::artifact_store::{DesiredStateError, ReleaseId, Sha256Digest};
+use faultkeep_agent::artifact_store::{
+    DesiredStateCursor, DesiredStateDocument, DesiredStateError, ReleaseId, Sha256Digest,
+};
 
 #[test]
 fn release_ids_enforce_bounded_lowercase_grammar() {
@@ -51,4 +53,61 @@ fn digests_validate_text_without_claiming_to_verify_bytes() {
         let json = serde_json::to_string(&invalid).expect("string JSON");
         assert!(serde_json::from_str::<Sha256Digest>(&json).is_err());
     }
+}
+
+fn document(plugins: &str, issued: u64, maximum_age: u64) -> Vec<u8> {
+    format!(
+        r#"{{"schema_version":1,"revision":4,"issued_at_unix_seconds":{issued},"maximum_age_seconds":{maximum_age},"plugins":[{plugins}]}}"#
+    )
+    .into_bytes()
+}
+
+fn plugin(id: &str, release: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","release":"{release}","artifact":{{"locator":"https://artifacts.example/{release}"}},"sha256":"{}","signature":null}}"#,
+        "a".repeat(64)
+    )
+}
+
+#[test]
+fn desired_state_validates_freshness_and_nested_references() {
+    let one = plugin("worker-a", "release-a");
+    let parsed = DesiredStateDocument::parse(&document(&one, 100, 20), 120).expect("age boundary");
+    assert!(!parsed.plugins[0].disabled);
+    assert!(matches!(
+        DesiredStateDocument::parse(&document(&one, 121, 20), 120),
+        Err(DesiredStateError::FutureDated)
+    ));
+    assert!(matches!(
+        DesiredStateDocument::parse(&document(&one, 100, 0), 100),
+        Err(DesiredStateError::InvalidFreshnessPolicy)
+    ));
+    let unknown = String::from_utf8(document(&one, 100, 20))
+        .expect("utf8")
+        .replacen('{', r#"{"extra":true,"#, 1);
+    assert!(matches!(
+        DesiredStateDocument::parse(unknown.as_bytes(), 100),
+        Err(DesiredStateError::Json(_))
+    ));
+    let mut invalid = parsed.clone();
+    invalid.plugins[0].artifact.locator.clear();
+    assert!(matches!(
+        invalid.validate(100),
+        Err(DesiredStateError::InvalidArtifactSource)
+    ));
+}
+
+#[test]
+fn cursor_only_advances_for_newer_revisions() {
+    let mut document =
+        DesiredStateDocument::parse(&document("", 100, 20), 100).expect("empty state");
+    let mut cursor = DesiredStateCursor::default();
+    cursor.accept(&document).expect("first revision");
+    assert!(matches!(
+        cursor.accept(&document),
+        Err(DesiredStateError::RevisionNotNewer)
+    ));
+    document.revision = 5;
+    cursor.accept(&document).expect("newer revision");
+    assert_eq!(cursor.last_revision(), Some(5));
 }
