@@ -1,8 +1,10 @@
 //! Temporary stage checks for artifact identifiers.
 
 use faultkeep_agent::artifact_store::{
-    DesiredStateCursor, DesiredStateDocument, DesiredStateError, ReleaseId, Sha256Digest,
+    ActualPlugin, DesiredStateCursor, DesiredStateDocument, DesiredStateError, ReconcileAction,
+    ReleaseId, Sha256Digest, plan_reconciliation,
 };
+use std::collections::BTreeMap;
 
 #[test]
 fn release_ids_enforce_bounded_lowercase_grammar() {
@@ -110,4 +112,56 @@ fn cursor_only_advances_for_newer_revisions() {
     document.revision = 5;
     cursor.accept(&document).expect("newer revision");
     assert_eq!(cursor.last_revision(), Some(5));
+}
+
+fn plugin_with_disabled(id: &str, release: &str, disabled: bool) -> String {
+    plugin(id, release).replacen(
+        r#""signature":null"#,
+        &format!(r#""signature":null,"disabled":{disabled}"#),
+        1,
+    )
+}
+
+fn actual(release: &str, disabled: bool) -> ActualPlugin {
+    ActualPlugin {
+        current: Some(ReleaseId::new(release).expect("release")),
+        previous: None,
+        disabled,
+    }
+}
+
+#[test]
+fn reconciliation_plans_are_sorted_and_idempotent() {
+    let plugins = [
+        plugin("zeta", "release-z"),
+        plugin("alpha", "release-a"),
+        plugin_with_disabled("beta", "release-b", true),
+        plugin("gamma", "release-g"),
+    ]
+    .join(",");
+    let desired = DesiredStateDocument::parse(&document(&plugins, 100, 20), 100).expect("desired");
+    let actual = BTreeMap::from([
+        ("alpha".to_owned(), actual("release-a", false)),
+        ("beta".to_owned(), actual("release-b", true)),
+        ("gamma".to_owned(), actual("release-g", true)),
+        ("old".to_owned(), actual("release-o", false)),
+    ]);
+    let planned = plan_reconciliation(&desired, &actual)
+        .into_iter()
+        .map(|action| (action.plugin, action.action))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        planned,
+        [
+            ("alpha".to_owned(), ReconcileAction::Noop),
+            ("beta".to_owned(), ReconcileAction::Disable),
+            ("gamma".to_owned(), ReconcileAction::Update),
+            ("old".to_owned(), ReconcileAction::Remove),
+            ("zeta".to_owned(), ReconcileAction::Install),
+        ]
+    );
+    assert_eq!(
+        plan_reconciliation(&desired, &actual),
+        plan_reconciliation(&desired, &actual)
+    );
 }

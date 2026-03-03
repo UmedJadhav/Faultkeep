@@ -2,7 +2,11 @@
 
 use crate::manifest::PluginId;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, error::Error, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt,
+};
 
 /// Supported desired-state schema.
 pub const DESIRED_STATE_SCHEMA_VERSION: u32 = 1;
@@ -258,6 +262,85 @@ impl DesiredStateCursor {
     pub const fn last_revision(self) -> Option<u64> {
         self.last_revision
     }
+}
+
+/// Desired-state validation error.
+/// Idempotent action derived from desired and reconstructed actual state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReconcileAction {
+    /// Desired and actual state match.
+    Noop,
+    /// Plugin is absent and must be installed.
+    Install,
+    /// Plugin points at a different desired release.
+    Update,
+    /// Plugin must remain present but stopped.
+    Disable,
+    /// Plugin is no longer desired.
+    Remove,
+    /// Desired release failed and the prior known-good release must return.
+    Rollback,
+}
+
+/// Reconstructed state for one plugin.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActualPlugin {
+    /// Current release, when a valid pointer is present.
+    pub current: Option<ReleaseId>,
+    /// Previous known-good release, when present.
+    pub previous: Option<ReleaseId>,
+    /// Durable disabled marker.
+    pub disabled: bool,
+}
+
+/// One planned idempotent reconciliation action.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlannedAction {
+    /// Plugin identifier.
+    pub plugin: String,
+    /// Required action.
+    pub action: ReconcileAction,
+}
+
+/// Computes deterministic actions without mutating disk.
+#[must_use]
+pub fn plan_reconciliation(
+    desired: &DesiredStateDocument,
+    actual: &BTreeMap<String, ActualPlugin>,
+) -> Vec<PlannedAction> {
+    let desired_by_id = desired
+        .plugins
+        .iter()
+        .map(|plugin| (plugin.id.as_str(), plugin))
+        .collect::<BTreeMap<_, _>>();
+    let mut actions = Vec::with_capacity(desired.plugins.len() + actual.len());
+    for plugin in &desired.plugins {
+        let action = match actual.get(&plugin.id) {
+            None if plugin.disabled => ReconcileAction::Disable,
+            None => ReconcileAction::Install,
+            Some(_) if plugin.disabled => ReconcileAction::Disable,
+            Some(current)
+                if current.current.as_ref() == Some(&plugin.release) && !current.disabled =>
+            {
+                ReconcileAction::Noop
+            }
+            Some(_) => ReconcileAction::Update,
+        };
+        actions.push(PlannedAction {
+            plugin: plugin.id.clone(),
+            action,
+        });
+    }
+    for plugin in actual.keys() {
+        if !desired_by_id.contains_key(plugin.as_str()) {
+            actions.push(PlannedAction {
+                plugin: plugin.clone(),
+                action: ReconcileAction::Remove,
+            });
+        }
+    }
+    actions.sort_by(|left, right| left.plugin.cmp(&right.plugin));
+    actions
 }
 
 /// Desired-state validation error.
