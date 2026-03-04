@@ -1,11 +1,16 @@
-//! Versioned desired state and validated artifact identities.
+//! Versioned desired state and a quota-bounded content-addressed artifact store.
 
 use crate::manifest::PluginId;
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::PathBuf,
 };
 
 /// Supported desired-state schema.
@@ -341,6 +346,207 @@ pub fn plan_reconciliation(
     }
     actions.sort_by(|left, right| left.plugin.cmp(&right.plugin));
     actions
+}
+
+/// Desired-state validation error.
+/// Disk and retention limits for the immutable store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StorePolicy {
+    /// Total bytes permitted in the store.
+    pub maximum_bytes: u64,
+    /// Releases retained per plugin, including current and previous.
+    pub releases_per_plugin: usize,
+}
+
+/// Content-addressed immutable artifact store.
+#[derive(Debug)]
+pub struct ArtifactStore {
+    root: PathBuf,
+    policy: StorePolicy,
+}
+
+impl ArtifactStore {
+    /// Opens or creates a store.
+    ///
+    /// # Errors
+    ///
+    /// Rejects zero limits or an unusable root.
+    pub fn open(root: impl Into<PathBuf>, policy: StorePolicy) -> Result<Self, StoreError> {
+        if policy.maximum_bytes == 0 || policy.releases_per_plugin == 0 {
+            return Err(StoreError::InvalidPolicy);
+        }
+        let root = root.into();
+        fs::create_dir_all(root.join("objects")).map_err(StoreError::Io)?;
+        fs::create_dir_all(root.join("plugins")).map_err(StoreError::Io)?;
+        Ok(Self { root, policy })
+    }
+
+    /// Returns the immutable object path for a digest.
+    #[must_use]
+    pub fn object_path(&self, digest: &Sha256Digest) -> PathBuf {
+        self.root.join("objects").join(digest.as_str())
+    }
+
+    /// Atomically publishes bytes under a verified digest identity.
+    ///
+    /// Existing objects are left untouched, making repeated publication idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Returns a quota or filesystem error.
+    pub fn publish_verified(
+        &self,
+        digest: &Sha256Digest,
+        bytes: &[u8],
+    ) -> Result<bool, StoreError> {
+        let actual = format!("{:x}", Sha256::digest(bytes));
+        if actual != digest.as_str() {
+            return Err(StoreError::DigestMismatch);
+        }
+        let _quota_guard = self.lock_quota_admission()?;
+        self.remove_interrupted_publications()?;
+        let destination = self.object_path(digest);
+        if destination.exists() {
+            let metadata = fs::symlink_metadata(&destination).map_err(StoreError::Io)?;
+            if !metadata.file_type().is_file() {
+                return Err(StoreError::UnsafeEntry);
+            }
+            return Ok(false);
+        }
+        let byte_count = u64::try_from(bytes.len()).map_err(|_| StoreError::QuotaExceeded)?;
+        if self.used_bytes()?.saturating_add(byte_count) > self.policy.maximum_bytes {
+            return Err(StoreError::QuotaExceeded);
+        }
+        let temporary = self
+            .root
+            .join("objects")
+            .join(format!(".{}.pending", digest.as_str()));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .map_err(StoreError::Io)?;
+        file.write_all(bytes).map_err(StoreError::Io)?;
+        file.sync_all().map_err(StoreError::Io)?;
+        match fs::rename(&temporary, &destination) {
+            Ok(()) => {
+                sync_directory(self.root.join("objects"))?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                fs::remove_file(temporary).map_err(StoreError::Io)?;
+                Ok(false)
+            }
+            Err(error) => Err(StoreError::Io(error)),
+        }
+    }
+
+    fn lock_quota_admission(&self) -> Result<File, StoreError> {
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join(".quota.lock"))
+            .map_err(StoreError::Io)?;
+        if !lock.metadata().map_err(StoreError::Io)?.is_file() {
+            return Err(StoreError::UnsafeEntry);
+        }
+        flock(&lock, FlockOperation::LockExclusive)
+            .map_err(|error| StoreError::Io(error.into()))?;
+        Ok(lock)
+    }
+
+    fn remove_interrupted_publications(&self) -> Result<(), StoreError> {
+        let objects = self.root.join("objects");
+        let mut removed = false;
+        for entry in fs::read_dir(&objects).map_err(StoreError::Io)? {
+            let entry = entry.map_err(StoreError::Io)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| StoreError::UnsafeEntry)?;
+            let Some(digest) = name
+                .strip_prefix('.')
+                .and_then(|value| value.strip_suffix(".pending"))
+            else {
+                continue;
+            };
+            Sha256Digest::new(digest).map_err(|_| StoreError::UnsafeEntry)?;
+            let metadata = fs::symlink_metadata(entry.path()).map_err(StoreError::Io)?;
+            if !metadata.file_type().is_file() {
+                return Err(StoreError::UnsafeEntry);
+            }
+            fs::remove_file(entry.path()).map_err(StoreError::Io)?;
+            removed = true;
+        }
+        if removed {
+            sync_directory(objects)?;
+        }
+        Ok(())
+    }
+
+    fn used_bytes(&self) -> Result<u64, StoreError> {
+        fs::read_dir(self.root.join("objects"))
+            .map_err(StoreError::Io)?
+            .try_fold(0_u64, |total, entry| {
+                let entry = entry.map_err(StoreError::Io)?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| StoreError::UnsafeEntry)?;
+                Sha256Digest::new(&name).map_err(|_| StoreError::UnsafeEntry)?;
+                let metadata = fs::symlink_metadata(entry.path()).map_err(StoreError::Io)?;
+                if !metadata.file_type().is_file() {
+                    return Err(StoreError::UnsafeEntry);
+                }
+                total
+                    .checked_add(metadata.len())
+                    .ok_or(StoreError::QuotaExceeded)
+            })
+    }
+}
+
+fn sync_directory(path: PathBuf) -> Result<(), StoreError> {
+    File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(StoreError::Io)
+}
+
+/// Artifact store error.
+#[derive(Debug)]
+pub enum StoreError {
+    /// Filesystem operation failed.
+    Io(io::Error),
+    /// Store limits are zero.
+    InvalidPolicy,
+    /// Publishing would exceed disk quota.
+    QuotaExceeded,
+    /// Artifact bytes do not match the requested content address.
+    DigestMismatch,
+    /// On-disk entry violates the store grammar.
+    UnsafeEntry,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Io(_) => "artifact store filesystem operation failed",
+            Self::InvalidPolicy => "artifact store policy is invalid",
+            Self::QuotaExceeded => "artifact store quota is exceeded",
+            Self::DigestMismatch => "artifact bytes do not match their content address",
+            Self::UnsafeEntry => "artifact store contains an unsafe entry",
+        })
+    }
+}
+
+impl Error for StoreError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(source) => Some(source),
+            _ => None,
+        }
+    }
 }
 
 /// Desired-state validation error.

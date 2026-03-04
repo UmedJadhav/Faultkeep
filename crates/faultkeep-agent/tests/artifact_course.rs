@@ -1,10 +1,20 @@
 //! Temporary stage checks for artifact identifiers.
 
 use faultkeep_agent::artifact_store::{
-    ActualPlugin, DesiredStateCursor, DesiredStateDocument, DesiredStateError, ReconcileAction,
-    ReleaseId, Sha256Digest, plan_reconciliation,
+    ActualPlugin, ArtifactStore, DesiredStateCursor, DesiredStateDocument, DesiredStateError,
+    ReconcileAction, ReleaseId, Sha256Digest, StoreError, StorePolicy, plan_reconciliation,
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::PathBuf,
+    process,
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+};
 
 #[test]
 fn release_ids_enforce_bounded_lowercase_grammar() {
@@ -164,4 +174,144 @@ fn reconciliation_plans_are_sorted_and_idempotent() {
         plan_reconciliation(&desired, &actual),
         plan_reconciliation(&desired, &actual)
     );
+}
+
+static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
+
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new(name: &str) -> Self {
+        let sequence = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "faultkeep-artifact-stage-{name}-{}-{sequence}",
+            process::id()
+        ));
+        fs::create_dir(&path).expect("unique test root");
+        Self(path)
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            panic!("failed to remove test root: {error}");
+        }
+    }
+}
+
+const HELLO: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+fn store(root: &TestRoot, maximum_bytes: u64) -> ArtifactStore {
+    ArtifactStore::open(
+        &root.0,
+        StorePolicy {
+            maximum_bytes,
+            releases_per_plugin: 2,
+        },
+    )
+    .expect("store")
+}
+
+#[test]
+fn store_publishes_verified_bytes_once_within_quota() {
+    let root = TestRoot::new("publish");
+    assert!(matches!(
+        ArtifactStore::open(
+            &root.0,
+            StorePolicy {
+                maximum_bytes: 0,
+                releases_per_plugin: 1
+            }
+        ),
+        Err(StoreError::InvalidPolicy)
+    ));
+    let store = store(&root, 5);
+    let digest = Sha256Digest::new(HELLO).expect("digest");
+    assert!(matches!(
+        store.publish_verified(&digest, b"world"),
+        Err(StoreError::DigestMismatch)
+    ));
+    assert!(
+        store
+            .publish_verified(&digest, b"hello")
+            .expect("first publication")
+    );
+    assert!(
+        !store
+            .publish_verified(&digest, b"hello")
+            .expect("idempotent publication")
+    );
+    assert_eq!(
+        fs::read(store.object_path(&digest)).expect("object"),
+        b"hello"
+    );
+    let second =
+        Sha256Digest::new("2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881")
+            .expect("digest");
+    assert!(matches!(
+        store.publish_verified(&second, b"x"),
+        Err(StoreError::QuotaExceeded)
+    ));
+}
+
+#[test]
+fn concurrent_publishers_share_one_quota_admission_lock() {
+    let root = TestRoot::new("concurrent");
+    let barrier = Arc::new(Barrier::new(2));
+    let publications = [
+        (
+            "61be55a8e2f6b4e172338bddf184d6dbee29c98853e0a0485ecee7f27b9af0b4",
+            b"aaaa".as_slice(),
+        ),
+        (
+            "81cc5b17018674b401b42f35ba07bb79e211239c23bffe658da1577e3e646877",
+            b"bbbb".as_slice(),
+        ),
+    ];
+    let results = thread::scope(|scope| {
+        publications
+            .iter()
+            .map(|(digest, bytes)| {
+                let barrier = Arc::clone(&barrier);
+                let root = &root;
+                scope.spawn(move || {
+                    let store = store(root, 4);
+                    let digest = Sha256Digest::new(digest).expect("digest");
+                    barrier.wait();
+                    store.publish_verified(&digest, bytes)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| handle.join().expect("publisher"))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Ok(true)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Err(StoreError::QuotaExceeded)))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn interrupted_pending_object_is_reclaimed() {
+    let root = TestRoot::new("pending");
+    let store = store(&root, 5);
+    let digest = Sha256Digest::new(HELLO).expect("digest");
+    let pending = root.0.join("objects").join(format!(".{HELLO}.pending"));
+    fs::write(&pending, b"partial").expect("pending");
+    assert!(store.publish_verified(&digest, b"hello").expect("publish"));
+    assert!(!pending.exists());
 }
