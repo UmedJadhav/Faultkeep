@@ -10,7 +10,8 @@ use std::{
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// Supported desired-state schema.
@@ -269,7 +270,6 @@ impl DesiredStateCursor {
     }
 }
 
-/// Desired-state validation error.
 /// Idempotent action derived from desired and reconstructed actual state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReconcileAction {
@@ -348,7 +348,6 @@ pub fn plan_reconciliation(
     actions
 }
 
-/// Desired-state validation error.
 /// Disk and retention limits for the immutable store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StorePolicy {
@@ -486,6 +485,90 @@ impl ArtifactStore {
         Ok(())
     }
 
+    /// Reconstructs actual plugin pointers and markers entirely from disk.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed plugin entries or pointer values.
+    pub fn reconstruct(&self) -> Result<BTreeMap<String, ActualPlugin>, StoreError> {
+        let mut result = BTreeMap::new();
+        for entry in fs::read_dir(self.root.join("plugins")).map_err(StoreError::Io)? {
+            let entry = entry.map_err(StoreError::Io)?;
+            let metadata = fs::symlink_metadata(entry.path()).map_err(StoreError::Io)?;
+            if !metadata.file_type().is_dir() {
+                return Err(StoreError::UnsafeEntry);
+            }
+            let id = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| StoreError::UnsafeEntry)?;
+            PluginId::new(&id).map_err(|_| StoreError::UnsafeEntry)?;
+            let current = read_release(entry.path().join("current"))?;
+            let previous = read_release(entry.path().join("previous"))?;
+            let disabled = regular_file_exists(entry.path().join(".disabled"))?;
+            result.insert(
+                id,
+                ActualPlugin {
+                    current,
+                    previous,
+                    disabled,
+                },
+            );
+        }
+        Ok(result)
+    }
+
+    /// Removes unreferenced objects while retaining the configured newest count per plugin.
+    ///
+    /// `history` must be newest-first and current/previous objects are always retained.
+    ///
+    /// # Errors
+    ///
+    /// Returns a filesystem error or rejects unsafe entries.
+    pub fn enforce_retention(
+        &self,
+        history: &BTreeMap<String, Vec<Sha256Digest>>,
+    ) -> Result<Vec<Sha256Digest>, StoreError> {
+        let _quota_guard = self.lock_quota_admission()?;
+        self.remove_interrupted_publications()?;
+        let actual = self.reconstruct()?;
+        let mut retained = BTreeSet::new();
+        for state in actual.values() {
+            retained.extend(state.current.iter().filter_map(release_as_digest));
+            retained.extend(state.previous.iter().filter_map(release_as_digest));
+        }
+        for releases in history.values() {
+            retained.extend(
+                releases
+                    .iter()
+                    .take(self.policy.releases_per_plugin)
+                    .cloned(),
+            );
+        }
+
+        let mut removed = Vec::new();
+        for entry in fs::read_dir(self.root.join("objects")).map_err(StoreError::Io)? {
+            let entry = entry.map_err(StoreError::Io)?;
+            let digest = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| StoreError::UnsafeEntry)
+                .and_then(|value| Sha256Digest::new(&value).map_err(|_| StoreError::UnsafeEntry))?;
+            let metadata = fs::symlink_metadata(entry.path()).map_err(StoreError::Io)?;
+            if !metadata.file_type().is_file() {
+                return Err(StoreError::UnsafeEntry);
+            }
+            if !retained.contains(&digest) {
+                fs::remove_file(entry.path()).map_err(StoreError::Io)?;
+                removed.push(digest);
+            }
+        }
+        if !removed.is_empty() {
+            sync_directory(self.root.join("objects"))?;
+        }
+        Ok(removed)
+    }
+
     fn used_bytes(&self) -> Result<u64, StoreError> {
         fs::read_dir(self.root.join("objects"))
             .map_err(StoreError::Io)?
@@ -507,46 +590,98 @@ impl ArtifactStore {
     }
 }
 
+fn release_as_digest(release: &ReleaseId) -> Option<Sha256Digest> {
+    Sha256Digest::new(release.as_str()).ok()
+}
+
+fn read_release(path: PathBuf) -> Result<Option<ReleaseId>, StoreError> {
+    match fs::read_to_string(path) {
+        Ok(value) => ReleaseId::new(value.trim())
+            .map(Some)
+            .map_err(|_| StoreError::UnsafeEntry),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(StoreError::Io(error)),
+    }
+}
+
+fn regular_file_exists(path: PathBuf) -> Result<bool, StoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => Err(StoreError::UnsafeEntry),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(StoreError::Io(error)),
+    }
+}
+
 fn sync_directory(path: PathBuf) -> Result<(), StoreError> {
     File::open(path)
         .and_then(|directory| directory.sync_all())
         .map_err(StoreError::Io)
 }
 
-/// Artifact store error.
+#[derive(Debug, Deserialize, Serialize)]
+struct LockRecord {
+    owner_pid: u32,
+    acquired_unix_seconds: u64,
+}
+
+/// Exclusive synchronization guard removed on drop.
 #[derive(Debug)]
-pub enum StoreError {
-    /// Filesystem operation failed.
-    Io(io::Error),
-    /// Store limits are zero.
-    InvalidPolicy,
-    /// Publishing would exceed disk quota.
-    QuotaExceeded,
-    /// Artifact bytes do not match the requested content address.
-    DigestMismatch,
-    /// On-disk entry violates the store grammar.
-    UnsafeEntry,
+pub struct SyncLock {
+    path: PathBuf,
 }
 
-impl fmt::Display for StoreError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Io(_) => "artifact store filesystem operation failed",
-            Self::InvalidPolicy => "artifact store policy is invalid",
-            Self::QuotaExceeded => "artifact store quota is exceeded",
-            Self::DigestMismatch => "artifact bytes do not match their content address",
-            Self::UnsafeEntry => "artifact store contains an unsafe entry",
-        })
-    }
-}
-
-impl Error for StoreError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Io(source) => Some(source),
-            _ => None,
+impl SyncLock {
+    /// Acquires a filesystem lock, replacing it only when age and liveness prove it stale.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::LockHeld`] for a live or insufficiently old owner.
+    pub fn acquire(
+        path: impl Into<PathBuf>,
+        now_unix_seconds: u64,
+        stale_after: Duration,
+        owner_is_alive: impl Fn(u32) -> bool,
+    ) -> Result<Self, StoreError> {
+        if stale_after.is_zero() {
+            return Err(StoreError::InvalidPolicy);
+        }
+        let path = path.into();
+        let record = LockRecord {
+            owner_pid: std::process::id(),
+            acquired_unix_seconds: now_unix_seconds,
+        };
+        let bytes = serde_json::to_vec(&record).map_err(StoreError::Json)?;
+        match write_lock(&path, &bytes) {
+            Ok(()) => Ok(Self { path }),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let existing: LockRecord =
+                    serde_json::from_slice(&fs::read(&path).map_err(StoreError::Io)?)
+                        .map_err(StoreError::Json)?;
+                let age = now_unix_seconds.saturating_sub(existing.acquired_unix_seconds);
+                if age <= stale_after.as_secs() || owner_is_alive(existing.owner_pid) {
+                    return Err(StoreError::LockHeld);
+                }
+                let stale = path.with_extension(format!("stale-{}", existing.owner_pid));
+                fs::rename(&path, stale).map_err(StoreError::Io)?;
+                write_lock(&path, &bytes).map_err(StoreError::Io)?;
+                Ok(Self { path })
+            }
+            Err(error) => Err(StoreError::Io(error)),
         }
     }
+}
+
+impl Drop for SyncLock {
+    fn drop(&mut self) {
+        let _remove_result = fs::remove_file(&self.path);
+    }
+}
+
+fn write_lock(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// Desired-state validation error.
@@ -606,6 +741,49 @@ impl fmt::Display for DesiredStateError {
 impl Error for DesiredStateError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Json(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Artifact store error.
+#[derive(Debug)]
+pub enum StoreError {
+    /// Filesystem operation failed.
+    Io(io::Error),
+    /// Lock metadata could not be decoded.
+    Json(serde_json::Error),
+    /// Store limits are zero.
+    InvalidPolicy,
+    /// Publishing would exceed disk quota.
+    QuotaExceeded,
+    /// Artifact bytes do not match the requested content address.
+    DigestMismatch,
+    /// Another live synchronization owner holds the lock.
+    LockHeld,
+    /// On-disk entry violates the store grammar.
+    UnsafeEntry,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Io(_) => "artifact store filesystem operation failed",
+            Self::Json(_) => "artifact store metadata is corrupt",
+            Self::InvalidPolicy => "artifact store policy is invalid",
+            Self::QuotaExceeded => "artifact store quota is exceeded",
+            Self::DigestMismatch => "artifact bytes do not match their content address",
+            Self::LockHeld => "artifact synchronization lock is held",
+            Self::UnsafeEntry => "artifact store contains an unsafe entry",
+        })
+    }
+}
+
+impl Error for StoreError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(source) => Some(source),
             Self::Json(source) => Some(source),
             _ => None,
         }
