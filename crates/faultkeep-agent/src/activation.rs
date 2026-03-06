@@ -1,0 +1,258 @@
+//! Crash-recoverable release activation with readiness commit and verified rollback.
+
+use crate::{admission::Generation, artifact_store::ReleaseId};
+use serde::{Deserialize, Serialize};
+use std::{error::Error, fmt, io};
+
+/// Durable activation step completed before a crash can be injected.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum ActivationStep {
+    /// Artifact bytes were fetched into private staging.
+    Fetched,
+    /// Digest and signature policy passed.
+    Verified,
+    /// Archive was unpacked privately.
+    Unpacked,
+    /// Manifest and executable passed validation.
+    Validated,
+    /// Staging file and directory metadata became durable.
+    Synced,
+    /// Immutable release became visible.
+    Published,
+    /// Previous known-good release was recorded durably.
+    PreviousRecorded,
+    /// Agent received the generation-fenced activation intent.
+    GenerationRequested,
+    /// Target generation passed authenticated readiness.
+    ReadinessObserved,
+    /// Current metadata committed the target release.
+    Committed,
+    /// Prior release entered retention rather than immediate deletion.
+    RetirementScheduled,
+    /// Target readiness failed and rollback was requested.
+    RollbackRequested,
+    /// Previous release passed readiness after rollback.
+    RollbackReady,
+}
+
+/// Persisted transaction state used for deterministic recovery.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivationRecord {
+    /// Schema version for forward-compatible recovery.
+    pub schema_version: u32,
+    /// Plugin identifier.
+    pub plugin: String,
+    /// Target immutable release.
+    pub target: ReleaseId,
+    /// Previous known-good release, retained throughout the transaction.
+    pub previous: Option<ReleaseId>,
+    /// Generation expected for the target activation.
+    pub next_generation: GenerationValue,
+    /// Last durably completed step.
+    pub step: ActivationStep,
+}
+
+/// Serializable non-zero generation.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct GenerationValue(u64);
+
+impl GenerationValue {
+    /// Creates a serializable generation from the shared validated type.
+    #[must_use]
+    pub const fn from_generation(generation: Generation) -> Self {
+        Self(generation.get())
+    }
+
+    /// Returns the shared generation type.
+    #[must_use]
+    pub fn generation(self) -> Generation {
+        Generation::new(self.0).expect("validated generation remains non-zero")
+    }
+}
+
+impl TryFrom<u64> for GenerationValue {
+    type Error = String;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Generation::new(value)
+            .map(Self::from_generation)
+            .ok_or_else(|| "activation generation must be non-zero".to_owned())
+    }
+}
+
+impl From<GenerationValue> for u64 {
+    fn from(value: GenerationValue) -> Self {
+        value.0
+    }
+}
+
+/// Idempotent operations supplied by download, archive, and agent integrations.
+pub trait ActivationBackend {
+    /// Fetches target bytes to private staging.
+    fn fetch(&mut self, plugin: &str, target: &ReleaseId) -> Result<(), ActivationError>;
+    /// Verifies digest and signature policy.
+    fn verify(&mut self, plugin: &str, target: &ReleaseId) -> Result<(), ActivationError>;
+    /// Unpacks the archive privately.
+    fn unpack(&mut self, plugin: &str, target: &ReleaseId) -> Result<(), ActivationError>;
+    /// Validates manifest and executable.
+    fn validate(&mut self, plugin: &str, target: &ReleaseId) -> Result<(), ActivationError>;
+    /// Makes staging content durable.
+    fn sync_staging(&mut self, plugin: &str, target: &ReleaseId) -> Result<(), ActivationError>;
+    /// Atomically publishes immutable release content.
+    fn publish(&mut self, plugin: &str, target: &ReleaseId) -> Result<(), ActivationError>;
+    /// Reads the current committed release.
+    fn current(&mut self, plugin: &str) -> Result<Option<ReleaseId>, ActivationError>;
+    /// Durably records the previous known-good release.
+    fn record_previous(
+        &mut self,
+        plugin: &str,
+        previous: Option<&ReleaseId>,
+    ) -> Result<(), ActivationError>;
+    /// Requests activation of an exact release and generation.
+    fn request_generation(
+        &mut self,
+        plugin: &str,
+        release: &ReleaseId,
+        generation: Generation,
+    ) -> Result<(), ActivationError>;
+    /// Returns whether an exact release and generation is authenticated and ready.
+    fn is_ready(
+        &mut self,
+        plugin: &str,
+        release: &ReleaseId,
+        generation: Generation,
+    ) -> Result<bool, ActivationError>;
+    /// Atomically commits current release metadata.
+    fn commit_current(&mut self, plugin: &str, release: &ReleaseId) -> Result<(), ActivationError>;
+    /// Schedules old content for retention-aware retirement.
+    fn schedule_retirement(
+        &mut self,
+        plugin: &str,
+        release: &ReleaseId,
+    ) -> Result<(), ActivationError>;
+}
+
+/// Observer used for exhaustive crash injection after durable steps.
+pub trait ActivationObserver {
+    /// Observes a durably completed step.
+    fn completed(&mut self, record: &ActivationRecord) -> Result<(), ActivationError>;
+}
+
+/// Observer that never interrupts a transaction.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopActivationObserver;
+
+impl ActivationObserver for NoopActivationObserver {
+    fn completed(&mut self, _record: &ActivationRecord) -> Result<(), ActivationError> {
+        Ok(())
+    }
+}
+
+/// Final transaction outcome.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ActivationOutcome {
+    /// Target release became ready and committed.
+    Committed {
+        /// Newly committed release.
+        release: ReleaseId,
+    },
+    /// Target failed readiness and the previous release became ready again.
+    RolledBack {
+        /// Restored last-known-good release.
+        release: ReleaseId,
+    },
+    /// Initial installation failed readiness and no release was committed.
+    InitialReadinessFailed,
+}
+
+/// Recovery action associated with every persisted state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryAction {
+    /// Resume staging or publication from the next idempotent operation.
+    ResumePreparation,
+    /// Reissue the generation-fenced activation request.
+    ResumeActivation,
+    /// Recheck target readiness before committing.
+    RecheckTargetReadiness,
+    /// Finish retention scheduling.
+    FinishCommit,
+    /// Reissue rollback and require previous readiness.
+    ResumeRollback,
+    /// Finish a proven rollback.
+    FinishRollback,
+}
+
+impl ActivationRecord {
+    /// Returns the normative recovery action for the persisted state.
+    #[must_use]
+    pub const fn recovery_action(&self) -> RecoveryAction {
+        match self.step {
+            ActivationStep::Fetched
+            | ActivationStep::Verified
+            | ActivationStep::Unpacked
+            | ActivationStep::Validated
+            | ActivationStep::Synced
+            | ActivationStep::Published => RecoveryAction::ResumePreparation,
+            ActivationStep::PreviousRecorded | ActivationStep::GenerationRequested => {
+                RecoveryAction::ResumeActivation
+            }
+            ActivationStep::ReadinessObserved => RecoveryAction::RecheckTargetReadiness,
+            ActivationStep::Committed | ActivationStep::RetirementScheduled => {
+                RecoveryAction::FinishCommit
+            }
+            ActivationStep::RollbackRequested => RecoveryAction::ResumeRollback,
+            ActivationStep::RollbackReady => RecoveryAction::FinishRollback,
+        }
+    }
+}
+
+/// Activation transaction failure.
+#[derive(Debug)]
+pub enum ActivationError {
+    /// Plugin identifier is unsafe for a journal path.
+    InvalidPlugin,
+    /// A different target already owns the plugin transaction.
+    TransactionConflict,
+    /// Persisted state violates the supported schema or invariants.
+    CorruptJournal,
+    /// No later non-zero generation can be represented.
+    GenerationExhausted,
+    /// Target readiness failed and previous release did not become ready.
+    RollbackNotReady,
+    /// Artifact or agent integration failed.
+    Backend(String),
+    /// Journal serialization failed.
+    Json(serde_json::Error),
+    /// Journal filesystem operation failed.
+    Io(io::Error),
+    /// Test or audit observer simulated a crash after a durable step.
+    Interrupted(ActivationStep),
+}
+
+impl fmt::Display for ActivationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidPlugin => "activation plugin identifier is invalid",
+            Self::TransactionConflict => "another activation target is already in progress",
+            Self::CorruptJournal => "activation journal is corrupt",
+            Self::GenerationExhausted => "activation generation is exhausted",
+            Self::RollbackNotReady => "previous release did not become ready during rollback",
+            Self::Backend(_) => "activation backend operation failed",
+            Self::Json(_) => "activation journal serialization failed",
+            Self::Io(_) => "activation journal filesystem operation failed",
+            Self::Interrupted(_) => "activation was interrupted after a durable step",
+        })
+    }
+}
+
+impl Error for ActivationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Json(source) => Some(source),
+            Self::Io(source) => Some(source),
+            _ => None,
+        }
+    }
+}
