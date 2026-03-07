@@ -10,4 +10,5 @@ pub mod layout;
 pub mod manifest;
 pub mod process;
 pub mod protocol;
+pub mod resources;
 pub mod routing;
