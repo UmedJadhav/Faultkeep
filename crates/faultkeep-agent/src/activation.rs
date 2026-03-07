@@ -2,7 +2,13 @@
 
 use crate::{admission::Generation, artifact_store::ReleaseId};
 use serde::{Deserialize, Serialize};
-use std::{error::Error, fmt, io};
+use std::{
+    error::Error,
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 /// Durable activation step completed before a crash can be injected.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -205,6 +211,298 @@ impl ActivationRecord {
             ActivationStep::RollbackRequested => RecoveryAction::ResumeRollback,
             ActivationStep::RollbackReady => RecoveryAction::FinishRollback,
         }
+    }
+}
+
+/// Transaction owner backed by one durable journal per plugin.
+#[derive(Debug)]
+pub struct ActivationEngine<B, O = NoopActivationObserver> {
+    journal_root: PathBuf,
+    backend: B,
+    observer: O,
+}
+
+impl<B> ActivationEngine<B, NoopActivationObserver>
+where
+    B: ActivationBackend,
+{
+    /// Creates an activation engine without fault injection.
+    #[must_use]
+    pub fn new(journal_root: impl Into<PathBuf>, backend: B) -> Self {
+        Self {
+            journal_root: journal_root.into(),
+            backend,
+            observer: NoopActivationObserver,
+        }
+    }
+}
+
+impl<B, O> ActivationEngine<B, O>
+where
+    B: ActivationBackend,
+    O: ActivationObserver,
+{
+    /// Creates an activation engine with a durable-step observer.
+    #[must_use]
+    pub fn with_observer(journal_root: impl Into<PathBuf>, backend: B, observer: O) -> Self {
+        Self {
+            journal_root: journal_root.into(),
+            backend,
+            observer,
+        }
+    }
+
+    /// Starts or resumes activation of an immutable release.
+    ///
+    /// # Errors
+    ///
+    /// Returns an integration, readiness, journal, or crash-injection error.
+    pub fn activate(
+        &mut self,
+        plugin: &str,
+        target: ReleaseId,
+        next_generation: Generation,
+    ) -> Result<ActivationOutcome, ActivationError> {
+        fs::create_dir_all(&self.journal_root).map_err(ActivationError::Io)?;
+        let path = self.journal_path(plugin)?;
+        let record = match read_record(&path)? {
+            Some(record)
+                if record.target == target
+                    && record.next_generation.generation() == next_generation =>
+            {
+                record
+            }
+            Some(_) => return Err(ActivationError::TransactionConflict),
+            None => {
+                let previous = self.backend.current(plugin)?;
+                self.backend.fetch(plugin, &target)?;
+                let record = ActivationRecord {
+                    schema_version: 1,
+                    plugin: plugin.to_owned(),
+                    target,
+                    previous,
+                    next_generation: GenerationValue::from_generation(next_generation),
+                    step: ActivationStep::Fetched,
+                };
+                self.persist(&path, record)?
+            }
+        };
+        self.resume(path, record)
+    }
+
+    /// Recovers an incomplete transaction from durable state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a corrupt-journal, integration, readiness, or filesystem error.
+    pub fn recover(&mut self, plugin: &str) -> Result<Option<ActivationOutcome>, ActivationError> {
+        let path = self.journal_path(plugin)?;
+        read_record(&path)?
+            .map(|record| self.resume(path, record))
+            .transpose()
+    }
+
+    /// Returns the owned backend.
+    #[must_use]
+    pub fn into_backend(self) -> B {
+        self.backend
+    }
+
+    fn resume(
+        &mut self,
+        path: PathBuf,
+        mut record: ActivationRecord,
+    ) -> Result<ActivationOutcome, ActivationError> {
+        let generation = record.next_generation.generation();
+        if record.step < ActivationStep::Verified {
+            self.backend.verify(&record.plugin, &record.target)?;
+            record = self.advance(&path, record, ActivationStep::Verified)?;
+        }
+        if record.step < ActivationStep::Unpacked {
+            self.backend.unpack(&record.plugin, &record.target)?;
+            record = self.advance(&path, record, ActivationStep::Unpacked)?;
+        }
+        if record.step < ActivationStep::Validated {
+            self.backend.validate(&record.plugin, &record.target)?;
+            record = self.advance(&path, record, ActivationStep::Validated)?;
+        }
+        if record.step < ActivationStep::Synced {
+            self.backend.sync_staging(&record.plugin, &record.target)?;
+            record = self.advance(&path, record, ActivationStep::Synced)?;
+        }
+        if record.step < ActivationStep::Published {
+            self.backend.publish(&record.plugin, &record.target)?;
+            record = self.advance(&path, record, ActivationStep::Published)?;
+        }
+        if record.step < ActivationStep::PreviousRecorded {
+            self.backend
+                .record_previous(&record.plugin, record.previous.as_ref())?;
+            record = self.advance(&path, record, ActivationStep::PreviousRecorded)?;
+        }
+        if record.step == ActivationStep::RollbackRequested
+            || record.step == ActivationStep::RollbackReady
+        {
+            return self.resume_rollback(path, record);
+        }
+        if record.step < ActivationStep::GenerationRequested {
+            self.backend
+                .request_generation(&record.plugin, &record.target, generation)?;
+            record = self.advance(&path, record, ActivationStep::GenerationRequested)?;
+        }
+        if record.step == ActivationStep::GenerationRequested {
+            if !self
+                .backend
+                .is_ready(&record.plugin, &record.target, generation)?
+            {
+                return self.begin_rollback(path, record);
+            }
+            record = self.advance(&path, record, ActivationStep::ReadinessObserved)?;
+        }
+        if record.step == ActivationStep::ReadinessObserved {
+            self.backend
+                .commit_current(&record.plugin, &record.target)?;
+            record = self.advance(&path, record, ActivationStep::Committed)?;
+        }
+        if record.step == ActivationStep::Committed {
+            if let Some(previous) = &record.previous {
+                self.backend.schedule_retirement(&record.plugin, previous)?;
+            }
+            record = self.advance(&path, record, ActivationStep::RetirementScheduled)?;
+        }
+        let outcome = ActivationOutcome::Committed {
+            release: record.target,
+        };
+        remove_journal(&path)?;
+        Ok(outcome)
+    }
+
+    fn begin_rollback(
+        &mut self,
+        path: PathBuf,
+        record: ActivationRecord,
+    ) -> Result<ActivationOutcome, ActivationError> {
+        let Some(previous) = record.previous.clone() else {
+            remove_journal(&path)?;
+            return Ok(ActivationOutcome::InitialReadinessFailed);
+        };
+        let rollback_generation = next_generation(record.next_generation.generation())?;
+        self.backend
+            .request_generation(&record.plugin, &previous, rollback_generation)?;
+        let record = self.advance(&path, record, ActivationStep::RollbackRequested)?;
+        self.resume_rollback(path, record)
+    }
+
+    fn resume_rollback(
+        &mut self,
+        path: PathBuf,
+        mut record: ActivationRecord,
+    ) -> Result<ActivationOutcome, ActivationError> {
+        let previous = record
+            .previous
+            .clone()
+            .ok_or(ActivationError::CorruptJournal)?;
+        let rollback_generation = next_generation(record.next_generation.generation())?;
+        if record.step == ActivationStep::RollbackRequested {
+            self.backend
+                .request_generation(&record.plugin, &previous, rollback_generation)?;
+            if !self
+                .backend
+                .is_ready(&record.plugin, &previous, rollback_generation)?
+            {
+                return Err(ActivationError::RollbackNotReady);
+            }
+            record = self.advance(&path, record, ActivationStep::RollbackReady)?;
+        }
+        self.backend.commit_current(&record.plugin, &previous)?;
+        remove_journal(&path)?;
+        Ok(ActivationOutcome::RolledBack { release: previous })
+    }
+
+    fn advance(
+        &mut self,
+        path: &Path,
+        mut record: ActivationRecord,
+        step: ActivationStep,
+    ) -> Result<ActivationRecord, ActivationError> {
+        record.step = step;
+        self.persist(path, record)
+    }
+
+    fn persist(
+        &mut self,
+        path: &Path,
+        record: ActivationRecord,
+    ) -> Result<ActivationRecord, ActivationError> {
+        write_record(path, &record)?;
+        self.observer.completed(&record)?;
+        Ok(record)
+    }
+
+    fn journal_path(&self, plugin: &str) -> Result<PathBuf, ActivationError> {
+        if plugin.is_empty()
+            || plugin.len() > 63
+            || !plugin
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(ActivationError::InvalidPlugin);
+        }
+        Ok(self.journal_root.join(format!("{plugin}.activation")))
+    }
+}
+
+fn next_generation(generation: Generation) -> Result<Generation, ActivationError> {
+    generation
+        .get()
+        .checked_add(1)
+        .and_then(Generation::new)
+        .ok_or(ActivationError::GenerationExhausted)
+}
+
+fn write_record(path: &Path, record: &ActivationRecord) -> Result<(), ActivationError> {
+    let bytes = serde_json::to_vec(record).map_err(ActivationError::Json)?;
+    let parent = path.parent().ok_or(ActivationError::CorruptJournal)?;
+    fs::create_dir_all(parent).map_err(ActivationError::Io)?;
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(ActivationError::Io)?;
+    file.write_all(&bytes).map_err(ActivationError::Io)?;
+    file.sync_all().map_err(ActivationError::Io)?;
+    fs::rename(&temporary, path).map_err(ActivationError::Io)?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(ActivationError::Io)
+}
+
+fn read_record(path: &Path) -> Result<Option<ActivationRecord>, ActivationError> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let record: ActivationRecord =
+                serde_json::from_slice(&bytes).map_err(ActivationError::Json)?;
+            if record.schema_version != 1 || record.plugin.is_empty() {
+                return Err(ActivationError::CorruptJournal);
+            }
+            Ok(Some(record))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ActivationError::Io(error)),
+    }
+}
+
+fn remove_journal(path: &Path) -> Result<(), ActivationError> {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            let parent = path.parent().ok_or(ActivationError::CorruptJournal)?;
+            File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(ActivationError::Io)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ActivationError::Io(error)),
     }
 }
 
