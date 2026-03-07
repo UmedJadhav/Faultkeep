@@ -1,13 +1,14 @@
-//! Streamed artifact verification and private staging policy.
+//! Streamed artifact verification and hostile-archive staging policy.
 
 use crate::artifact_store::Sha256Digest;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     error::Error,
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -353,6 +354,267 @@ fn set_private_file(_path: &Path) -> Result<(), DownloadError> {
     Ok(())
 }
 
+/// Archive member kind reported by an archive reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArchiveMemberKind {
+    /// Regular file.
+    File,
+    /// Directory.
+    Directory,
+    /// Symbolic link.
+    Symlink,
+    /// Hard link.
+    Hardlink,
+    /// Device node.
+    Device,
+    /// Named pipe.
+    Fifo,
+    /// Socket.
+    Socket,
+}
+
+/// Metadata required to validate an archive member before extraction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchiveMember {
+    /// Member path.
+    pub path: PathBuf,
+    /// Member kind.
+    pub kind: ArchiveMemberKind,
+    /// Link target for symbolic and hard links.
+    pub link_target: Option<PathBuf>,
+    /// Expanded file bytes.
+    pub expanded_size: u64,
+    /// Unix permission bits.
+    pub mode: u32,
+    /// Numeric owner.
+    pub uid: u32,
+    /// Numeric group.
+    pub gid: u32,
+}
+
+/// Strict archive extraction limits.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchivePolicy {
+    /// Maximum number of members.
+    pub maximum_files: usize,
+    /// Maximum size of any regular file.
+    pub maximum_file_bytes: u64,
+    /// Maximum total expanded regular-file bytes.
+    pub maximum_expanded_bytes: u64,
+    /// Required stored owner.
+    pub expected_uid: u32,
+    /// Required stored group.
+    pub expected_gid: u32,
+    /// Case-fold paths before collision checks.
+    pub case_insensitive_paths: bool,
+    /// Reserved paths owned by reconciliation rather than the release.
+    pub reserved_paths: BTreeSet<PathBuf>,
+}
+
+impl ArchivePolicy {
+    /// Validates every member and returns normalized relative paths.
+    ///
+    /// # Errors
+    ///
+    /// Rejects traversal, escaping links, special nodes, collisions, reserved
+    /// paths, size/count excess, unexpected ownership, and privilege bits.
+    pub fn validate(&self, members: &[ArchiveMember]) -> Result<Vec<PathBuf>, ArchiveError> {
+        if self.maximum_files == 0
+            || self.maximum_file_bytes == 0
+            || self.maximum_expanded_bytes == 0
+        {
+            return Err(ArchiveError::InvalidPolicy);
+        }
+        if members.len() > self.maximum_files {
+            return Err(ArchiveError::TooManyFiles);
+        }
+        let mut normalized = Vec::with_capacity(members.len());
+        let mut seen = BTreeSet::new();
+        let mut expanded = 0_u64;
+        for member in members {
+            let path = normalize_relative(&member.path)?;
+            if path.as_os_str().is_empty() || self.is_reserved(&path) {
+                return Err(ArchiveError::ReservedPath);
+            }
+            let collision_key = if self.case_insensitive_paths {
+                path.to_string_lossy().to_ascii_lowercase()
+            } else {
+                path.to_string_lossy().into_owned()
+            };
+            if !seen.insert(collision_key) {
+                return Err(ArchiveError::PathCollision);
+            }
+            if member.uid != self.expected_uid || member.gid != self.expected_gid {
+                return Err(ArchiveError::UnexpectedOwner);
+            }
+            if member.mode & 0o6_000 != 0 || member.mode & !0o777 != 0 {
+                return Err(ArchiveError::UnsafeMode);
+            }
+            match member.kind {
+                ArchiveMemberKind::File => {
+                    if member.expanded_size > self.maximum_file_bytes {
+                        return Err(ArchiveError::FileTooLarge);
+                    }
+                    expanded = expanded
+                        .checked_add(member.expanded_size)
+                        .ok_or(ArchiveError::ExpandedTooLarge)?;
+                    if expanded > self.maximum_expanded_bytes {
+                        return Err(ArchiveError::ExpandedTooLarge);
+                    }
+                    if member.link_target.is_some() {
+                        return Err(ArchiveError::InvalidLink);
+                    }
+                }
+                ArchiveMemberKind::Directory => {
+                    if member.expanded_size != 0 || member.link_target.is_some() {
+                        return Err(ArchiveError::InvalidDirectory);
+                    }
+                }
+                ArchiveMemberKind::Symlink | ArchiveMemberKind::Hardlink => {
+                    let target = member
+                        .link_target
+                        .as_ref()
+                        .ok_or(ArchiveError::InvalidLink)?;
+                    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+                    normalize_joined(parent, target)?;
+                }
+                ArchiveMemberKind::Device | ArchiveMemberKind::Fifo | ArchiveMemberKind::Socket => {
+                    return Err(ArchiveError::SpecialFile);
+                }
+            }
+            normalized.push(path);
+        }
+        Ok(normalized)
+    }
+
+    fn is_reserved(&self, path: &Path) -> bool {
+        const BUILT_IN: [&str; 10] = [
+            "state",
+            "current",
+            "previous",
+            ".disabled",
+            ".update-pending",
+            ".remove-pending",
+            ".switching",
+            "activation.intent",
+            "agent.ready",
+            ".remove",
+        ];
+        BUILT_IN
+            .iter()
+            .map(Path::new)
+            .chain(self.reserved_paths.iter().map(PathBuf::as_path))
+            .any(|reserved| path == reserved || path.starts_with(reserved))
+    }
+}
+
+fn normalize_relative(path: &Path) -> Result<PathBuf, ArchiveError> {
+    if path.is_absolute() {
+        return Err(ArchiveError::PathTraversal);
+    }
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => result.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ArchiveError::PathTraversal);
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn normalize_joined(parent: &Path, target: &Path) -> Result<PathBuf, ArchiveError> {
+    if target.is_absolute() {
+        return Err(ArchiveError::EscapingLink);
+    }
+    let mut parts = parent
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_os_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for component in target.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Err(ArchiveError::EscapingLink);
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return Err(ArchiveError::EscapingLink),
+        }
+    }
+    Ok(parts.into_iter().collect())
+}
+
+/// Archive reader/extractor boundary implemented by a concrete archive crate.
+pub trait ArchiveBackend {
+    /// Inspects all member metadata without extracting content.
+    ///
+    /// # Errors
+    ///
+    /// Returns an archive-format error.
+    fn inspect(&mut self, archive: &Path) -> Result<Vec<ArchiveMember>, ArchiveError>;
+
+    /// Extracts previously validated members beneath `destination` without following links.
+    ///
+    /// # Errors
+    ///
+    /// Returns an archive-format or filesystem error.
+    fn extract_validated(
+        &mut self,
+        archive: &Path,
+        destination: &Path,
+        normalized_paths: &[PathBuf],
+    ) -> Result<(), ArchiveError>;
+}
+
+/// Inspects and extracts an archive into a newly-created private directory.
+///
+/// # Errors
+///
+/// Rejects an existing destination, invalid metadata, or backend extraction failure.
+pub fn stage_archive(
+    backend: &mut impl ArchiveBackend,
+    archive: &Path,
+    destination: &Path,
+    policy: &ArchivePolicy,
+) -> Result<(), ArchiveError> {
+    fs::create_dir(destination).map_err(ArchiveError::Io)?;
+    set_private_directory(destination).map_err(|error| match error {
+        DownloadError::Io(source) => ArchiveError::Io(source),
+        _ => ArchiveError::InvalidPolicy,
+    })?;
+    let result = backend.inspect(archive).and_then(|members| {
+        let normalized = policy.validate(&members)?;
+        backend.extract_validated(archive, destination, &normalized)
+    });
+    if result.is_err() {
+        let _remove_result = fs::remove_dir_all(destination);
+    }
+    result
+}
+
+/// Atomically publishes a fully validated staging directory.
+///
+/// # Errors
+///
+/// Rejects an existing destination or a filesystem failure.
+pub fn publish_staging(staging: &Path, destination: &Path) -> Result<(), ArchiveError> {
+    if destination.exists() {
+        return Err(ArchiveError::DestinationExists);
+    }
+    fs::rename(staging, destination).map_err(ArchiveError::Io)?;
+    let parent = destination.parent().ok_or(ArchiveError::PathTraversal)?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(ArchiveError::Io)
+}
+
 /// Download or verification failure.
 #[derive(Debug)]
 pub enum DownloadError {
@@ -399,6 +661,72 @@ impl fmt::Display for DownloadError {
 }
 
 impl Error for DownloadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Archive policy violation.
+#[derive(Debug)]
+pub enum ArchiveError {
+    /// Archive limits are zero.
+    InvalidPolicy,
+    /// Member path is absolute or traverses upward.
+    PathTraversal,
+    /// Link target escapes the release root.
+    EscapingLink,
+    /// Link metadata is inconsistent.
+    InvalidLink,
+    /// Directory metadata is inconsistent.
+    InvalidDirectory,
+    /// Device, FIFO, or socket was present.
+    SpecialFile,
+    /// Normalized paths collide.
+    PathCollision,
+    /// Member overlaps protected mutable or marker state.
+    ReservedPath,
+    /// Archive has too many members.
+    TooManyFiles,
+    /// One member is too large.
+    FileTooLarge,
+    /// Expanded total is too large.
+    ExpandedTooLarge,
+    /// Member owner or group differs from policy.
+    UnexpectedOwner,
+    /// Mode contains unsupported or privilege bits.
+    UnsafeMode,
+    /// Publication target already exists.
+    DestinationExists,
+    /// Filesystem failure.
+    Io(io::Error),
+}
+
+impl fmt::Display for ArchiveError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidPolicy => "archive policy is invalid",
+            Self::PathTraversal => "archive path escapes its release root",
+            Self::EscapingLink => "archive link escapes its release root",
+            Self::InvalidLink => "archive link metadata is invalid",
+            Self::InvalidDirectory => "archive directory metadata is invalid",
+            Self::SpecialFile => "archive contains an unsupported special file",
+            Self::PathCollision => "archive contains colliding normalized paths",
+            Self::ReservedPath => "archive overlaps protected state",
+            Self::TooManyFiles => "archive member count limit was exceeded",
+            Self::FileTooLarge => "archive member size limit was exceeded",
+            Self::ExpandedTooLarge => "archive expanded size limit was exceeded",
+            Self::UnexpectedOwner => "archive member owner is unexpected",
+            Self::UnsafeMode => "archive member mode is unsafe",
+            Self::DestinationExists => "archive publication destination already exists",
+            Self::Io(_) => "archive filesystem operation failed",
+        })
+    }
+}
+
+impl Error for ArchiveError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io(source) => Some(source),

@@ -2,14 +2,16 @@
 
 use faultkeep_agent::{
     artifact_download::{
-        ChunkSink, DownloadBackend, DownloadError, DownloadPolicy, DownloadReceipt,
-        DownloadRequest, SecureDownloader, SignaturePolicy,
+        ArchiveBackend, ArchiveError, ArchiveMember, ArchiveMemberKind, ArchivePolicy, ChunkSink,
+        DownloadBackend, DownloadError, DownloadPolicy, DownloadReceipt, DownloadRequest,
+        SecureDownloader, SignaturePolicy, publish_staging, stage_archive,
     },
     artifact_store::Sha256Digest,
 };
 use std::{
+    collections::BTreeSet,
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process,
     sync::{
         Arc, Condvar, Mutex,
@@ -288,4 +290,187 @@ fn staging_file_and_parent_are_private() {
     let file_mode = fs::metadata(staging).expect("file").permissions().mode();
     assert_eq!(parent_mode & 0o777, 0o700);
     assert_eq!(file_mode & 0o777, 0o600);
+}
+
+fn archive_policy() -> ArchivePolicy {
+    ArchivePolicy {
+        maximum_files: 4,
+        maximum_file_bytes: 32,
+        maximum_expanded_bytes: 64,
+        expected_uid: 0,
+        expected_gid: 0,
+        case_insensitive_paths: true,
+        reserved_paths: BTreeSet::from([
+            PathBuf::from("state"),
+            PathBuf::from(".disabled"),
+            PathBuf::from("current"),
+        ]),
+    }
+}
+
+fn member(path: &str) -> ArchiveMember {
+    ArchiveMember {
+        path: PathBuf::from(path),
+        kind: ArchiveMemberKind::File,
+        link_target: None,
+        expanded_size: 4,
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+    }
+}
+
+#[test]
+fn hostile_archive_members_are_rejected_before_extraction() {
+    let policy = archive_policy();
+    let cases = [
+        (vec![member("/absolute")], ArchiveError::PathTraversal),
+        (vec![member("../escape")], ArchiveError::PathTraversal),
+        (vec![member("state/secret")], ArchiveError::ReservedPath),
+        (
+            vec![member("Bin/run"), member("bin/run")],
+            ArchiveError::PathCollision,
+        ),
+        (
+            vec![ArchiveMember {
+                kind: ArchiveMemberKind::Device,
+                ..member("device")
+            }],
+            ArchiveError::SpecialFile,
+        ),
+        (
+            vec![ArchiveMember {
+                mode: 0o4_755,
+                ..member("setuid")
+            }],
+            ArchiveError::UnsafeMode,
+        ),
+        (
+            vec![ArchiveMember {
+                uid: 1,
+                ..member("owner")
+            }],
+            ArchiveError::UnexpectedOwner,
+        ),
+        (
+            vec![ArchiveMember {
+                expanded_size: 33,
+                ..member("large")
+            }],
+            ArchiveError::FileTooLarge,
+        ),
+        (
+            vec![ArchiveMember {
+                kind: ArchiveMemberKind::Symlink,
+                link_target: Some(PathBuf::from("../../outside")),
+                expanded_size: 0,
+                ..member("dir/link")
+            }],
+            ArchiveError::EscapingLink,
+        ),
+    ];
+    for (members, expected) in cases {
+        let actual = policy
+            .validate(&members)
+            .expect_err("hostile archive rejected");
+        assert_eq!(
+            std::mem::discriminant(&actual),
+            std::mem::discriminant(&expected)
+        );
+    }
+}
+
+struct FakeArchive {
+    members: Vec<ArchiveMember>,
+    extracted: bool,
+}
+
+impl ArchiveBackend for FakeArchive {
+    fn inspect(&mut self, _archive: &Path) -> Result<Vec<ArchiveMember>, ArchiveError> {
+        Ok(self.members.clone())
+    }
+
+    fn extract_validated(
+        &mut self,
+        _archive: &Path,
+        destination: &Path,
+        normalized_paths: &[PathBuf],
+    ) -> Result<(), ArchiveError> {
+        self.extracted = true;
+        for path in normalized_paths {
+            let target = destination.join(path);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(ArchiveError::Io)?;
+            }
+            fs::write(target, b"safe").map_err(ArchiveError::Io)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn validation_precedes_private_staging_extraction() {
+    let root = TestRoot::new("staging");
+    let destination = root.0.join("private-stage");
+    let mut backend = FakeArchive {
+        members: vec![member("bin/plugin")],
+        extracted: false,
+    };
+    stage_archive(
+        &mut backend,
+        &root.0.join("archive"),
+        &destination,
+        &archive_policy(),
+    )
+    .expect("safe archive staged");
+    assert!(backend.extracted);
+    assert_eq!(
+        fs::read(destination.join("bin/plugin")).expect("file"),
+        b"safe"
+    );
+}
+
+#[test]
+fn rejected_staging_is_removed_and_publication_does_not_replace_existing_release() {
+    let root = TestRoot::new("stage-staging");
+    let rejected = root.0.join("rejected");
+    let mut hostile = FakeArchive {
+        members: vec![member("../escape")],
+        extracted: false,
+    };
+    assert!(matches!(
+        stage_archive(
+            &mut hostile,
+            &root.0.join("archive"),
+            &rejected,
+            &archive_policy()
+        ),
+        Err(ArchiveError::PathTraversal)
+    ));
+    assert!(!hostile.extracted);
+    assert!(!rejected.exists());
+
+    let staging = root.0.join("staging");
+    let mut safe = FakeArchive {
+        members: vec![member("./bin/plugin")],
+        extracted: false,
+    };
+    stage_archive(
+        &mut safe,
+        &root.0.join("archive"),
+        &staging,
+        &archive_policy(),
+    )
+    .expect("stage");
+    let release = root.0.join("release");
+    publish_staging(&staging, &release).expect("publish");
+    assert_eq!(
+        fs::read(release.join("bin/plugin")).expect("published file"),
+        b"safe"
+    );
+    fs::create_dir(&staging).expect("second staging");
+    assert!(matches!(
+        publish_staging(&staging, &release),
+        Err(ArchiveError::DestinationExists)
+    ));
 }
