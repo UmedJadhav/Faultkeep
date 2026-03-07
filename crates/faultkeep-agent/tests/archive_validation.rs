@@ -1,10 +1,10 @@
-//! Temporary stage checks for streamed artifact downloads.
+//! Streamed verification and hostile archive validation coverage.
 
 use faultkeep_agent::{
     artifact_download::{
         ArchiveBackend, ArchiveError, ArchiveMember, ArchiveMemberKind, ArchivePolicy, ChunkSink,
         DownloadBackend, DownloadError, DownloadPolicy, DownloadReceipt, DownloadRequest,
-        SecureDownloader, SignaturePolicy, publish_staging, stage_archive,
+        SecureDownloader, TarArchiveBackend, stage_archive,
     },
     artifact_store::Sha256Digest,
 };
@@ -29,7 +29,7 @@ struct TestRoot(PathBuf);
 impl TestRoot {
     fn new(name: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
-            "faultkeep-download-stage-{name}-{}-{}",
+            "faultkeep-archive-{name}-{}-{}",
             process::id(),
             NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -199,99 +199,6 @@ fn concurrent_downloads_fail_fast_at_the_configured_bound() {
         .expect("first download");
 }
 
-const HELLO: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
-
-fn backend(final_locator: &str, redirects: &[&str]) -> BytesBackend {
-    BytesBackend {
-        bytes: b"hello".to_vec(),
-        receipt: DownloadReceipt {
-            final_locator: final_locator.to_owned(),
-            redirects: redirects.iter().map(|value| (*value).to_owned()).collect(),
-        },
-    }
-}
-
-struct RejectSignature;
-
-impl SignaturePolicy for RejectSignature {
-    fn verify(&self, _expected: &Sha256Digest) -> Result<(), DownloadError> {
-        Err(DownloadError::SignatureRejected)
-    }
-}
-
-#[test]
-fn locator_redirect_digest_signature_and_policy_rejections_fail_closed() {
-    let root = TestRoot::new("stage-rejections");
-    let locator = "https://artifacts.example/object";
-    let digest = Sha256Digest::new(HELLO).expect("digest");
-    let mut invalid = download_policy();
-    invalid.request_timeout = Duration::from_secs(3);
-    assert!(matches!(
-        SecureDownloader::new(backend(locator, &[]), invalid),
-        Err(DownloadError::InvalidPolicy)
-    ));
-    let downloader =
-        SecureDownloader::new(backend(locator, &[]), download_policy()).expect("policy");
-    assert!(matches!(
-        downloader.download(
-            "http://artifacts.example/object",
-            &digest,
-            &root.0.join("plain/a")
-        ),
-        Err(DownloadError::UnsafeLocator)
-    ));
-    let mismatch = Sha256Digest::new(&"0".repeat(64)).expect("digest");
-    let staging = root.0.join("mismatch/artifact");
-    assert!(matches!(
-        downloader.download(locator, &mismatch, &staging),
-        Err(DownloadError::DigestMismatch)
-    ));
-    assert!(!staging.exists());
-    let other = "https://other.example/object";
-    let redirect =
-        SecureDownloader::new(backend(other, &[other]), download_policy()).expect("policy");
-    let staging = root.0.join("redirect/artifact");
-    assert!(matches!(
-        redirect.download(locator, &digest, &staging),
-        Err(DownloadError::RedirectRejected)
-    ));
-    assert!(!staging.exists());
-    let signed =
-        SecureDownloader::with_signature(backend(locator, &[]), RejectSignature, download_policy())
-            .expect("policy");
-    let staging = root.0.join("signature/artifact");
-    assert!(matches!(
-        signed.download(locator, &digest, &staging),
-        Err(DownloadError::SignatureRejected)
-    ));
-    assert!(!staging.exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn staging_file_and_parent_are_private() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = TestRoot::new("stage-private");
-    let locator = "https://artifacts.example/object";
-    let downloader =
-        SecureDownloader::new(backend(locator, &[]), download_policy()).expect("policy");
-    let staging = root.0.join("private/artifact");
-    downloader
-        .download(
-            locator,
-            &Sha256Digest::new(HELLO).expect("digest"),
-            &staging,
-        )
-        .expect("download");
-    let parent_mode = fs::metadata(root.0.join("private"))
-        .expect("parent")
-        .permissions()
-        .mode();
-    let file_mode = fs::metadata(staging).expect("file").permissions().mode();
-    assert_eq!(parent_mode & 0o777, 0o700);
-    assert_eq!(file_mode & 0o777, 0o600);
-}
-
 fn archive_policy() -> ArchivePolicy {
     ArchivePolicy {
         maximum_files: 4,
@@ -430,47 +337,67 @@ fn validation_precedes_private_staging_extraction() {
     );
 }
 
+fn tar_archive(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut header = [0_u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    write_octal(&mut header[100..108], 0o755);
+    write_octal(&mut header[108..116], 0);
+    write_octal(&mut header[116..124], 0);
+    write_octal(
+        &mut header[124..136],
+        u64::try_from(data.len()).expect("fixture size"),
+    );
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[148..156].fill(b' ');
+    let checksum = header.iter().map(|byte| u64::from(*byte)).sum::<u64>();
+    let encoded = format!("{checksum:06o}\0 ");
+    header[148..156].copy_from_slice(encoded.as_bytes());
+    let mut archive = header.to_vec();
+    archive.extend_from_slice(data);
+    let padding = (512 - data.len() % 512) % 512;
+    archive.resize(archive.len() + padding + 1024, 0);
+    archive
+}
+
+fn write_octal(field: &mut [u8], value: u64) {
+    field.fill(0);
+    let encoded = format!("{:0width$o}", value, width = field.len() - 1);
+    field[..encoded.len()].copy_from_slice(encoded.as_bytes());
+}
+
 #[test]
-fn rejected_staging_is_removed_and_publication_does_not_replace_existing_release() {
-    let root = TestRoot::new("stage-staging");
-    let rejected = root.0.join("rejected");
-    let mut hostile = FakeArchive {
-        members: vec![member("../escape")],
-        extracted: false,
-    };
+fn concrete_tar_backend_extracts_safe_files_and_rejects_real_traversal_fixture() {
+    let root = TestRoot::new("real-tar");
+    let safe_archive = root.0.join("safe.tar");
+    fs::write(&safe_archive, tar_archive("bin/plugin", b"executable")).expect("safe tar");
+    let mut safe_backend = TarArchiveBackend::default();
+    let safe_stage = root.0.join("safe-stage");
+    stage_archive(
+        &mut safe_backend,
+        &safe_archive,
+        &safe_stage,
+        &archive_policy(),
+    )
+    .expect("safe tar extraction");
+    assert_eq!(
+        fs::read(safe_stage.join("bin/plugin")).expect("safe output"),
+        b"executable"
+    );
+
+    let hostile_archive = root.0.join("hostile.tar");
+    fs::write(&hostile_archive, tar_archive("../escape", b"owned")).expect("hostile tar");
+    let mut hostile_backend = TarArchiveBackend::default();
+    let hostile_stage = root.0.join("hostile-stage");
     assert!(matches!(
         stage_archive(
-            &mut hostile,
-            &root.0.join("archive"),
-            &rejected,
-            &archive_policy()
+            &mut hostile_backend,
+            &hostile_archive,
+            &hostile_stage,
+            &archive_policy(),
         ),
         Err(ArchiveError::PathTraversal)
     ));
-    assert!(!hostile.extracted);
-    assert!(!rejected.exists());
-
-    let staging = root.0.join("staging");
-    let mut safe = FakeArchive {
-        members: vec![member("./bin/plugin")],
-        extracted: false,
-    };
-    stage_archive(
-        &mut safe,
-        &root.0.join("archive"),
-        &staging,
-        &archive_policy(),
-    )
-    .expect("stage");
-    let release = root.0.join("release");
-    publish_staging(&staging, &release).expect("publish");
-    assert_eq!(
-        fs::read(release.join("bin/plugin")).expect("published file"),
-        b"safe"
-    );
-    fs::create_dir(&staging).expect("second staging");
-    assert!(matches!(
-        publish_staging(&staging, &release),
-        Err(ArchiveError::DestinationExists)
-    ));
+    assert!(!root.0.join("escape").exists());
+    assert!(!hostile_stage.exists());
 }

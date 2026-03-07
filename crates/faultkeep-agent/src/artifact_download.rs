@@ -7,7 +7,7 @@ use std::{
     error::Error,
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -573,6 +573,297 @@ pub trait ArchiveBackend {
     ) -> Result<(), ArchiveError>;
 }
 
+#[derive(Clone, Debug)]
+struct TarEntry {
+    member: ArchiveMember,
+    data_offset: u64,
+}
+
+/// Concrete safe backend for uncompressed POSIX tar archives.
+///
+/// Extended headers and sparse encodings are deliberately unsupported. The
+/// backend re-hashes the archive before extraction, never follows archive
+/// links, and creates regular files with `create_new` beneath a private root.
+#[derive(Debug, Default)]
+pub struct TarArchiveBackend {
+    entries: Vec<TarEntry>,
+    inspected_digest: Option<[u8; 32]>,
+}
+
+impl ArchiveBackend for TarArchiveBackend {
+    fn inspect(&mut self, archive: &Path) -> Result<Vec<ArchiveMember>, ArchiveError> {
+        self.entries.clear();
+        self.inspected_digest = Some(file_digest(archive)?);
+        let mut file = File::open(archive).map_err(ArchiveError::Io)?;
+        let archive_length = file.metadata().map_err(ArchiveError::Io)?.len();
+        let mut offset = 0_u64;
+        let mut zero_blocks = 0_u8;
+        while offset
+            .checked_add(512)
+            .is_some_and(|end| end <= archive_length)
+        {
+            file.seek(SeekFrom::Start(offset))
+                .map_err(ArchiveError::Io)?;
+            let mut header = [0_u8; 512];
+            file.read_exact(&mut header).map_err(ArchiveError::Io)?;
+            if header.iter().all(|byte| *byte == 0) {
+                zero_blocks = zero_blocks.saturating_add(1);
+                offset = offset
+                    .checked_add(512)
+                    .ok_or(ArchiveError::Format("tar offset overflow".to_owned()))?;
+                if zero_blocks == 2 {
+                    break;
+                }
+                continue;
+            }
+            zero_blocks = 0;
+            validate_tar_checksum(&header)?;
+            let name = tar_text(&header[0..100])?;
+            let prefix = tar_text(&header[345..500])?;
+            let path = if prefix.is_empty() {
+                PathBuf::from(name)
+            } else {
+                PathBuf::from(prefix).join(name)
+            };
+            let mode = parse_tar_octal(&header[100..108])?;
+            let uid = parse_tar_octal(&header[108..116])?;
+            let gid = parse_tar_octal(&header[116..124])?;
+            let size = u64::from(parse_tar_octal(&header[124..136])?);
+            let link = tar_text(&header[157..257])?;
+            let type_flag = header[156];
+            let kind = match type_flag {
+                0 | b'0' => ArchiveMemberKind::File,
+                b'5' => ArchiveMemberKind::Directory,
+                b'2' => ArchiveMemberKind::Symlink,
+                b'1' => ArchiveMemberKind::Hardlink,
+                b'3' | b'4' => ArchiveMemberKind::Device,
+                b'6' => ArchiveMemberKind::Fifo,
+                _ => {
+                    return Err(ArchiveError::Format(
+                        "unsupported tar entry type".to_owned(),
+                    ));
+                }
+            };
+            let link_target = matches!(
+                kind,
+                ArchiveMemberKind::Symlink | ArchiveMemberKind::Hardlink
+            )
+            .then(|| PathBuf::from(link));
+            let data_offset = offset
+                .checked_add(512)
+                .ok_or_else(|| ArchiveError::Format("tar data offset overflow".to_owned()))?;
+            let padded = size
+                .checked_add(511)
+                .map(|value| value / 512 * 512)
+                .ok_or_else(|| ArchiveError::Format("tar size overflow".to_owned()))?;
+            offset = data_offset
+                .checked_add(padded)
+                .ok_or_else(|| ArchiveError::Format("tar size overflow".to_owned()))?;
+            if offset > archive_length {
+                return Err(ArchiveError::Format("truncated tar entry".to_owned()));
+            }
+            let member = ArchiveMember {
+                path,
+                kind,
+                link_target,
+                expanded_size: size,
+                mode,
+                uid,
+                gid,
+            };
+            self.entries.push(TarEntry {
+                member,
+                data_offset,
+            });
+        }
+        if zero_blocks < 2 {
+            return Err(ArchiveError::Format("tar end marker is missing".to_owned()));
+        }
+        Ok(self
+            .entries
+            .iter()
+            .map(|entry| entry.member.clone())
+            .collect())
+    }
+
+    fn extract_validated(
+        &mut self,
+        archive: &Path,
+        destination: &Path,
+        normalized_paths: &[PathBuf],
+    ) -> Result<(), ArchiveError> {
+        if self.inspected_digest != Some(file_digest(archive)?)
+            || normalized_paths.len() != self.entries.len()
+        {
+            return Err(ArchiveError::ArchiveChanged);
+        }
+        let mut archive_file = File::open(archive).map_err(ArchiveError::Io)?;
+        for (entry, normalized) in self.entries.iter().zip(normalized_paths) {
+            match entry.member.kind {
+                ArchiveMemberKind::Directory => {
+                    create_safe_directories(destination, normalized)?;
+                }
+                ArchiveMemberKind::File => {
+                    let parent = normalized.parent().unwrap_or_else(|| Path::new(""));
+                    create_safe_directories(destination, parent)?;
+                    let target = destination.join(normalized);
+                    ensure_beneath(destination, &target)?;
+                    let mut output = OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .open(&target)
+                        .map_err(ArchiveError::Io)?;
+                    archive_file
+                        .seek(SeekFrom::Start(entry.data_offset))
+                        .map_err(ArchiveError::Io)?;
+                    let mut limited = (&mut archive_file).take(entry.member.expanded_size);
+                    let copied = io::copy(&mut limited, &mut output).map_err(ArchiveError::Io)?;
+                    if copied != entry.member.expanded_size {
+                        return Err(ArchiveError::Format("truncated tar entry data".to_owned()));
+                    }
+                    set_archive_mode(&target, entry.member.mode)?;
+                    output.sync_all().map_err(ArchiveError::Io)?;
+                }
+                ArchiveMemberKind::Symlink | ArchiveMemberKind::Hardlink => {
+                    return Err(ArchiveError::LinksUnsupported);
+                }
+                ArchiveMemberKind::Device | ArchiveMemberKind::Fifo | ArchiveMemberKind::Socket => {
+                    return Err(ArchiveError::SpecialFile);
+                }
+            }
+        }
+        sync_tree_directories(destination)?;
+        Ok(())
+    }
+}
+
+fn file_digest(path: &Path) -> Result<[u8; 32], ArchiveError> {
+    let mut file = File::open(path).map_err(ArchiveError::Io)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(ArchiveError::Io)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn validate_tar_checksum(header: &[u8; 512]) -> Result<(), ArchiveError> {
+    let expected = u64::from(parse_tar_octal(&header[148..156])?);
+    let actual = header
+        .iter()
+        .enumerate()
+        .map(|(index, byte)| {
+            if (148..156).contains(&index) {
+                u64::from(b' ')
+            } else {
+                u64::from(*byte)
+            }
+        })
+        .sum::<u64>();
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(ArchiveError::Format(
+            "tar header checksum mismatch".to_owned(),
+        ))
+    }
+}
+
+fn parse_tar_octal(field: &[u8]) -> Result<u32, ArchiveError> {
+    let text = std::str::from_utf8(field)
+        .map_err(|_| ArchiveError::Format("tar numeric field is not UTF-8".to_owned()))?
+        .trim_matches(['\0', ' ']);
+    if text.is_empty() {
+        return Ok(0);
+    }
+    u32::from_str_radix(text, 8)
+        .map_err(|_| ArchiveError::Format("tar numeric field is invalid".to_owned()))
+}
+
+fn tar_text(field: &[u8]) -> Result<&str, ArchiveError> {
+    let end = field
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(field.len());
+    std::str::from_utf8(&field[..end])
+        .map_err(|_| ArchiveError::Format("tar path is not UTF-8".to_owned()))
+}
+
+fn create_safe_directories(root: &Path, relative: &Path) -> Result<(), ArchiveError> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(ArchiveError::PathTraversal);
+        };
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => return Err(ArchiveError::PathTraversal),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&current).map_err(ArchiveError::Io)?;
+                set_private_directory(&current).map_err(download_to_archive_error)?;
+            }
+            Err(error) => return Err(ArchiveError::Io(error)),
+        }
+    }
+    Ok(())
+}
+
+fn ensure_beneath(root: &Path, target: &Path) -> Result<(), ArchiveError> {
+    let canonical_root = fs::canonicalize(root).map_err(ArchiveError::Io)?;
+    let parent = target.parent().ok_or(ArchiveError::PathTraversal)?;
+    let canonical_parent = fs::canonicalize(parent).map_err(ArchiveError::Io)?;
+    if canonical_parent.starts_with(canonical_root) {
+        Ok(())
+    } else {
+        Err(ArchiveError::PathTraversal)
+    }
+}
+
+fn download_to_archive_error(error: DownloadError) -> ArchiveError {
+    match error {
+        DownloadError::Io(source) => ArchiveError::Io(source),
+        _ => ArchiveError::InvalidPolicy,
+    }
+}
+
+#[cfg(unix)]
+fn set_archive_mode(path: &Path, mode: u32) -> Result<(), ArchiveError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o755)).map_err(ArchiveError::Io)
+}
+
+#[cfg(not(unix))]
+fn set_archive_mode(_path: &Path, _mode: u32) -> Result<(), ArchiveError> {
+    Ok(())
+}
+
+fn sync_tree_directories(root: &Path) -> Result<(), ArchiveError> {
+    let mut directories = vec![root.to_path_buf()];
+    let mut index = 0;
+    while index < directories.len() {
+        let directory = directories[index].clone();
+        index += 1;
+        for entry in fs::read_dir(&directory).map_err(ArchiveError::Io)? {
+            let entry = entry.map_err(ArchiveError::Io)?;
+            let metadata = fs::symlink_metadata(entry.path()).map_err(ArchiveError::Io)?;
+            if metadata.file_type().is_dir() {
+                directories.push(entry.path());
+            }
+        }
+    }
+    for directory in directories.into_iter().rev() {
+        File::open(directory)
+            .and_then(|file| file.sync_all())
+            .map_err(ArchiveError::Io)?;
+    }
+    Ok(())
+}
+
 /// Inspects and extracts an archive into a newly-created private directory.
 ///
 /// # Errors
@@ -700,6 +991,12 @@ pub enum ArchiveError {
     UnsafeMode,
     /// Publication target already exists.
     DestinationExists,
+    /// Concrete archive format failed.
+    Format(String),
+    /// Archive changed between inspection and extraction.
+    ArchiveChanged,
+    /// Concrete backend intentionally does not materialize links.
+    LinksUnsupported,
     /// Filesystem failure.
     Io(io::Error),
 }
@@ -721,6 +1018,9 @@ impl fmt::Display for ArchiveError {
             Self::UnexpectedOwner => "archive member owner is unexpected",
             Self::UnsafeMode => "archive member mode is unsafe",
             Self::DestinationExists => "archive publication destination already exists",
+            Self::Format(_) => "archive format is invalid",
+            Self::ArchiveChanged => "archive changed after validation",
+            Self::LinksUnsupported => "archive links are not supported by this extractor",
             Self::Io(_) => "archive filesystem operation failed",
         })
     }
