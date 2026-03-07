@@ -2,6 +2,7 @@
 
 pub mod activation;
 pub mod admission;
+pub mod artifact_download;
 pub mod artifact_store;
 pub mod contracts;
 pub mod layout;
