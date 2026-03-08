@@ -8,6 +8,7 @@ pub mod contracts;
 pub mod failure_matrix;
 pub mod layout;
 pub mod manifest;
+pub mod plugin_supervisor;
 pub mod process;
 pub mod protocol;
 pub mod resources;
