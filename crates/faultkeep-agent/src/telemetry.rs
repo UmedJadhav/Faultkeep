@@ -6,7 +6,7 @@ use std::{
     fmt,
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -432,6 +432,420 @@ impl AgentHealth {
             HealthStatus::Ready
         }
     }
+}
+
+/// Mutable production observations sampled by the bounded exporter.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProductionObservation {
+    /// Runnable runtime tasks.
+    pub runtime_runnable: usize,
+    /// Aggregate bounded mailbox depth.
+    pub runtime_mailbox_depth: usize,
+    /// Most recent runtime poll latency.
+    pub runtime_poll_latency_micros: u64,
+    /// In-flight completion-driver operations.
+    pub driver_in_flight: usize,
+    /// Connected authenticated IPC peers.
+    pub ipc_connections: usize,
+    /// Pending bounded IPC requests.
+    pub ipc_pending_requests: usize,
+    /// Desired plugin records.
+    pub desired_plugins: Vec<PluginObservation>,
+}
+
+/// Bounded per-plugin observation exposed without diagnostic or request identifiers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PluginObservation {
+    /// Validated plugin identifier from desired state.
+    pub plugin: String,
+    /// Desired generation.
+    pub desired_generation: u64,
+    /// Authenticated current generation, if any.
+    pub current_generation: Option<u64>,
+    /// Stable lifecycle state.
+    pub state: PluginState,
+    /// Whether the declared health policy passes.
+    pub healthy: bool,
+}
+
+/// Stable, bounded plugin lifecycle label.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PluginState {
+    /// Desired process is ready.
+    Ready,
+    /// Desired process is being started or restarted.
+    Starting,
+    /// Desired process is disabled.
+    Disabled,
+    /// Desired process failed its declared health policy.
+    Failed,
+}
+
+impl PluginState {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Starting => "starting",
+            Self::Disabled => "disabled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ProductionCounters {
+    runtime_exits: u64,
+    runtime_restarts: u64,
+    driver_submissions: u64,
+    driver_cancellations: u64,
+    driver_completions: u64,
+    plugin_restarts: u64,
+    plugin_exits: u64,
+    ipc_rejected: u64,
+    ipc_stale: u64,
+    ipc_timeout: u64,
+    sync_attempts: u64,
+    sync_bytes: u64,
+    sync_digest_failures: u64,
+    sync_publish: u64,
+    sync_rollback: u64,
+    reconciliation_errors: u64,
+}
+
+#[derive(Debug)]
+struct ProductionState {
+    observation: ProductionObservation,
+    reconciliation_duration_millis: u64,
+    counters: ProductionCounters,
+    health: AgentHealth,
+}
+
+/// Thread-safe production collector shared by reconciliation, probes, and export.
+#[derive(Clone, Debug)]
+pub struct ProductionTelemetry {
+    maximum_plugins: usize,
+    progress_timeout: Duration,
+    state: Arc<Mutex<ProductionState>>,
+}
+
+impl ProductionTelemetry {
+    /// Creates a fail-closed production telemetry state.
+    ///
+    /// # Errors
+    ///
+    /// Rejects zero bounds and deadlines.
+    pub fn new(maximum_plugins: usize, progress_timeout: Duration) -> Result<Self, TelemetryError> {
+        if maximum_plugins == 0 || progress_timeout.is_zero() {
+            return Err(TelemetryError::InvalidProductionState);
+        }
+        Ok(Self {
+            maximum_plugins,
+            progress_timeout,
+            state: Arc::new(Mutex::new(ProductionState {
+                observation: ProductionObservation::default(),
+                reconciliation_duration_millis: 0,
+                counters: ProductionCounters::default(),
+                health: AgentHealth {
+                    last_progress: Instant::now(),
+                    initial_reconciliation_complete: false,
+                    ipc_listener_usable: false,
+                    unhealthy_plugins: 0,
+                },
+            })),
+        })
+    }
+
+    /// Marks the local control listener usable or unusable.
+    pub fn set_listener_usable(&self, usable: bool) {
+        self.lock().health.ipc_listener_usable = usable;
+    }
+
+    /// Publishes one successful, bounded reconciliation snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Rejects excessive or unsafe plugin identities.
+    pub fn record_reconciliation(
+        &self,
+        mut observation: ProductionObservation,
+        duration: Duration,
+    ) -> Result<(), TelemetryError> {
+        if observation.desired_plugins.len() > self.maximum_plugins
+            || observation
+                .desired_plugins
+                .iter()
+                .any(|plugin| Label::new(LabelKey::Plugin, &plugin.plugin).is_err())
+        {
+            return Err(TelemetryError::InvalidProductionState);
+        }
+        observation
+            .desired_plugins
+            .sort_by(|left, right| left.plugin.cmp(&right.plugin));
+        let unhealthy = observation
+            .desired_plugins
+            .iter()
+            .filter(|plugin| !plugin.healthy)
+            .count();
+        let mut state = self.lock();
+        state.observation = observation;
+        state.reconciliation_duration_millis =
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        state.health.last_progress = Instant::now();
+        state.health.initial_reconciliation_complete = true;
+        state.health.unhealthy_plugins = unhealthy;
+        Ok(())
+    }
+
+    /// Records a reconciliation failure without refreshing progress freshness.
+    pub fn record_reconciliation_failure(&self) {
+        let mut state = self.lock();
+        state.counters.reconciliation_errors =
+            state.counters.reconciliation_errors.saturating_add(1);
+    }
+
+    /// Adds bounded cumulative lifecycle events.
+    pub fn record_plugin_exit(&self, restarting: bool) {
+        let mut state = self.lock();
+        state.counters.runtime_exits = state.counters.runtime_exits.saturating_add(1);
+        state.counters.plugin_exits = state.counters.plugin_exits.saturating_add(1);
+        if restarting {
+            state.counters.runtime_restarts = state.counters.runtime_restarts.saturating_add(1);
+            state.counters.plugin_restarts = state.counters.plugin_restarts.saturating_add(1);
+        }
+    }
+
+    /// Current health classification using the configured freshness deadline.
+    #[must_use]
+    pub fn health(&self, now: Instant) -> HealthStatus {
+        self.lock().health.status(now, self.progress_timeout)
+    }
+
+    /// Runs the bounded registry and renders its accepted samples.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if registry construction or collection fails.
+    pub fn render_prometheus(&self) -> Result<String, TelemetryError> {
+        let mut registry = TelemetryRegistry::new(TelemetryLimits {
+            maximum_collectors: NonZeroUsize::new(1)
+                .ok_or(TelemetryError::InvalidProductionState)?,
+            maximum_concurrency: NonZeroUsize::new(1)
+                .ok_or(TelemetryError::InvalidProductionState)?,
+            maximum_samples: NonZeroUsize::new(
+                32usize.saturating_add(self.maximum_plugins.saturating_mul(4)),
+            )
+            .ok_or(TelemetryError::InvalidProductionState)?,
+            maximum_labels_per_sample: 2,
+            deadline: Duration::from_millis(250),
+        })?;
+        registry.register(Arc::new(self.clone()))?;
+        let scrape = registry.scrape();
+        if scrape.outcomes != [CollectorOutcome::Collected] {
+            return Err(TelemetryError::CollectionFailed);
+        }
+        Ok(render_prometheus(&scrape.samples))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ProductionState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Collector for ProductionTelemetry {
+    fn collect(&self, deadline: Instant, remaining: usize) -> Result<Vec<MetricSample>, String> {
+        if Instant::now() >= deadline {
+            return Err("collection deadline expired".to_owned());
+        }
+        let state = self.lock();
+        let health = state.health.status(Instant::now(), self.progress_timeout);
+        let mut samples = Vec::with_capacity(
+            remaining.min(32 + state.observation.desired_plugins.len().saturating_mul(4)),
+        );
+        let mut push = |name, labels, value| {
+            if samples.len() < remaining {
+                samples.push(
+                    MetricSample::new(name, labels, value, 2).map_err(|error| error.to_string())?,
+                );
+            }
+            Ok::<(), String>(())
+        };
+        push(
+            MetricName::RuntimeRunnable,
+            vec![],
+            integer(state.observation.runtime_runnable),
+        )?;
+        push(
+            MetricName::RuntimeMailboxDepth,
+            vec![],
+            integer(state.observation.runtime_mailbox_depth),
+        )?;
+        push(
+            MetricName::RuntimePollLatencyMicros,
+            vec![],
+            integer(state.observation.runtime_poll_latency_micros),
+        )?;
+        push(
+            MetricName::RuntimeExitsTotal,
+            vec![],
+            integer(state.counters.runtime_exits),
+        )?;
+        push(
+            MetricName::RuntimeRestartsTotal,
+            vec![],
+            integer(state.counters.runtime_restarts),
+        )?;
+        let driver =
+            vec![Label::new(LabelKey::Driver, "completion").map_err(|error| error.to_string())?];
+        push(
+            MetricName::DriverInFlight,
+            driver.clone(),
+            integer(state.observation.driver_in_flight),
+        )?;
+        push(
+            MetricName::DriverSubmissionsTotal,
+            driver.clone(),
+            integer(state.counters.driver_submissions),
+        )?;
+        push(
+            MetricName::DriverCancellationsTotal,
+            driver.clone(),
+            integer(state.counters.driver_cancellations),
+        )?;
+        push(
+            MetricName::DriverCompletionsTotal,
+            driver,
+            integer(state.counters.driver_completions),
+        )?;
+        push(
+            MetricName::PluginRestartsTotal,
+            vec![],
+            integer(state.counters.plugin_restarts),
+        )?;
+        push(
+            MetricName::PluginExitsTotal,
+            vec![Label::new(LabelKey::Cause, "health_or_exit").map_err(|error| error.to_string())?],
+            integer(state.counters.plugin_exits),
+        )?;
+        push(
+            MetricName::IpcConnections,
+            vec![],
+            integer(state.observation.ipc_connections),
+        )?;
+        push(
+            MetricName::IpcPendingRequests,
+            vec![],
+            integer(state.observation.ipc_pending_requests),
+        )?;
+        push(
+            MetricName::IpcRejectedTotal,
+            vec![],
+            integer(state.counters.ipc_rejected),
+        )?;
+        push(
+            MetricName::IpcStaleTotal,
+            vec![],
+            integer(state.counters.ipc_stale),
+        )?;
+        push(
+            MetricName::IpcTimeoutTotal,
+            vec![],
+            integer(state.counters.ipc_timeout),
+        )?;
+        push(
+            MetricName::SyncAttemptsTotal,
+            vec![],
+            integer(state.counters.sync_attempts),
+        )?;
+        push(
+            MetricName::SyncBytesTotal,
+            vec![],
+            integer(state.counters.sync_bytes),
+        )?;
+        push(
+            MetricName::SyncDigestFailuresTotal,
+            vec![],
+            integer(state.counters.sync_digest_failures),
+        )?;
+        push(
+            MetricName::SyncPublishTotal,
+            vec![Label::new(LabelKey::Outcome, "success").map_err(|error| error.to_string())?],
+            integer(state.counters.sync_publish),
+        )?;
+        push(
+            MetricName::SyncRollbackTotal,
+            vec![Label::new(LabelKey::Outcome, "rollback").map_err(|error| error.to_string())?],
+            integer(state.counters.sync_rollback),
+        )?;
+        push(
+            MetricName::AgentReconciliationDurationMillis,
+            vec![],
+            integer(state.reconciliation_duration_millis),
+        )?;
+        push(
+            MetricName::AgentReconciliationErrorsTotal,
+            vec![],
+            integer(state.counters.reconciliation_errors),
+        )?;
+        for status in [
+            HealthStatus::NotLive,
+            HealthStatus::NotReady,
+            HealthStatus::Degraded,
+            HealthStatus::Ready,
+        ] {
+            push(
+                MetricName::AgentHealthStatus,
+                vec![
+                    Label::new(LabelKey::State, health_name(status))
+                        .map_err(|error| error.to_string())?,
+                ],
+                i64::from(status == health),
+            )?;
+        }
+        for plugin in &state.observation.desired_plugins {
+            let plugin_label =
+                Label::new(LabelKey::Plugin, &plugin.plugin).map_err(|error| error.to_string())?;
+            push(
+                MetricName::PluginDesiredGeneration,
+                vec![plugin_label.clone()],
+                integer(plugin.desired_generation),
+            )?;
+            push(
+                MetricName::PluginCurrentGeneration,
+                vec![plugin_label.clone()],
+                integer(plugin.current_generation.unwrap_or(0)),
+            )?;
+            push(
+                MetricName::PluginLifecycleState,
+                vec![
+                    plugin_label.clone(),
+                    Label::new(LabelKey::State, plugin.state.as_str())
+                        .map_err(|error| error.to_string())?,
+                ],
+                1,
+            )?;
+            push(
+                MetricName::PluginReadinessLatencyMillis,
+                vec![plugin_label],
+                0,
+            )?;
+        }
+        Ok(samples)
+    }
+}
+
+fn health_name(status: HealthStatus) -> &'static str {
+    match status {
+        HealthStatus::NotLive => "not_live",
+        HealthStatus::NotReady => "not_ready",
+        HealthStatus::Degraded => "degraded",
+        HealthStatus::Ready => "ready",
+    }
+}
+
+fn integer(value: impl TryInto<i64>) -> i64 {
+    value.try_into().unwrap_or(i64::MAX)
 }
 
 /// Renders validated samples in deterministic Prometheus text format.

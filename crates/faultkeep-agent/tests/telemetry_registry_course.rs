@@ -1,12 +1,12 @@
-//! Incremental test coverage for the bounded metric registry and health.
+//! Incremental test coverage for bounded telemetry and production health.
 //!
 //! The full `telemetry_health.rs` suite replaces this file once the
-//! production exporter and observability catalog land.
+//! default observability catalog lands.
 
 use faultkeep_agent::telemetry::{
     AgentHealth, Collector, CollectorOutcome, HealthStatus, Label, LabelKey, MetricName,
-    MetricSample, PluginHealth, TelemetryError, TelemetryLimits, TelemetryRegistry,
-    render_prometheus,
+    MetricSample, PluginHealth, PluginObservation, PluginState, ProductionObservation,
+    ProductionTelemetry, TelemetryError, TelemetryLimits, TelemetryRegistry, render_prometheus,
 };
 use std::{
     num::NonZeroUsize,
@@ -167,4 +167,119 @@ fn prometheus_rendering_is_grouped_and_escaped() {
         render_prometheus(&samples),
         "faultkeep_ipc_connections{plugin=\"a\\\\b\\\"c\"} 2\nfaultkeep_ipc_stale_total 4\n"
     );
+}
+
+#[test]
+fn production_export_is_bounded_redacted_and_covers_every_subsystem() {
+    let telemetry =
+        ProductionTelemetry::new(2, Duration::from_secs(1)).expect("valid production telemetry");
+    telemetry.set_listener_usable(true);
+    telemetry
+        .record_reconciliation(
+            ProductionObservation {
+                runtime_runnable: 2,
+                runtime_mailbox_depth: 1,
+                runtime_poll_latency_micros: 345,
+                driver_in_flight: 1,
+                ipc_connections: 1,
+                ipc_pending_requests: 1,
+                desired_plugins: vec![PluginObservation {
+                    plugin: "worker-a".to_owned(),
+                    desired_generation: 7,
+                    current_generation: Some(7),
+                    state: PluginState::Ready,
+                    healthy: true,
+                }],
+            },
+            Duration::from_millis(12),
+        )
+        .expect("bounded observation");
+    let output = telemetry.render_prometheus().expect("bounded scrape");
+
+    for required in [
+        "faultkeep_runtime_runnable 2",
+        "faultkeep_runtime_poll_latency_microseconds 345",
+        "faultkeep_driver_in_flight{driver=\"completion\"} 1",
+        "faultkeep_plugin_lifecycle_state{plugin=\"worker-a\",state=\"ready\"} 1",
+        "faultkeep_ipc_connections 1",
+        "faultkeep_sync_attempts_total 0",
+        "faultkeep_agent_reconciliation_duration_milliseconds 12",
+        "faultkeep_agent_health_status{state=\"ready\"} 1",
+    ] {
+        assert!(output.contains(required), "missing metric: {required}");
+    }
+    assert!(!output.contains("request_id"));
+    assert!(!output.contains("secret"));
+    assert!(output.lines().count() <= 40);
+
+    let excessive = ProductionObservation {
+        desired_plugins: vec![
+            PluginObservation {
+                plugin: "worker-a".to_owned(),
+                desired_generation: 1,
+                current_generation: None,
+                state: PluginState::Starting,
+                healthy: false,
+            },
+            PluginObservation {
+                plugin: "worker-b".to_owned(),
+                desired_generation: 1,
+                current_generation: None,
+                state: PluginState::Starting,
+                healthy: false,
+            },
+            PluginObservation {
+                plugin: "worker-c".to_owned(),
+                desired_generation: 1,
+                current_generation: None,
+                state: PluginState::Starting,
+                healthy: false,
+            },
+        ],
+        ..ProductionObservation::default()
+    };
+    assert_eq!(
+        telemetry.record_reconciliation(excessive, Duration::from_millis(1)),
+        Err(TelemetryError::InvalidProductionState)
+    );
+}
+
+#[test]
+fn production_health_fails_closed_and_recovers_from_subsystem_state() {
+    let telemetry =
+        ProductionTelemetry::new(1, Duration::from_millis(20)).expect("valid production telemetry");
+    assert_eq!(telemetry.health(Instant::now()), HealthStatus::NotReady);
+
+    telemetry.set_listener_usable(true);
+    telemetry
+        .record_reconciliation(ProductionObservation::default(), Duration::from_millis(1))
+        .expect("initial reconciliation");
+    assert_eq!(telemetry.health(Instant::now()), HealthStatus::Ready);
+
+    telemetry.set_listener_usable(false);
+    assert_eq!(telemetry.health(Instant::now()), HealthStatus::NotReady);
+    telemetry.set_listener_usable(true);
+    telemetry
+        .record_reconciliation(
+            ProductionObservation {
+                desired_plugins: vec![PluginObservation {
+                    plugin: "worker-a".to_owned(),
+                    desired_generation: 2,
+                    current_generation: None,
+                    state: PluginState::Failed,
+                    healthy: false,
+                }],
+                ..ProductionObservation::default()
+            },
+            Duration::from_millis(1),
+        )
+        .expect("degraded reconciliation");
+    assert_eq!(telemetry.health(Instant::now()), HealthStatus::Degraded);
+
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(telemetry.health(Instant::now()), HealthStatus::NotLive);
+    telemetry
+        .record_reconciliation(ProductionObservation::default(), Duration::from_millis(1))
+        .expect("recovered reconciliation");
+    assert_eq!(telemetry.health(Instant::now()), HealthStatus::Ready);
 }
