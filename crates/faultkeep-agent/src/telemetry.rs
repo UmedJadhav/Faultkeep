@@ -953,3 +953,215 @@ pub fn group_samples(samples: &[MetricSample]) -> BTreeMap<MetricName, Vec<&Metr
     }
     grouped
 }
+
+/// Aggregation applied by an executable dashboard or alert query.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueryAggregation {
+    /// Latest gauge value.
+    Latest,
+    /// Per-second counter increase over a bounded window.
+    Rate,
+    /// Maximum observed value over a bounded window.
+    Maximum,
+}
+
+/// Typed dashboard panel that can only reference a stable metric.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DashboardPanel {
+    /// Stable, bounded panel identifier.
+    pub name: &'static str,
+    /// Metric queried by the panel.
+    pub metric: MetricName,
+    /// Query aggregation.
+    pub aggregation: QueryAggregation,
+    /// Bounded lookback window.
+    pub window: Duration,
+}
+
+/// Comparison used by an alert rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AlertComparison {
+    /// Alert when a value exceeds the threshold.
+    GreaterThan,
+    /// Alert when a value is below the threshold.
+    LessThan,
+}
+
+/// Typed alert rule over a stable metric and bounded evaluation window.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AlertRule {
+    /// Stable, bounded rule identifier.
+    pub name: &'static str,
+    /// Metric evaluated by the rule.
+    pub metric: MetricName,
+    /// Query aggregation.
+    pub aggregation: QueryAggregation,
+    /// Threshold comparison.
+    pub comparison: AlertComparison,
+    /// Integer threshold.
+    pub threshold: i64,
+    /// Bounded evaluation window.
+    pub window: Duration,
+}
+
+/// Executable default observability catalog.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObservabilityCatalog {
+    /// Dashboard panels.
+    pub panels: Vec<DashboardPanel>,
+    /// Alert rules.
+    pub alerts: Vec<AlertRule>,
+}
+
+impl ObservabilityCatalog {
+    /// Builds the bounded default operational catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a name or evaluation window exceeds fixed bounds.
+    pub fn defaults() -> Result<Self, TelemetryError> {
+        let minute = Duration::from_secs(60);
+        let five_minutes = Duration::from_secs(300);
+        let catalog = Self {
+            panels: vec![
+                panel(
+                    "runtime-saturation",
+                    MetricName::RuntimeRunnable,
+                    QueryAggregation::Maximum,
+                    minute,
+                ),
+                panel(
+                    "ipc-timeout-stale",
+                    MetricName::IpcTimeoutTotal,
+                    QueryAggregation::Rate,
+                    five_minutes,
+                ),
+                panel(
+                    "sync-publish-rollback",
+                    MetricName::SyncRollbackTotal,
+                    QueryAggregation::Rate,
+                    five_minutes,
+                ),
+                panel(
+                    "reconciliation-errors",
+                    MetricName::AgentReconciliationErrorsTotal,
+                    QueryAggregation::Rate,
+                    five_minutes,
+                ),
+                panel(
+                    "readiness-degraded",
+                    MetricName::AgentHealthStatus,
+                    QueryAggregation::Latest,
+                    minute,
+                ),
+            ],
+            alerts: vec![
+                alert(
+                    "runtime-saturation-sustained",
+                    MetricName::RuntimeRunnable,
+                    QueryAggregation::Maximum,
+                    AlertComparison::GreaterThan,
+                    10_000,
+                    five_minutes,
+                ),
+                alert(
+                    "ipc-timeouts",
+                    MetricName::IpcTimeoutTotal,
+                    QueryAggregation::Rate,
+                    AlertComparison::GreaterThan,
+                    0,
+                    five_minutes,
+                ),
+                alert(
+                    "ipc-stale-messages",
+                    MetricName::IpcStaleTotal,
+                    QueryAggregation::Rate,
+                    AlertComparison::GreaterThan,
+                    0,
+                    five_minutes,
+                ),
+                alert(
+                    "sync-rollbacks",
+                    MetricName::SyncRollbackTotal,
+                    QueryAggregation::Rate,
+                    AlertComparison::GreaterThan,
+                    0,
+                    five_minutes,
+                ),
+                alert(
+                    "reconciliation-errors",
+                    MetricName::AgentReconciliationErrorsTotal,
+                    QueryAggregation::Rate,
+                    AlertComparison::GreaterThan,
+                    0,
+                    five_minutes,
+                ),
+                alert(
+                    "agent-not-ready",
+                    MetricName::AgentHealthStatus,
+                    QueryAggregation::Latest,
+                    AlertComparison::LessThan,
+                    1,
+                    minute,
+                ),
+            ],
+        };
+        catalog.validate()?;
+        Ok(catalog)
+    }
+
+    fn validate(&self) -> Result<(), TelemetryError> {
+        const MAXIMUM_WINDOW: Duration = Duration::from_secs(86_400);
+        let valid = self
+            .panels
+            .iter()
+            .map(|panel| (panel.name, panel.window))
+            .chain(self.alerts.iter().map(|alert| (alert.name, alert.window)))
+            .all(|(name, window)| {
+                !name.is_empty()
+                    && name.len() <= 63
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                    })
+                    && !window.is_zero()
+                    && window <= MAXIMUM_WINDOW
+            });
+        if valid {
+            Ok(())
+        } else {
+            Err(TelemetryError::InvalidCatalog)
+        }
+    }
+}
+
+fn panel(
+    name: &'static str,
+    metric: MetricName,
+    aggregation: QueryAggregation,
+    window: Duration,
+) -> DashboardPanel {
+    DashboardPanel {
+        name,
+        metric,
+        aggregation,
+        window,
+    }
+}
+
+fn alert(
+    name: &'static str,
+    metric: MetricName,
+    aggregation: QueryAggregation,
+    comparison: AlertComparison,
+    threshold: i64,
+    window: Duration,
+) -> AlertRule {
+    AlertRule {
+        name,
+        metric,
+        aggregation,
+        comparison,
+        threshold,
+        window,
+    }
+}

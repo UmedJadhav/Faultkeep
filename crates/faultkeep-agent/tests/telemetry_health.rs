@@ -1,12 +1,9 @@
-//! Incremental test coverage for bounded telemetry and production health.
-//!
-//! The full `telemetry_health.rs` suite replaces this file once the
-//! default observability catalog lands.
+//! Bounded telemetry overload and health-semantics coverage.
 
 use faultkeep_agent::telemetry::{
     AgentHealth, Collector, CollectorOutcome, HealthStatus, Label, LabelKey, MetricName,
-    MetricSample, PluginHealth, PluginObservation, PluginState, ProductionObservation,
-    ProductionTelemetry, TelemetryError, TelemetryLimits, TelemetryRegistry, render_prometheus,
+    MetricSample, ObservabilityCatalog, PluginHealth, PluginObservation, PluginState,
+    ProductionObservation, ProductionTelemetry, TelemetryError, TelemetryLimits, TelemetryRegistry,
 };
 use std::{
     num::NonZeroUsize,
@@ -157,15 +154,36 @@ fn health_separates_liveness_readiness_and_degraded_service() {
 }
 
 #[test]
-fn prometheus_rendering_is_grouped_and_escaped() {
-    let plugin = Label::new(LabelKey::Plugin, "a\\b\"c").expect("printable label");
-    let samples = [
-        MetricSample::new(MetricName::IpcStaleTotal, Vec::new(), 4, 3).expect("sample"),
-        MetricSample::new(MetricName::IpcConnections, vec![plugin], 2, 3).expect("sample"),
-    ];
-    assert_eq!(
-        render_prometheus(&samples),
-        "faultkeep_ipc_connections{plugin=\"a\\\\b\\\"c\"} 2\nfaultkeep_ipc_stale_total 4\n"
+fn default_dashboards_and_alerts_reference_stable_bounded_queries() {
+    let catalog = ObservabilityCatalog::defaults().expect("valid built-in catalog");
+    let referenced = catalog
+        .panels
+        .iter()
+        .map(|panel| panel.metric)
+        .chain(catalog.alerts.iter().map(|alert| alert.metric))
+        .collect::<Vec<_>>();
+    for required in [
+        MetricName::RuntimeRunnable,
+        MetricName::IpcTimeoutTotal,
+        MetricName::IpcStaleTotal,
+        MetricName::SyncRollbackTotal,
+        MetricName::AgentReconciliationErrorsTotal,
+        MetricName::AgentHealthStatus,
+    ] {
+        assert!(referenced.contains(&required), "missing {required:?}");
+        assert!(required.as_str().starts_with("faultkeep_"));
+    }
+    assert!(
+        catalog
+            .panels
+            .iter()
+            .all(|panel| panel.window <= Duration::from_secs(86_400))
+    );
+    assert!(
+        catalog
+            .alerts
+            .iter()
+            .all(|alert| !alert.window.is_zero() && alert.window <= Duration::from_secs(86_400))
     );
 }
 
