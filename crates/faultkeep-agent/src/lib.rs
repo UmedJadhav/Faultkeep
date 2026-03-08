@@ -14,3 +14,4 @@ pub mod protocol;
 pub mod resources;
 pub mod routing;
 pub mod sync_handshake;
+pub mod telemetry;
