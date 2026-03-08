@@ -20,6 +20,8 @@ const READY_FILE: &str = "agent.ready";
 const PROGRESS_FILE: &str = "agent.activation";
 const DISABLED_FILE: &str = ".disabled";
 const REMOVE_FILE: &str = ".remove";
+const REMOVAL_COMPLETE_FILE: &str = "removal.complete";
+const MUTABLE_DIRECTORY: &str = "state";
 static NEXT_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(1);
 
 /// Serializable generation used by durable handshake metadata.
@@ -159,6 +161,46 @@ pub enum AgentActivationStep {
     Published,
     /// The prior process generation was fully reaped.
     Retired,
+}
+
+/// Operator policy for mutable state during removal.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum MutableDataPolicy {
+    /// Preserve operator-designated mutable state.
+    Preserve,
+    /// Remove mutable state explicitly.
+    Delete,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RemovalIntent {
+    schema_version: u32,
+    mutable_data: MutableDataPolicy,
+}
+
+/// Reconciliation decision derived from durable truth.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HandshakeAction {
+    /// No pending durable work.
+    Noop,
+    /// Plugin must remain stopped; activation intent is ignored while disabled.
+    EnsureDisabled,
+    /// Start or inspect this exact release and generation.
+    Activate(ActivationIntent),
+    /// Exact activation already has a matching agent-owned readiness marker.
+    Ready(ReadyMarker),
+    /// Remove process/release pointers according to mutable-data policy.
+    Remove(MutableDataPolicy),
+}
+
+/// Result of recording agent readiness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadyWrite {
+    /// Marker changed to the requested release and generation.
+    Written,
+    /// An identical marker already existed.
+    Unchanged,
 }
 
 /// Durable per-plugin handshake root.
@@ -340,6 +382,258 @@ impl HandshakeStore {
         update_marker(&directory.join(DISABLED_FILE), disabled)
     }
 
+    /// Sync-owned operation that records an explicit removal policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an unsafe-identifier or filesystem error.
+    pub fn sync_request_removal(
+        &self,
+        plugin: &str,
+        mutable_data: MutableDataPolicy,
+    ) -> Result<bool, HandshakeError> {
+        let directory = self.sync_plugin_directory(plugin)?;
+        fs::create_dir_all(&directory).map_err(HandshakeError::Io)?;
+        let requested = RemovalIntent {
+            schema_version: 1,
+            mutable_data,
+        };
+        let path = directory.join(REMOVE_FILE);
+        if read_json::<RemovalIntent>(&path)?.as_ref() == Some(&requested) {
+            return Ok(false);
+        }
+        write_json(&path, &requested)?;
+        Ok(true)
+    }
+
+    /// Agent-owned scan of durable intent and readiness.
+    ///
+    /// Signals and RPC notifications are unnecessary for correctness because a
+    /// startup or periodic scan produces the same action.
+    ///
+    /// # Errors
+    ///
+    /// Rejects corrupt metadata and unsafe plugin identifiers.
+    pub fn agent_scan(&self, plugin: &str) -> Result<HandshakeAction, HandshakeError> {
+        let sync_directory = self.sync_plugin_directory(plugin)?;
+        let agent_directory = self.agent_plugin_directory(plugin)?;
+        let removal = read_json::<RemovalIntent>(&sync_directory.join(REMOVE_FILE))?;
+        let completion = agent_directory.join(REMOVAL_COMPLETE_FILE);
+        if marker_exists(&completion)? {
+            if removal.is_some() {
+                return Ok(HandshakeAction::Noop);
+            }
+            update_marker(&completion, false)?;
+        }
+        if let Some(removal) = removal {
+            return Ok(HandshakeAction::Remove(removal.mutable_data));
+        }
+        if marker_exists(&sync_directory.join(DISABLED_FILE))? {
+            return Ok(HandshakeAction::EnsureDisabled);
+        }
+        let transaction = read_transaction(&sync_directory, &agent_directory)?;
+        let Some(intent) = transaction.intent else {
+            return Ok(HandshakeAction::Noop);
+        };
+        match (transaction.ready, transaction.agent) {
+            (Some(ready), Some(progress))
+                if ready.release == intent.release
+                    && ready.generation == intent.generation
+                    && progress.generation == intent.generation
+                    && progress.step >= AgentActivationStep::Published =>
+            {
+                Ok(HandshakeAction::Ready(ready))
+            }
+            (Some(ready), _) if ready.generation > intent.generation => {
+                Err(HandshakeError::MixedGeneration)
+            }
+            _ => Ok(HandshakeAction::Activate(intent)),
+        }
+    }
+
+    /// Agent-owned operation that records exact authenticated readiness.
+    ///
+    /// The release and generation must match current sync-owned intent. The sync
+    /// side has no API that can clear this marker.
+    ///
+    /// # Errors
+    ///
+    /// Rejects missing/mismatched intent, disabled/removal state, or filesystem errors.
+    pub fn agent_mark_ready(
+        &self,
+        plugin: &str,
+        release: &ReleaseId,
+        generation: Generation,
+    ) -> Result<ReadyWrite, HandshakeError> {
+        let sync_directory = self.sync_plugin_directory(plugin)?;
+        let agent_directory = self.agent_plugin_directory(plugin)?;
+        fs::create_dir_all(&agent_directory).map_err(HandshakeError::Io)?;
+        if marker_exists(&sync_directory.join(DISABLED_FILE))?
+            || marker_exists(&sync_directory.join(REMOVE_FILE))?
+        {
+            return Err(HandshakeError::Disabled);
+        }
+        let intent = read_json::<ActivationIntent>(&sync_directory.join(INTENT_FILE))?
+            .ok_or(HandshakeError::MissingIntent)?;
+        if intent.release != *release || intent.generation.generation() != generation {
+            return Err(HandshakeError::IntentMismatch);
+        }
+        let progress = read_json::<ActivationProgress>(&agent_directory.join(PROGRESS_FILE))?
+            .ok_or(HandshakeError::InvalidTransition)?;
+        validate_schema(progress.schema_version)?;
+        if progress.release != *release
+            || progress.generation.generation() != generation
+            || progress.step < AgentActivationStep::Ready
+        {
+            return Err(HandshakeError::InvalidTransition);
+        }
+        let ready = ReadyMarker {
+            schema_version: 1,
+            release: release.clone(),
+            generation: DurableGeneration::from_generation(generation),
+        };
+        let path = agent_directory.join(READY_FILE);
+        if read_json::<ReadyMarker>(&path)?.as_ref() == Some(&ready) {
+            return Ok(ReadyWrite::Unchanged);
+        }
+        write_json(&path, &ready)?;
+        Ok(ReadyWrite::Written)
+    }
+
+    /// Persists one monotonic runtime activation step.
+    ///
+    /// Repeating an already completed step is harmless. A newer durable step
+    /// is never moved backwards, including when recovery repeats launch work.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a step that does not match current durable intent, mixed
+    /// generations, disabled or removing state, and filesystem failures.
+    pub fn agent_record_activation_step(
+        &self,
+        plugin: &str,
+        release: &ReleaseId,
+        generation: Generation,
+        step: AgentActivationStep,
+    ) -> Result<bool, HandshakeError> {
+        let sync_directory = self.sync_plugin_directory(plugin)?;
+        let agent_directory = self.agent_plugin_directory(plugin)?;
+        fs::create_dir_all(&agent_directory).map_err(HandshakeError::Io)?;
+        if marker_exists(&sync_directory.join(DISABLED_FILE))?
+            || marker_exists(&sync_directory.join(REMOVE_FILE))?
+        {
+            return Err(HandshakeError::Disabled);
+        }
+        let intent = read_json::<ActivationIntent>(&sync_directory.join(INTENT_FILE))?
+            .ok_or(HandshakeError::MissingIntent)?;
+        if intent.release != *release || intent.generation.generation() != generation {
+            return Err(HandshakeError::IntentMismatch);
+        }
+        let path = agent_directory.join(PROGRESS_FILE);
+        if let Some(existing) = read_json::<ActivationProgress>(&path)? {
+            validate_schema(existing.schema_version)?;
+            if existing.generation > intent.generation {
+                return Err(HandshakeError::MixedGeneration);
+            }
+            if existing.generation == intent.generation {
+                if existing.release != *release {
+                    return Err(HandshakeError::IntentMismatch);
+                }
+                if existing.step >= step {
+                    return Ok(false);
+                }
+                if agent_successor(existing.step) != Some(step) {
+                    return Err(HandshakeError::InvalidTransition);
+                }
+            } else if step != AgentActivationStep::Launched {
+                return Err(HandshakeError::InvalidTransition);
+            }
+        } else if step != AgentActivationStep::Launched {
+            return Err(HandshakeError::InvalidTransition);
+        }
+        if step == AgentActivationStep::Published {
+            let ready = read_json::<ReadyMarker>(&agent_directory.join(READY_FILE))?
+                .ok_or(HandshakeError::InvalidTransition)?;
+            validate_schema(ready.schema_version)?;
+            if ready.release != *release || ready.generation.generation() != generation {
+                return Err(HandshakeError::IntentMismatch);
+            }
+        }
+        write_json(
+            &path,
+            &ActivationProgress {
+                schema_version: 1,
+                release: release.clone(),
+                generation: DurableGeneration::from_generation(generation),
+                step,
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Reads durable runtime progress for recovery diagnostics.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unsafe identifiers, unsupported schemas, and corrupt state.
+    pub fn agent_activation_progress(
+        &self,
+        plugin: &str,
+    ) -> Result<Option<ActivationProgress>, HandshakeError> {
+        let directory = self.agent_plugin_directory(plugin)?;
+        let progress = read_json::<ActivationProgress>(&directory.join(PROGRESS_FILE))?;
+        if let Some(record) = &progress {
+            validate_schema(record.schema_version)?;
+        }
+        Ok(progress)
+    }
+
+    /// Agent-owned completion of a removal after the process has exited.
+    ///
+    /// Immutable releases are never mutated here. Mutable state is preserved
+    /// unless the operator explicitly selected [`MutableDataPolicy::Delete`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing intent, unsafe state, or filesystem failure.
+    pub fn agent_complete_removal(&self, plugin: &str) -> Result<(), HandshakeError> {
+        let sync_plugin = self.sync_plugin_directory(plugin)?;
+        let agent_directory = self.agent_plugin_directory(plugin)?;
+        fs::create_dir_all(&agent_directory).map_err(HandshakeError::Io)?;
+        let removal = read_json::<RemovalIntent>(&sync_plugin.join(REMOVE_FILE))?
+            .ok_or(HandshakeError::MissingRemovalIntent)?;
+        remove_if_file(&agent_directory.join(READY_FILE))?;
+        remove_if_file(&agent_directory.join(PROGRESS_FILE))?;
+        if removal.mutable_data == MutableDataPolicy::Delete {
+            let mutable = agent_directory.join(MUTABLE_DIRECTORY);
+            match fs::symlink_metadata(&mutable) {
+                Ok(metadata) if metadata.file_type().is_dir() => {
+                    fs::remove_dir_all(mutable).map_err(HandshakeError::Io)?;
+                }
+                Ok(_) => return Err(HandshakeError::UnsafeMutableState),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(HandshakeError::Io(error)),
+            }
+        }
+        update_marker(&agent_directory.join(REMOVAL_COMPLETE_FILE), true)?;
+        sync_directory(&agent_directory)
+    }
+
+    /// Synchronizer-owned finalization after the agent durably confirms process removal.
+    pub fn sync_finalize_completed_removal(&self, plugin: &str) -> Result<bool, HandshakeError> {
+        let sync_plugin = self.sync_plugin_directory(plugin)?;
+        let agent_directory = self.agent_plugin_directory(plugin)?;
+        if !marker_exists(&agent_directory.join(REMOVAL_COMPLETE_FILE))? {
+            return Ok(false);
+        }
+        if !marker_exists(&sync_plugin.join(REMOVE_FILE))? {
+            return Err(HandshakeError::MissingRemovalIntent);
+        }
+        fs::remove_dir_all(&sync_plugin).map_err(HandshakeError::Io)?;
+        sync_directory(&self.sync_root)?;
+        Ok(true)
+    }
+
     /// Immutable release root, exposed read-only by API design.
     #[must_use]
     pub fn immutable_releases_root(&self) -> &Path {
@@ -374,6 +668,15 @@ fn plugin_directory_at(root: &Path, plugin: &str) -> Result<PathBuf, HandshakeEr
         Err(error) => return Err(HandshakeError::Io(error)),
     }
     Ok(directory)
+}
+
+const fn agent_successor(step: AgentActivationStep) -> Option<AgentActivationStep> {
+    match step {
+        AgentActivationStep::Launched => Some(AgentActivationStep::Ready),
+        AgentActivationStep::Ready => Some(AgentActivationStep::Published),
+        AgentActivationStep::Published => Some(AgentActivationStep::Retired),
+        AgentActivationStep::Retired => None,
+    }
 }
 
 fn validate_schema(schema_version: u32) -> Result<(), HandshakeError> {
@@ -544,6 +847,17 @@ fn marker_exists(path: &Path) -> Result<bool, HandshakeError> {
         Ok(metadata) if metadata.file_type().is_file() => Ok(true),
         Ok(_) => Err(HandshakeError::UnsafePath),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(HandshakeError::Io(error)),
+    }
+}
+
+fn remove_if_file(path: &Path) -> Result<(), HandshakeError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            fs::remove_file(path).map_err(HandshakeError::Io)
+        }
+        Ok(_) => Err(HandshakeError::UnsafePath),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(HandshakeError::Io(error)),
     }
 }
