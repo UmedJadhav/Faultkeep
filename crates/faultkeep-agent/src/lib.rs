@@ -15,3 +15,4 @@ pub mod resources;
 pub mod routing;
 pub mod sync_handshake;
 pub mod telemetry;
+pub mod worker_runtime;
