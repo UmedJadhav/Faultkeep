@@ -12,11 +12,34 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(unix)]
+use std::{
+    os::unix::net::UnixListener,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+#[cfg(unix)]
+use crate::{
+    admission::{
+        AdmissionRegistry, AdmittedIdentity, PeerCredentials, SocketAccessPolicy,
+        validate_socket_access,
+    },
+    protocol::{
+        DecodedMessageKind, Envelope, FrameDecoder, FrameEncoder, MessageKind,
+        ProtocolCompatibility, ProtocolLimits,
+    },
+};
+
 /// Maximum framed gateway message.
 pub const MAX_INVOCATION_FRAME_BYTES: usize = 64 * 1024;
 /// Maximum gateway identities configured on one worker.
 pub const MAX_GATEWAY_IDENTITIES: usize = 64;
-
+#[cfg(unix)]
+static NEXT_RUNTIME_REQUEST: AtomicU64 = AtomicU64::new(1);
 /// Validated gateway SPKI SHA-256 allow-list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GatewayAllowList(BTreeSet<String>);
@@ -130,6 +153,30 @@ pub struct AdmittedInvocation {
     pub request: InvocationRequest,
 }
 
+/// Versioned response returned through the authenticated SDK bridge.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvocationResponse {
+    /// Wire schema.
+    pub schema_version: u16,
+    /// Request correlation identity.
+    pub request_id: String,
+    /// Invocation identity.
+    pub invocation_id: String,
+    /// Placement identity.
+    pub placement_id: String,
+    /// Placement generation fence.
+    pub placement_generation: u64,
+    /// Controller epoch fence.
+    pub controller_epoch: u64,
+    /// Node session epoch fence.
+    pub node_session_epoch: u64,
+    /// Application status code.
+    pub status_code: u16,
+    /// Bounded response bytes.
+    pub body: Vec<u8>,
+}
+
 /// Secret bytes with redacted diagnostics and zeroing on drop.
 pub struct GenerationSecret(Vec<u8>);
 
@@ -241,6 +288,26 @@ fn validate_fence(fence: &InvocationFence) -> Result<(), WorkerRuntimeError> {
     }
 }
 
+fn validate_response(
+    response: &InvocationResponse,
+    request: &InvocationRequest,
+) -> Result<(), WorkerRuntimeError> {
+    if response.schema_version != 1
+        || response.request_id != request.request_id
+        || response.invocation_id != request.invocation_id
+        || response.placement_id != request.placement_id
+        || response.placement_generation != request.placement_generation
+        || response.controller_epoch != request.controller_epoch
+        || response.node_session_epoch != request.node_session_epoch
+        || !(100..=599).contains(&response.status_code)
+        || response.body.len() > MAX_INVOCATION_FRAME_BYTES / 2
+    {
+        Err(WorkerRuntimeError::StaleFence)
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 struct CanonicalRequest<'a> {
     schema_version: u16,
@@ -333,6 +400,315 @@ impl GenerationSecretFile {
 impl Drop for GenerationSecretFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Owned authenticated SDK registration socket for one workload generation.
+#[cfg(unix)]
+pub struct SdkRegistrationListener {
+    listener: UnixListener,
+    directory: PathBuf,
+    socket: PathBuf,
+}
+
+/// Authenticated SDK stream retained for invocation bridging.
+#[cfg(unix)]
+pub struct AuthenticatedSdkStream {
+    identity: AdmittedIdentity,
+    stream: Mutex<std::os::unix::net::UnixStream>,
+    limits: ProtocolLimits,
+}
+
+#[cfg(unix)]
+impl AuthenticatedSdkStream {
+    /// Performs a correlated health exchange on the authenticated generation.
+    ///
+    /// Authentication alone is deliberately insufficient for readiness: the
+    /// peer must acknowledge this keepalive within the manifest health budget.
+    pub fn probe_health(&self, timeout: Duration) -> Result<(), WorkerRuntimeError> {
+        let request_id = NEXT_RUNTIME_REQUEST.fetch_add(1, Ordering::Relaxed);
+        let mut envelope = Envelope::current();
+        envelope.plugin_id = self.identity.plugin.as_str().to_owned();
+        envelope.generation = self.identity.generation.get();
+        envelope.request_id = request_id;
+        envelope.message_kind = MessageKind::Keepalive as i32;
+        envelope.payload_type = "faultkeep.health.v1".to_owned();
+        let frame = FrameEncoder::new(ProtocolCompatibility::default(), self.limits)
+            .and_then(|encoder| encoder.encode(&envelope))
+            .map_err(|_| WorkerRuntimeError::MalformedFrame)?;
+        let mut stream = self
+            .stream
+            .lock()
+            .map_err(|_| WorkerRuntimeError::ListenerStopped)?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(WorkerRuntimeError::Io)?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(WorkerRuntimeError::Io)?;
+        use std::io::{Read as _, Write as _};
+        stream
+            .write_all(&frame)
+            .and_then(|()| stream.flush())
+            .map_err(WorkerRuntimeError::Io)?;
+        let mut decoder = FrameDecoder::new(ProtocolCompatibility::default(), self.limits)
+            .map_err(|_| WorkerRuntimeError::MalformedFrame)?;
+        let mut buffer = [0_u8; 4096];
+        let response = loop {
+            let count = stream.read(&mut buffer).map_err(WorkerRuntimeError::Io)?;
+            if count == 0 {
+                return Err(WorkerRuntimeError::MalformedFrame);
+            }
+            let frames = decoder
+                .feed(&buffer[..count])
+                .map_err(|_| WorkerRuntimeError::MalformedFrame)?;
+            if frames.len() > 1 {
+                return Err(WorkerRuntimeError::MalformedFrame);
+            }
+            if let Some(response) = frames.into_iter().next() {
+                break response;
+            }
+        };
+        if response.kind() != DecodedMessageKind::Known(MessageKind::Keepalive)
+            || response.plugin_id != self.identity.plugin.as_str()
+            || response.generation != self.identity.generation.get()
+            || response.request_id != request_id
+            || response.payload_type != "faultkeep.health.v1"
+            || !response.payload_bytes.is_empty()
+        {
+            return Err(WorkerRuntimeError::StaleFence);
+        }
+        Ok(())
+    }
+
+    /// Invokes the authenticated exact-generation SDK peer.
+    pub fn invoke(
+        &self,
+        request: &InvocationRequest,
+        now_unix_ms: u64,
+    ) -> Result<InvocationResponse, WorkerRuntimeError> {
+        if request.deadline_unix_ms <= now_unix_ms {
+            return Err(WorkerRuntimeError::DeadlineExpired);
+        }
+        let mut envelope = Envelope::current();
+        envelope.plugin_id = self.identity.plugin.as_str().to_owned();
+        envelope.generation = self.identity.generation.get();
+        envelope.request_id = u64::from_be_bytes(
+            Sha256::digest(request.request_id.as_bytes())[..8]
+                .try_into()
+                .map_err(|_| WorkerRuntimeError::InvalidRequest)?,
+        );
+        envelope.message_kind = MessageKind::Request as i32;
+        envelope.deadline_unix_ms = request.deadline_unix_ms;
+        envelope.payload_type = "faultkeep.invocation.v1".to_owned();
+        envelope.payload_bytes =
+            serde_json::to_vec(request).map_err(|_| WorkerRuntimeError::InvalidRequest)?;
+        let frame = FrameEncoder::new(ProtocolCompatibility::default(), self.limits)
+            .and_then(|encoder| encoder.encode(&envelope))
+            .map_err(|_| WorkerRuntimeError::MalformedFrame)?;
+        let timeout = Duration::from_millis(request.deadline_unix_ms.saturating_sub(now_unix_ms))
+            .min(Duration::from_secs(60));
+        let mut stream = self
+            .stream
+            .lock()
+            .map_err(|_| WorkerRuntimeError::ListenerStopped)?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(WorkerRuntimeError::Io)?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(WorkerRuntimeError::Io)?;
+        use std::io::{Read as _, Write as _};
+        stream
+            .write_all(&frame)
+            .and_then(|()| stream.flush())
+            .map_err(WorkerRuntimeError::Io)?;
+        let mut decoder = FrameDecoder::new(ProtocolCompatibility::default(), self.limits)
+            .map_err(|_| WorkerRuntimeError::MalformedFrame)?;
+        let mut buffer = [0_u8; 4096];
+        let response_envelope = loop {
+            let count = stream.read(&mut buffer).map_err(WorkerRuntimeError::Io)?;
+            if count == 0 {
+                return Err(WorkerRuntimeError::MalformedFrame);
+            }
+            let frames = decoder
+                .feed(&buffer[..count])
+                .map_err(|_| WorkerRuntimeError::MalformedFrame)?;
+            if frames.len() > 1 {
+                return Err(WorkerRuntimeError::MalformedFrame);
+            }
+            if let Some(response) = frames.into_iter().next() {
+                break response;
+            }
+        };
+        if response_envelope.kind() != DecodedMessageKind::Known(MessageKind::Response)
+            || response_envelope.plugin_id != self.identity.plugin.as_str()
+            || response_envelope.generation != self.identity.generation.get()
+            || response_envelope.request_id != envelope.request_id
+            // The typed SDK intentionally uses one operation type for both
+            // directions. Correlation and response structure are validated below.
+            || response_envelope.payload_type != "faultkeep.invocation.v1"
+        {
+            return Err(WorkerRuntimeError::StaleFence);
+        }
+        let response: InvocationResponse = serde_json::from_slice(&response_envelope.payload_bytes)
+            .map_err(|_| WorkerRuntimeError::InvalidRequest)?;
+        validate_response(&response, request)?;
+        Ok(response)
+    }
+}
+
+#[cfg(unix)]
+impl SdkRegistrationListener {
+    /// Creates a nonblocking bounded socket with exact owner and access mode.
+    pub fn bind(
+        directory: PathBuf,
+        socket_name: &str,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Self, WorkerRuntimeError> {
+        use rustix::{
+            fs::chown,
+            process::{Gid, Uid},
+        };
+        use std::os::unix::fs::PermissionsExt;
+        if !directory.is_absolute() || !valid_id(socket_name) {
+            return Err(WorkerRuntimeError::UnsafeSecretPath);
+        }
+        fs::create_dir(&directory).map_err(WorkerRuntimeError::Io)?;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o770))
+            .map_err(WorkerRuntimeError::Io)?;
+        chown(
+            &directory,
+            Some(Uid::from_raw(uid)),
+            Some(Gid::from_raw(gid)),
+        )
+        .map_err(|error| WorkerRuntimeError::Io(error.into()))?;
+        let socket = directory.join(socket_name);
+        let listener = UnixListener::bind(&socket).map_err(WorkerRuntimeError::Io)?;
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o660))
+            .map_err(WorkerRuntimeError::Io)?;
+        chown(&socket, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
+            .map_err(|error| WorkerRuntimeError::Io(error.into()))?;
+        validate_socket_access(
+            &directory,
+            &socket,
+            SocketAccessPolicy {
+                uid,
+                gid,
+                directory_mode: 0o770,
+                socket_mode: 0o660,
+            },
+        )
+        .map_err(|_| WorkerRuntimeError::UnsafeSecretPath)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(WorkerRuntimeError::Io)?;
+        Ok(Self {
+            listener,
+            directory,
+            socket,
+        })
+    }
+
+    /// Accepts and authenticates exactly one registration before the deadline.
+    pub fn admit_once(
+        &self,
+        registry: &AdmissionRegistry,
+        secret: &GenerationSecret,
+        deadline: Instant,
+    ) -> Result<AuthenticatedSdkStream, WorkerRuntimeError> {
+        let (mut stream, _) = loop {
+            match self.listener.accept() {
+                Ok(connection) => break connection,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(WorkerRuntimeError::DeadlineExpired);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(WorkerRuntimeError::Io(error)),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .map_err(WorkerRuntimeError::Io)?;
+        let peer = PeerCredentials::from_socket(&stream).map_err(WorkerRuntimeError::Io)?;
+        let registration_limits = ProtocolLimits {
+            max_frame_bytes: MAX_INVOCATION_FRAME_BYTES,
+            max_message_bytes: MAX_INVOCATION_FRAME_BYTES,
+            max_payload_bytes: 64,
+            max_identifier_bytes: 128,
+            max_trace_parent_bytes: 256,
+        };
+        let mut decoder = FrameDecoder::new(ProtocolCompatibility::default(), registration_limits)
+            .map_err(|_| WorkerRuntimeError::MalformedFrame)?;
+        let mut read = 0usize;
+        let mut buffer = [0_u8; 4096];
+        let envelope = loop {
+            use std::io::Read as _;
+            let count = stream.read(&mut buffer).map_err(WorkerRuntimeError::Io)?;
+            if count == 0 {
+                return Err(WorkerRuntimeError::MalformedFrame);
+            }
+            read = read
+                .checked_add(count)
+                .ok_or(WorkerRuntimeError::MalformedFrame)?;
+            if read > MAX_INVOCATION_FRAME_BYTES + 4 {
+                return Err(WorkerRuntimeError::MalformedFrame);
+            }
+            let frames = decoder
+                .feed(&buffer[..count])
+                .map_err(|_| WorkerRuntimeError::MalformedFrame)?;
+            if let Some(envelope) = frames.into_iter().next() {
+                break envelope;
+            }
+        };
+        if envelope.payload_type != "faultkeep.registration.hmac-sha256"
+            || envelope.payload_bytes.len() != 32
+        {
+            return Err(WorkerRuntimeError::InvalidProof);
+        }
+        let registration = format!("{}\0{}", envelope.plugin_id, envelope.generation);
+        hmac::verify(
+            &hmac::Key::new(hmac::HMAC_SHA256, secret.expose()),
+            registration.as_bytes(),
+            &envelope.payload_bytes,
+        )
+        .map_err(|_| WorkerRuntimeError::InvalidProof)?;
+        let identity = registry
+            .admit_envelope(&envelope, peer, Instant::now())
+            .map_err(|_| WorkerRuntimeError::Unauthorized)?;
+        let invocation_limits = ProtocolLimits {
+            max_frame_bytes: MAX_INVOCATION_FRAME_BYTES * 2,
+            max_message_bytes: MAX_INVOCATION_FRAME_BYTES * 2,
+            max_payload_bytes: MAX_INVOCATION_FRAME_BYTES,
+            max_identifier_bytes: 128,
+            max_trace_parent_bytes: 256,
+        };
+        Ok(AuthenticatedSdkStream {
+            identity,
+            stream: Mutex::new(stream),
+            limits: invocation_limits,
+        })
+    }
+
+    /// Returns the child-visible socket pathname.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.socket
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SdkRegistrationListener {
+    fn drop(&mut self) {
+        use std::os::unix::fs::FileTypeExt;
+        if fs::symlink_metadata(&self.socket).is_ok_and(|metadata| metadata.file_type().is_socket())
+        {
+            let _ = fs::remove_file(&self.socket);
+        }
+        let _ = fs::remove_dir(&self.directory);
     }
 }
 
