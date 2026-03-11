@@ -1,7 +1,4 @@
-//! Incremental test coverage for invocation admission and the SDK bridge.
-//!
-//! The full `worker_runtime.rs` suite replaces this file once the
-//! mTLS gateway listener lands.
+//! Worker invocation authentication, fencing, and bounded framing tests.
 
 #[cfg(target_os = "linux")]
 use faultkeep_agent::worker_runtime::InvocationResponse;

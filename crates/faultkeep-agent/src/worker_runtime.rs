@@ -1,26 +1,32 @@
 //! Bounded gateway invocation admission and per-generation SDK secret delivery.
 
 use ring::hmac;
+use rustls::{
+    RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    server::WebPkiClientVerifier,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-};
-
-#[cfg(unix)]
-use std::{
-    os::unix::net::UnixListener,
     sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread,
     time::{Duration, Instant},
 };
+use x509_parser::prelude::FromDer;
+
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
 
 #[cfg(unix)]
 use crate::{
@@ -40,6 +46,337 @@ pub const MAX_INVOCATION_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_GATEWAY_IDENTITIES: usize = 64;
 #[cfg(unix)]
 static NEXT_RUNTIME_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+/// Extracts and hashes the complete DER SubjectPublicKeyInfo from a leaf certificate.
+pub fn leaf_spki_sha256(certificate_der: &[u8]) -> Result<String, WorkerRuntimeError> {
+    let (_, certificate) = x509_parser::certificate::X509Certificate::from_der(certificate_der)
+        .map_err(|_| WorkerRuntimeError::InvalidPeerCertificate)?;
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(certificate.tbs_certificate.subject_pki.raw)
+    ))
+}
+
+/// Bounded handler invoked only after mTLS and gateway SPKI authorization.
+pub trait GatewayFrameHandler: Send + Sync + 'static {
+    /// Processes one complete bounded frame body and returns one bounded response body.
+    fn handle(&self, request: &[u8], now_unix_ms: u64) -> Result<Vec<u8>, WorkerRuntimeError>;
+}
+
+struct RegisteredRuntime {
+    fence: InvocationFence,
+    secret: Arc<GenerationSecret>,
+    sdk: Arc<AuthenticatedSdkStream>,
+}
+
+/// Concurrent registry bridging fenced gateway requests to authenticated local SDK streams.
+#[derive(Default)]
+pub struct WorkerInvocationRegistry {
+    runtimes: Mutex<BTreeMap<String, RegisteredRuntime>>,
+}
+
+impl WorkerInvocationRegistry {
+    /// Creates an empty fail-closed registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Atomically installs the current authenticated stream for an exact placement fence.
+    pub fn register(
+        &self,
+        fence: InvocationFence,
+        secret: GenerationSecret,
+        sdk: Arc<AuthenticatedSdkStream>,
+    ) -> Result<(), WorkerRuntimeError> {
+        self.stage(fence, secret, sdk)?.commit();
+        Ok(())
+    }
+
+    /// Stages a replacement which restores the prior runtime unless committed.
+    pub fn stage(
+        &self,
+        fence: InvocationFence,
+        secret: GenerationSecret,
+        sdk: Arc<AuthenticatedSdkStream>,
+    ) -> Result<RuntimeRegistration<'_>, WorkerRuntimeError> {
+        validate_fence(&fence)?;
+        let placement_id = fence.placement_id.clone();
+        let mut runtimes = self
+            .runtimes
+            .lock()
+            .map_err(|_| WorkerRuntimeError::ListenerStopped)?;
+        let previous = runtimes.insert(
+            placement_id.clone(),
+            RegisteredRuntime {
+                fence,
+                secret: Arc::new(secret),
+                sdk,
+            },
+        );
+        Ok(RuntimeRegistration {
+            registry: self,
+            placement_id,
+            previous,
+            committed: false,
+        })
+    }
+
+    /// Removes one placement before process termination or replacement.
+    pub fn remove(&self, placement_id: &str) {
+        if let Ok(mut runtimes) = self.runtimes.lock() {
+            runtimes.remove(placement_id);
+        }
+    }
+}
+
+/// Rollback guard for an authenticated SDK runtime replacement.
+pub struct RuntimeRegistration<'a> {
+    registry: &'a WorkerInvocationRegistry,
+    placement_id: String,
+    previous: Option<RegisteredRuntime>,
+    committed: bool,
+}
+
+impl RuntimeRegistration<'_> {
+    /// Makes the staged generation authoritative.
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RuntimeRegistration<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Ok(mut runtimes) = self.registry.runtimes.lock() {
+            if let Some(previous) = self.previous.take() {
+                runtimes.insert(self.placement_id.clone(), previous);
+            } else {
+                runtimes.remove(&self.placement_id);
+            }
+        }
+    }
+}
+
+impl GatewayFrameHandler for WorkerInvocationRegistry {
+    fn handle(&self, request: &[u8], now_unix_ms: u64) -> Result<Vec<u8>, WorkerRuntimeError> {
+        let request: InvocationRequest =
+            serde_json::from_slice(request).map_err(|_| WorkerRuntimeError::MalformedFrame)?;
+        let (fence, secret, sdk) = {
+            let runtimes = self
+                .runtimes
+                .lock()
+                .map_err(|_| WorkerRuntimeError::ListenerStopped)?;
+            let runtime = runtimes
+                .get(&request.placement_id)
+                .ok_or(WorkerRuntimeError::StaleFence)?;
+            (
+                runtime.fence.clone(),
+                Arc::clone(&runtime.secret),
+                Arc::clone(&runtime.sdk),
+            )
+        };
+        validate_request(&request, &fence, &secret, now_unix_ms)?;
+        let response = sdk.invoke(&request, now_unix_ms)?;
+        serde_json::to_vec(&response).map_err(|_| WorkerRuntimeError::InvalidRequest)
+    }
+}
+
+/// Validated server-side mTLS worker listener configuration.
+#[derive(Clone, Debug)]
+pub struct WorkerListenerConfig {
+    /// Explicit worker bind address.
+    pub bind: SocketAddr,
+    /// Client trust bundle.
+    pub tls_ca: PathBuf,
+    /// Worker certificate chain.
+    pub tls_certificate: PathBuf,
+    /// Worker private key.
+    pub tls_private_key: PathBuf,
+    /// Exact gateway SPKI identities.
+    pub allowed_gateways: GatewayAllowList,
+    /// Maximum accepted concurrent connections.
+    pub maximum_connections: usize,
+    /// Per-connection I/O deadline.
+    pub io_timeout: Duration,
+}
+
+impl WorkerListenerConfig {
+    fn tls(&self) -> Result<Arc<ServerConfig>, WorkerRuntimeError> {
+        if self.bind.ip().is_multicast()
+            || self.maximum_connections == 0
+            || self.maximum_connections > 1024
+            || self.io_timeout.is_zero()
+            || self.io_timeout > Duration::from_secs(60)
+        {
+            return Err(WorkerRuntimeError::InvalidConfiguration);
+        }
+        let mut roots = RootCertStore::empty();
+        let authorities = CertificateDer::pem_file_iter(&self.tls_ca)
+            .map_err(|_| WorkerRuntimeError::InvalidConfiguration)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| WorkerRuntimeError::InvalidConfiguration)?;
+        if roots.add_parsable_certificates(authorities).0 == 0 {
+            return Err(WorkerRuntimeError::InvalidConfiguration);
+        }
+        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|_| WorkerRuntimeError::InvalidConfiguration)?;
+        let certificates = CertificateDer::pem_file_iter(&self.tls_certificate)
+            .map_err(|_| WorkerRuntimeError::InvalidConfiguration)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| WorkerRuntimeError::InvalidConfiguration)?;
+        let key = PrivateKeyDer::from_pem_file(&self.tls_private_key)
+            .map_err(|_| WorkerRuntimeError::InvalidConfiguration)?;
+        ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certificates, key)
+            .map(Arc::new)
+            .map_err(|_| WorkerRuntimeError::InvalidConfiguration)
+    }
+}
+
+/// Owned bounded worker listener with cooperative shutdown and readiness.
+pub struct WorkerListener {
+    shutdown: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<Result<(), WorkerRuntimeError>>>,
+}
+
+impl WorkerListener {
+    /// Starts the server-side mutual-TLS worker listener.
+    pub fn start(
+        config: WorkerListenerConfig,
+        handler: Arc<dyn GatewayFrameHandler>,
+    ) -> Result<Self, WorkerRuntimeError> {
+        let tls = config.tls()?;
+        let listener = TcpListener::bind(config.bind).map_err(WorkerRuntimeError::Io)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(WorkerRuntimeError::Io)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = Arc::clone(&shutdown);
+        let thread_ready = Arc::clone(&ready);
+        let thread = thread::spawn(move || {
+            thread_ready.store(true, Ordering::Release);
+            let result = (|| {
+                while !thread_shutdown.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = serve_gateway_connection(
+                                stream,
+                                Arc::clone(&tls),
+                                &config.allowed_gateways,
+                                config.io_timeout,
+                                handler.as_ref(),
+                            );
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => return Err(WorkerRuntimeError::Io(error)),
+                    }
+                }
+                Ok(())
+            })();
+            thread_ready.store(false, Ordering::Release);
+            result
+        });
+        Ok(Self {
+            shutdown,
+            ready,
+            thread: Some(thread),
+        })
+    }
+
+    /// Returns true only after bind and before shutdown.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// Stops accepting and joins the listener thread.
+    pub fn shutdown(mut self) -> Result<(), WorkerRuntimeError> {
+        self.shutdown.store(true, Ordering::Release);
+        self.thread
+            .take()
+            .ok_or(WorkerRuntimeError::ListenerStopped)?
+            .join()
+            .map_err(|_| WorkerRuntimeError::ListenerStopped)?
+    }
+}
+
+impl Drop for WorkerListener {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn serve_gateway_connection(
+    mut stream: TcpStream,
+    tls: Arc<ServerConfig>,
+    allowed: &GatewayAllowList,
+    timeout: Duration,
+    handler: &dyn GatewayFrameHandler,
+) -> Result<(), WorkerRuntimeError> {
+    use std::io::{Read as _, Write as _};
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(WorkerRuntimeError::Io)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(WorkerRuntimeError::Io)?;
+    let mut connection = ServerConnection::new(tls).map_err(|_| WorkerRuntimeError::Tls)?;
+    connection
+        .complete_io(&mut stream)
+        .map_err(WorkerRuntimeError::Io)?;
+    let certificate = connection
+        .peer_certificates()
+        .and_then(|certificates| certificates.first())
+        .ok_or(WorkerRuntimeError::Unauthorized)?;
+    let fingerprint = leaf_spki_sha256(certificate.as_ref())?;
+    if !allowed.permits(&fingerprint) {
+        return Err(WorkerRuntimeError::Unauthorized);
+    }
+    let mut stream = StreamOwned::new(connection, stream);
+    let mut length = [0_u8; 4];
+    stream
+        .read_exact(&mut length)
+        .map_err(WorkerRuntimeError::Io)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 || length > MAX_INVOCATION_FRAME_BYTES {
+        return Err(WorkerRuntimeError::MalformedFrame);
+    }
+    let mut request = vec![0_u8; length];
+    stream
+        .read_exact(&mut request)
+        .map_err(WorkerRuntimeError::Io)?;
+    let response = handler.handle(&request, epoch_millis())?;
+    if response.is_empty() || response.len() > MAX_INVOCATION_FRAME_BYTES {
+        return Err(WorkerRuntimeError::InvalidRequest);
+    }
+    let length = u32::try_from(response.len()).map_err(|_| WorkerRuntimeError::InvalidRequest)?;
+    stream
+        .write_all(&length.to_be_bytes())
+        .and_then(|()| stream.write_all(&response))
+        .and_then(|()| stream.flush())
+        .map_err(WorkerRuntimeError::Io)
+}
+
+fn epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_millis().min(u128::from(u64::MAX)) as u64
+        })
+}
+
 /// Validated gateway SPKI SHA-256 allow-list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GatewayAllowList(BTreeSet<String>);
