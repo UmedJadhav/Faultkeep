@@ -1,20 +1,29 @@
 //! Bounded mutually authenticated controller session for node reconciliation.
 
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, StreamOwned,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
-    net::IpAddr,
+    io::{self, Read, Write},
+    net::{IpAddr, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_ASSIGNMENTS: usize = 1_024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 /// Client identity and trust material for a controller session.
@@ -102,6 +111,87 @@ pub trait ControllerTransport {
     fn post(&self, path: &str, body: &[u8]) -> Result<Vec<u8>, ControllerError>;
 }
 
+/// Mutual-TLS HTTP/1.1 transport.
+pub struct MtlsControllerTransport {
+    authority: String,
+    server_name: ServerName<'static>,
+    tls: Arc<ClientConfig>,
+}
+
+impl MtlsControllerTransport {
+    /// Loads an mTLS client for a strict HTTPS authority.
+    pub fn new(endpoint: &str, identity: &ControllerIdentity) -> Result<Self, ControllerError> {
+        let authority = endpoint
+            .strip_prefix("https://")
+            .filter(|value| !value.is_empty() && !value.contains(['/', '@', '#']))
+            .ok_or(ControllerError::InvalidConfig)?
+            .to_owned();
+        let host = authority
+            .rsplit_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or(authority.as_str());
+        let server_name =
+            ServerName::try_from(host.to_owned()).map_err(|_| ControllerError::InvalidConfig)?;
+        let mut roots = RootCertStore::empty();
+        let authorities = CertificateDer::pem_file_iter(&identity.tls_ca)
+            .map_err(|_| ControllerError::Tls)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ControllerError::Tls)?;
+        if roots.add_parsable_certificates(authorities).0 == 0 {
+            return Err(ControllerError::Tls);
+        }
+        let certificates = CertificateDer::pem_file_iter(&identity.tls_certificate)
+            .map_err(|_| ControllerError::Tls)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ControllerError::Tls)?;
+        let key = PrivateKeyDer::from_pem_file(&identity.tls_private_key)
+            .map_err(|_| ControllerError::Tls)?;
+        let tls = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(certificates, key)
+            .map_err(|_| ControllerError::Tls)?;
+        Ok(Self {
+            authority,
+            server_name,
+            tls: Arc::new(tls),
+        })
+    }
+}
+
+impl ControllerTransport for MtlsControllerTransport {
+    fn post(&self, path: &str, body: &[u8]) -> Result<Vec<u8>, ControllerError> {
+        if !path.starts_with('/') || body.len() > MAX_BODY_BYTES {
+            return Err(ControllerError::Protocol);
+        }
+        let mut addresses = self
+            .authority
+            .to_socket_addrs()
+            .map_err(ControllerError::Io)?;
+        let mut stream = None;
+        for address in addresses.by_ref().take(8) {
+            if let Ok(candidate) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+                stream = Some(candidate);
+                break;
+            }
+        }
+        let stream = stream.ok_or(ControllerError::Unavailable)?;
+        stream
+            .set_read_timeout(Some(IO_TIMEOUT))
+            .map_err(ControllerError::Io)?;
+        stream
+            .set_write_timeout(Some(IO_TIMEOUT))
+            .map_err(ControllerError::Io)?;
+        let connection = ClientConnection::new(Arc::clone(&self.tls), self.server_name.clone())
+            .map_err(|_| ControllerError::Tls)?;
+        let mut stream = StreamOwned::new(connection, stream);
+        write!(stream, "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.authority, body.len()).map_err(ControllerError::Io)?;
+        stream
+            .write_all(body)
+            .and_then(|()| stream.flush())
+            .map_err(ControllerError::Io)?;
+        read_response(&mut stream)
+    }
+}
 /// Stateful fenced controller reconciliation session.
 pub struct ControllerSession<T> {
     transport: T,
@@ -644,6 +734,77 @@ fn validate_identity(value: &str) -> Result<(), ControllerError> {
     }
 }
 
+fn response_status(line: &str) -> Result<u16, ControllerError> {
+    let (status, reason) = line
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|line| line.split_once(' '))
+        .ok_or(ControllerError::Protocol)?;
+    let status = status
+        .parse::<u16>()
+        .map_err(|_| ControllerError::Protocol)?;
+    if !(100..=599).contains(&status) || reason.is_empty() || reason.contains(['\0', '\r', '\n']) {
+        return Err(ControllerError::Protocol);
+    }
+    Ok(status)
+}
+
+fn read_response(stream: &mut impl Read) -> Result<Vec<u8>, ControllerError> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 1024];
+    let header_end = loop {
+        if bytes.len() >= 16 * 1024 {
+            return Err(ControllerError::Protocol);
+        }
+        let count = stream.read(&mut buffer).map_err(ControllerError::Io)?;
+        if count == 0 {
+            return Err(ControllerError::Protocol);
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+        if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index + 4;
+        }
+    };
+    let header =
+        std::str::from_utf8(&bytes[..header_end]).map_err(|_| ControllerError::Protocol)?;
+    let mut lines = header.lines();
+    let status = response_status(lines.next().ok_or(ControllerError::Protocol)?)?;
+    if status != 200 {
+        return Err(ControllerError::Rejected(status));
+    }
+    let mut length = None;
+    for line in lines {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once(':').ok_or(ControllerError::Protocol)?;
+        if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Err(ControllerError::Protocol);
+            }
+            length = Some(
+                value
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| ControllerError::Protocol)?,
+            );
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(ControllerError::Protocol);
+        }
+    }
+    let length = length.ok_or(ControllerError::Protocol)?;
+    if length > MAX_BODY_BYTES {
+        return Err(ControllerError::Protocol);
+    }
+    while bytes.len().saturating_sub(header_end) < length {
+        let count = stream.read(&mut buffer).map_err(ControllerError::Io)?;
+        if count == 0 {
+            return Err(ControllerError::Protocol);
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    Ok(bytes[header_end..header_end + length].to_vec())
+}
 /// Stable redacted controller-client failure.
 #[derive(Debug)]
 pub enum ControllerError {

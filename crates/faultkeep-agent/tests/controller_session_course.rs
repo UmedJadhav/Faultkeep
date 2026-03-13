@@ -4,7 +4,8 @@
 //! artifact preparation, desired-state handoff and reporting land.
 
 use faultkeep_agent::controller_client::{
-    ControllerError, ControllerIdentity, ControllerSession, ControllerTransport, NodeCapacity,
+    ControllerError, ControllerIdentity, ControllerSession, ControllerTransport,
+    MtlsControllerTransport, NodeCapacity,
 };
 use serde_json::{Value, json};
 use std::{
@@ -229,4 +230,42 @@ fn response_from_another_cluster_incarnation_is_fenced() {
     ));
     assert!(!path.exists());
     assert_eq!(calls.lock().expect("calls lock").len(), 2);
+}
+
+fn identity_with_ca(ca: PathBuf) -> ControllerIdentity {
+    ControllerIdentity {
+        node_id: "node-1".to_owned(),
+        boot_id: "boot-1".to_owned(),
+        agent_incarnation: "agent-1".to_owned(),
+        advertise_address: "192.0.2.10".parse().expect("address"),
+        tls_ca: ca,
+        tls_certificate: "/missing/cert".into(),
+        tls_private_key: "/missing/key".into(),
+        artifact_trust_root: "/trust".into(),
+    }
+}
+
+#[test]
+fn mtls_transport_rejects_non_https_endpoints_before_loading_trust() {
+    let identity = identity_with_ca("/missing/ca".into());
+    for endpoint in [
+        "http://controller.internal",
+        "https://",
+        "https://controller.internal/path",
+        "https://user@controller.internal",
+    ] {
+        assert!(matches!(
+            MtlsControllerTransport::new(endpoint, &identity),
+            Err(ControllerError::InvalidConfig)
+        ));
+    }
+}
+
+#[test]
+fn mtls_transport_requires_readable_trust_material() {
+    let identity = identity_with_ca("/missing/ca".into());
+    assert!(matches!(
+        MtlsControllerTransport::new("https://controller.internal:8443", &identity),
+        Err(ControllerError::Tls)
+    ));
 }
