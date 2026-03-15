@@ -3,6 +3,7 @@
 use crate::artifact_store::{
     ArtifactSource, DesiredPlugin, DesiredStateDocument, ReleaseId, Sha256Digest,
 };
+use crate::worker_runtime::{GenerationSecret, InvocationFence};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
     pki_types::{
@@ -113,6 +114,32 @@ pub struct ObservedAssignment {
     pub release_id: String,
 }
 
+/// Node-local lifecycle state reported for an assignment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AssignmentState {
+    /// Artifact or process preparation is in progress.
+    Starting,
+    /// The exact generation is running and ready.
+    Ready,
+    /// The exact generation is stopped.
+    Stopped,
+    /// The exact generation failed closed.
+    Failed,
+}
+
+/// Exact assignment status derived from the local handshake and owned process.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssignmentStatus {
+    /// Placement identity.
+    pub placement_id: String,
+    /// Placement generation.
+    pub placement_generation: u64,
+    /// Lifecycle state.
+    pub state: AssignmentState,
+    /// Optional bounded machine-readable failure code.
+    pub detail_code: Option<String>,
+}
+
 /// Complete immutable inputs required to verify and promote one artifact.
 #[derive(Clone, Copy, Debug)]
 pub struct ArtifactPreparation<'a> {
@@ -137,6 +164,15 @@ pub trait ControllerTransport {
 
     /// Fetches, verifies, safely extracts, and atomically promotes one immutable artifact.
     fn prepare_artifact(&self, _request: ArtifactPreparation<'_>) -> Result<(), ControllerError> {
+        Err(ControllerError::Unavailable)
+    }
+
+    /// Resolves one exact scoped secret through the mutually authenticated provider.
+    fn resolve_secret(
+        &self,
+        _provider: &str,
+        _reference: &str,
+    ) -> Result<GenerationSecret, ControllerError> {
         Err(ControllerError::Unavailable)
     }
 }
@@ -225,7 +261,16 @@ impl ControllerTransport for MtlsControllerTransport {
     fn prepare_artifact(&self, request: ArtifactPreparation<'_>) -> Result<(), ControllerError> {
         prepare_artifact(self, request)
     }
+
+    fn resolve_secret(
+        &self,
+        provider: &str,
+        reference: &str,
+    ) -> Result<GenerationSecret, ControllerError> {
+        fetch_generation_secret(self, provider, reference)
+    }
 }
+
 /// Stateful fenced controller reconciliation session.
 pub struct ControllerSession<T> {
     transport: T,
@@ -236,6 +281,8 @@ pub struct ControllerSession<T> {
     revision: u64,
     observed: BTreeMap<String, u64>,
     observed_releases: BTreeMap<String, String>,
+    observed_secrets: BTreeMap<String, (String, BTreeSet<String>)>,
+    invocation_fences: BTreeMap<String, InvocationFence>,
     next_heartbeat: Instant,
 }
 
@@ -266,6 +313,8 @@ impl<T: ControllerTransport> ControllerSession<T> {
             revision: 0,
             observed: BTreeMap::new(),
             observed_releases: BTreeMap::new(),
+            observed_secrets: BTreeMap::new(),
+            invocation_fences: BTreeMap::new(),
             next_heartbeat: Instant::now(),
         })
     }
@@ -281,6 +330,8 @@ impl<T: ControllerTransport> ControllerSession<T> {
             self.revision = 0;
             self.observed.clear();
             self.observed_releases.clear();
+            self.observed_secrets.clear();
+            self.invocation_fences.clear();
         }
         result
     }
@@ -340,6 +391,41 @@ impl<T: ControllerTransport> ControllerSession<T> {
                     )
                 })
                 .collect();
+            self.observed_secrets = response
+                .assignments
+                .iter()
+                .map(|item| {
+                    let references = item
+                        .service_spec
+                        .get("secret_refs")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    (
+                        item.placement.id.clone(),
+                        (item.secret_provider.clone(), references),
+                    )
+                })
+                .collect();
+            self.invocation_fences = response
+                .assignments
+                .iter()
+                .map(|item| {
+                    (
+                        item.placement.id.clone(),
+                        InvocationFence {
+                            placement_id: item.placement.id.clone(),
+                            revision_id: item.placement.revision_id.clone(),
+                            placement_generation: item.placement.placement_generation,
+                            controller_epoch: item.placement.controller_epoch,
+                            node_session_epoch: item.placement.node_session_epoch,
+                        },
+                    )
+                })
+                .collect();
         } else {
             refresh_desired_state(&self.state_path)?;
         }
@@ -360,6 +446,83 @@ impl<T: ControllerTransport> ControllerSession<T> {
                 })
                 .collect(),
         })
+    }
+
+    /// Reports exact locally observed lifecycle states under the active session fence.
+    pub fn report_statuses(&self, statuses: &[AssignmentStatus]) -> Result<(), ControllerError> {
+        if statuses.len() > MAX_ASSIGNMENTS {
+            return Err(ControllerError::Protocol);
+        }
+        let fence = self.session.as_ref().ok_or(ControllerError::Fenced)?;
+        let reports = statuses
+            .iter()
+            .map(|status| {
+                if self.observed.get(&status.placement_id) != Some(&status.placement_generation)
+                    || status.detail_code.as_ref().is_some_and(|value| {
+                        value.is_empty()
+                            || value.len() > 128
+                            || !value.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                            })
+                    })
+                {
+                    return Err(ControllerError::Fenced);
+                }
+                Ok(AssignmentReport {
+                    placement_id: status.placement_id.clone(),
+                    placement_generation: status.placement_generation,
+                    state: match status.state {
+                        AssignmentState::Starting => "starting",
+                        AssignmentState::Ready => "ready",
+                        AssignmentState::Stopped => "stopped",
+                        AssignmentState::Failed => "failed",
+                    },
+                    detail_code: status.detail_code.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, ControllerError>>()?;
+        if reports.is_empty() {
+            return Ok(());
+        }
+        let report = ReportRequest {
+            schema_version: 1,
+            request_id: request_id("report"),
+            node_id: self.identity.node_id.clone(),
+            session_epoch: fence.session_epoch,
+            controller_epoch: fence.controller_epoch,
+            cluster_incarnation: fence.cluster_incarnation.clone(),
+            reports,
+        };
+        let acknowledgement: ReportResponse = self.call("/v1/node/assignments/report", &report)?;
+        acknowledgement.validate(&report, &fence.cluster_incarnation)?;
+        if acknowledgement.assignment_revision < self.revision {
+            return Err(ControllerError::Fenced);
+        }
+        Ok(())
+    }
+
+    /// Resolves an exact-version secret authorized by the assignment snapshot.
+    pub fn resolve_generation_secret(
+        &self,
+        placement_id: &str,
+        reference: &str,
+    ) -> Result<GenerationSecret, ControllerError> {
+        let (provider, references) = self
+            .observed_secrets
+            .get(placement_id)
+            .ok_or(ControllerError::Fenced)?;
+        if !references.contains(reference) {
+            return Err(ControllerError::Fenced);
+        }
+        self.transport.resolve_secret(provider, reference)
+    }
+
+    /// Returns the exact current invocation fence for a placement.
+    pub fn invocation_fence(&self, placement_id: &str) -> Result<InvocationFence, ControllerError> {
+        self.invocation_fences
+            .get(placement_id)
+            .cloned()
+            .ok_or(ControllerError::Fenced)
     }
 
     fn enroll(&mut self, now: Instant) -> Result<(), ControllerError> {
@@ -576,6 +739,35 @@ struct ResourceMetadata {
     generation: u64,
     name: String,
 }
+#[derive(Serialize)]
+struct AssignmentReport {
+    placement_id: String,
+    placement_generation: u64,
+    state: &'static str,
+    detail_code: Option<String>,
+}
+#[derive(Serialize)]
+struct ReportRequest {
+    schema_version: u16,
+    request_id: String,
+    node_id: String,
+    session_epoch: u64,
+    controller_epoch: u64,
+    cluster_incarnation: String,
+    reports: Vec<AssignmentReport>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportResponse {
+    schema_version: u16,
+    request_id: String,
+    node_id: String,
+    session_epoch: u64,
+    controller_epoch: u64,
+    cluster_incarnation: String,
+    accepted: usize,
+    assignment_revision: u64,
+}
 
 impl EnrollResponse {
     fn validate(&self, request: &EnrollRequest) -> Result<(), ControllerError> {
@@ -629,6 +821,26 @@ impl WatchResponse {
             && self.assignments.len() <= request.limit
             && (self.mode != "unchanged" || self.assignments.is_empty())
             && self.revision >= request.after_revision
+        {
+            Ok(())
+        } else {
+            Err(ControllerError::Fenced)
+        }
+    }
+}
+impl ReportResponse {
+    fn validate(
+        &self,
+        request: &ReportRequest,
+        cluster_incarnation: &str,
+    ) -> Result<(), ControllerError> {
+        if self.schema_version == 1
+            && self.request_id == request.request_id
+            && self.node_id == request.node_id
+            && self.session_epoch == request.session_epoch
+            && self.controller_epoch == request.controller_epoch
+            && self.cluster_incarnation == cluster_incarnation
+            && self.accepted == request.reports.len()
         {
             Ok(())
         } else {
@@ -870,6 +1082,63 @@ fn fetch_exact_signature(
     Ok(signature)
 }
 
+fn fetch_generation_secret(
+    transport: &MtlsControllerTransport,
+    provider: &str,
+    reference: &str,
+) -> Result<GenerationSecret, ControllerError> {
+    let authority = provider
+        .strip_prefix("https://")
+        .filter(|value| !value.is_empty() && !value.contains(['/', '@', '#']))
+        .ok_or(ControllerError::Protocol)?;
+    let components = reference.split('/').collect::<Vec<_>>();
+    if components.len() != 3
+        || components.iter().any(|value| {
+            value.is_empty()
+                || value.len() > 128
+                || !value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        })
+    {
+        return Err(ControllerError::Protocol);
+    }
+    let locator = format!("{provider}/v1/secrets/{reference}");
+    let (_, request_path, server_name) = parse_https_locator(&locator)?;
+    let mut addresses = authority.to_socket_addrs().map_err(ControllerError::Io)?;
+    let socket = addresses
+        .by_ref()
+        .take(8)
+        .find_map(|address| TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).ok())
+        .ok_or(ControllerError::Unavailable)?;
+    socket
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .and_then(|()| socket.set_write_timeout(Some(IO_TIMEOUT)))
+        .map_err(ControllerError::Io)?;
+    let connection = ClientConnection::new(Arc::clone(&transport.tls), server_name)
+        .map_err(|_| ControllerError::Tls)?;
+    let mut stream = StreamOwned::new(connection, socket);
+    write!(
+        stream,
+        "GET {request_path} HTTP/1.1\r\nHost: {authority}\r\nX-Faultkeep-Scope: {}\r\nAccept: application/octet-stream\r\nConnection: close\r\n\r\n",
+        components[0]
+    )
+    .and_then(|()| stream.flush())
+    .map_err(ControllerError::Io)?;
+    let (initial, length, content_type) = read_success_header(&mut stream, 64 * 1024)?;
+    if content_type.as_deref() != Some("application/octet-stream") {
+        return Err(ControllerError::Protocol);
+    }
+    let length = usize::try_from(length).map_err(|_| ControllerError::Protocol)?;
+    let mut secret = Vec::with_capacity(length);
+    secret.extend_from_slice(&initial);
+    secret.resize(length, 0);
+    stream
+        .read_exact(&mut secret[initial.len()..])
+        .map_err(ControllerError::Io)?;
+    GenerationSecret::new(secret).map_err(|_| ControllerError::Artifact)
+}
+
 fn decode_digest(value: &str) -> Result<[u8; 32], ControllerError> {
     if !valid_digest(value) {
         return Err(ControllerError::Artifact);
@@ -1020,6 +1289,7 @@ fn parse_https_locator(
     let server_name = ServerName::try_from(host.to_owned()).map_err(|_| ControllerError::Tls)?;
     Ok((authority.to_owned(), format!("/{path}"), server_name))
 }
+
 fn persist_desired_state(path: &Path, response: &WatchResponse) -> Result<(), ControllerError> {
     let state_root = path
         .parent()
@@ -1273,6 +1543,7 @@ fn read_success_header(
     }
     Ok((initial, length, content_type))
 }
+
 /// Stable redacted controller-client failure.
 #[derive(Debug)]
 pub enum ControllerError {

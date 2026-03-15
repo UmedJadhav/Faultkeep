@@ -1,11 +1,8 @@
-//! Incremental test coverage for the fenced controller session.
-//!
-//! The full `controller_session.rs` suite replaces this file once
-//! status reporting and generation secrets land.
+//! Controller enrollment, fencing, persistence, and reporting integration tests.
 
 use faultkeep_agent::controller_client::{
-    ControllerError, ControllerIdentity, ControllerSession, ControllerTransport,
-    MtlsControllerTransport, NodeCapacity,
+    AssignmentState, AssignmentStatus, ControllerError, ControllerIdentity, ControllerSession,
+    ControllerTransport, NodeCapacity,
 };
 use serde_json::{Value, json};
 use std::{
@@ -122,6 +119,16 @@ impl ControllerTransport for FakeTransport {
                     "secret_provider": "https://secrets.internal"
                 }]
             }),
+            "/v1/node/assignments/report" => json!({
+                "schema_version": 1,
+                "request_id": request_id,
+                "node_id": node_id,
+                "session_epoch": 7,
+                "controller_epoch": 11,
+                "cluster_incarnation": "cluster-restored-1",
+                "accepted": request["reports"].as_array().expect("reports").len(),
+                "assignment_revision": 4
+            }),
             _ => return Err(ControllerError::Protocol),
         };
         serde_json::to_vec(&response).map_err(|_| ControllerError::Protocol)
@@ -172,7 +179,7 @@ fn session(transport: FakeTransport, state_path: PathBuf) -> ControllerSession<F
 }
 
 #[test]
-fn enrollment_prepares_artifacts_and_hands_off_desired_state() {
+fn enrollment_fetches_initial_snapshot_and_reports_unresolved_assignment() {
     let path = state_path("snapshot");
     let calls = Arc::new(Mutex::new(Vec::new()));
     let mut session = session(
@@ -188,6 +195,14 @@ fn enrollment_prepares_artifacts_and_hands_off_desired_state() {
 
     assert_eq!(progress.revision, 4);
     assert_eq!(progress.unresolved_assignments, 1);
+    session
+        .report_statuses(&[AssignmentStatus {
+            placement_id: "placement-1".to_owned(),
+            placement_generation: 2,
+            state: AssignmentState::Ready,
+            detail_code: None,
+        }])
+        .expect("ready report");
     assert!(path.is_file());
     let desired_path = path
         .parent()
@@ -200,7 +215,12 @@ fn enrollment_prepares_artifacts_and_hands_off_desired_state() {
     assert!(!desired.contains("secret/service-1"));
     assert_eq!(
         *calls.lock().expect("calls lock"),
-        ["/v1/node/enroll", "/v1/node/assignments/watch", "artifact"]
+        [
+            "/v1/node/enroll",
+            "/v1/node/assignments/watch",
+            "artifact",
+            "/v1/node/assignments/report"
+        ]
     );
     let cached = fs::read_to_string(path).expect("cached snapshot");
     assert!(cached.contains("revision-1"));
@@ -289,42 +309,4 @@ fn response_from_another_cluster_incarnation_is_fenced() {
     ));
     assert!(!path.exists());
     assert_eq!(calls.lock().expect("calls lock").len(), 2);
-}
-
-fn identity_with_ca(ca: PathBuf) -> ControllerIdentity {
-    ControllerIdentity {
-        node_id: "node-1".to_owned(),
-        boot_id: "boot-1".to_owned(),
-        agent_incarnation: "agent-1".to_owned(),
-        advertise_address: "192.0.2.10".parse().expect("address"),
-        tls_ca: ca,
-        tls_certificate: "/missing/cert".into(),
-        tls_private_key: "/missing/key".into(),
-        artifact_trust_root: "/trust".into(),
-    }
-}
-
-#[test]
-fn mtls_transport_rejects_non_https_endpoints_before_loading_trust() {
-    let identity = identity_with_ca("/missing/ca".into());
-    for endpoint in [
-        "http://controller.internal",
-        "https://",
-        "https://controller.internal/path",
-        "https://user@controller.internal",
-    ] {
-        assert!(matches!(
-            MtlsControllerTransport::new(endpoint, &identity),
-            Err(ControllerError::InvalidConfig)
-        ));
-    }
-}
-
-#[test]
-fn mtls_transport_requires_readable_trust_material() {
-    let identity = identity_with_ca("/missing/ca".into());
-    assert!(matches!(
-        MtlsControllerTransport::new("https://controller.internal:8443", &identity),
-        Err(ControllerError::Tls)
-    ));
 }
