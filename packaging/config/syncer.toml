@@ -1,0 +1,9 @@
+schema_version = 1
+artifact_root = "/var/lib/faultkeep/artifacts"
+plugin_root = "/var/lib/faultkeep/plugins"
+handoff_root = "/var/lib/faultkeep/handoff"
+agent_progress_root = "/var/lib/faultkeep/agent-progress"
+maximum_cache_bytes = 10737418240
+maximum_concurrency = 4
+connect_timeout_seconds = 5
+overall_timeout_seconds = 300

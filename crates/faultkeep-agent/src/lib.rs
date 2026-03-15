@@ -6,6 +6,7 @@ pub mod artifact_download;
 pub mod artifact_store;
 pub mod contracts;
 pub mod controller_client;
+pub mod daemon;
 pub mod failure_matrix;
 pub mod layout;
 pub mod manifest;
