@@ -472,6 +472,24 @@ impl ProcessSpawner for StdProcessSpawner {
     }
 }
 
+/// Starts an internally selected launcher under the agent's current identity.
+///
+/// The caller must supply a fixed, policy-validated launcher path. This is
+/// crate-private so ordinary workloads cannot bypass identity validation.
+pub(crate) fn spawn_trusted_launcher(spec: SpawnSpec) -> Result<SpawnedPlugin, SpawnError> {
+    if spec.identity.is_some() {
+        return Err(SpawnError::PrivilegedIdentity);
+    }
+    let spawned = spawn_owned(spec, true)?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) = spawned.wait_until_suspended(Instant::now() + Duration::from_secs(5), true)
+    {
+        let _ = spawned.termination.terminate(Instant::now());
+        return Err(error);
+    }
+    Ok(spawned)
+}
+
 /// Supervisor that closes admission before bounded-parallel shutdown.
 #[derive(Debug)]
 pub struct ProcessSupervisor<S: ProcessSpawner> {
