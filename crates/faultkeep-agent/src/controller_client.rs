@@ -1,10 +1,16 @@
 //! Bounded mutually authenticated controller session for node reconciliation.
 
+use crate::artifact_store::{
+    ArtifactSource, DesiredPlugin, DesiredStateDocument, ReleaseId, Sha256Digest,
+};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+    pki_types::{
+        CertificateDer, PrivateKeyDer, ServerName, SubjectPublicKeyInfoDer, pem::PemObject,
+    },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::Digest;
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -22,6 +28,8 @@ use std::{
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_ASSIGNMENTS: usize = 1_024;
+const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+const DESIRED_STATE_REFRESH_SECONDS: u64 = 120;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
@@ -105,10 +113,32 @@ pub struct ObservedAssignment {
     pub release_id: String,
 }
 
+/// Complete immutable inputs required to verify and promote one artifact.
+#[derive(Clone, Copy, Debug)]
+pub struct ArtifactPreparation<'a> {
+    /// Authenticated artifact locator.
+    pub locator: &'a str,
+    /// Expected archive digest.
+    pub digest: &'a Sha256Digest,
+    /// Local content-addressed store root.
+    pub artifact_root: &'a Path,
+    /// Authenticated detached-signature locator.
+    pub signature_url: &'a str,
+    /// Administrator-selected local trust key identifier.
+    pub signature_key_id: &'a str,
+    /// Local administrator-owned key directory.
+    pub trust_root: &'a Path,
+}
+
 /// Bounded HTTP transport boundary, injectable for protocol tests.
 pub trait ControllerTransport {
     /// Posts one JSON request and returns one bounded JSON response body.
     fn post(&self, path: &str, body: &[u8]) -> Result<Vec<u8>, ControllerError>;
+
+    /// Fetches, verifies, safely extracts, and atomically promotes one immutable artifact.
+    fn prepare_artifact(&self, _request: ArtifactPreparation<'_>) -> Result<(), ControllerError> {
+        Err(ControllerError::Unavailable)
+    }
 }
 
 /// Mutual-TLS HTTP/1.1 transport.
@@ -190,6 +220,10 @@ impl ControllerTransport for MtlsControllerTransport {
             .and_then(|()| stream.flush())
             .map_err(ControllerError::Io)?;
         read_response(&mut stream)
+    }
+
+    fn prepare_artifact(&self, request: ArtifactPreparation<'_>) -> Result<(), ControllerError> {
+        prepare_artifact(self, request)
     }
 }
 /// Stateful fenced controller reconciliation session.
@@ -277,7 +311,14 @@ impl<T: ControllerTransport> ControllerSession<T> {
         response.validate(&request, &fence.cluster_incarnation)?;
         if response.mode == "snapshot" {
             validate_assignments(&response.assignments, &self.identity.node_id, &fence)?;
+            prepare_assignment_artifacts(
+                &self.transport,
+                &self.identity,
+                &self.state_path,
+                &response,
+            )?;
             persist_snapshot(&self.state_path, &response)?;
+            persist_desired_state(&self.state_path, &response)?;
             self.revision = response.revision;
             self.observed = response
                 .assignments
@@ -299,6 +340,8 @@ impl<T: ControllerTransport> ControllerSession<T> {
                     )
                 })
                 .collect();
+        } else {
+            refresh_desired_state(&self.state_path)?;
         }
         Ok(ControllerProgress {
             revision: self.revision,
@@ -691,6 +734,368 @@ fn persist_snapshot(path: &Path, response: &WatchResponse) -> Result<(), Control
     persist_json(path, response)
 }
 
+fn prepare_assignment_artifacts<T: ControllerTransport>(
+    transport: &T,
+    identity: &ControllerIdentity,
+    state_path: &Path,
+    response: &WatchResponse,
+) -> Result<(), ControllerError> {
+    let state_root = state_path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(ControllerError::InvalidConfig)?;
+    let artifact_root = state_root.join("handoff");
+    for assignment in &response.assignments {
+        let digest = Sha256Digest::new(&assignment.revision.artifact_digest)
+            .map_err(|_| ControllerError::Protocol)?;
+        transport.prepare_artifact(ArtifactPreparation {
+            locator: &assignment.artifact_url,
+            digest: &digest,
+            artifact_root: &artifact_root,
+            signature_url: &assignment.artifact_signature.signature_url,
+            signature_key_id: &assignment.artifact_signature.key_id,
+            trust_root: &identity.artifact_trust_root,
+        })?;
+    }
+    Ok(())
+}
+
+fn prepare_artifact(
+    transport: &MtlsControllerTransport,
+    request: ArtifactPreparation<'_>,
+) -> Result<(), ControllerError> {
+    verify_artifact_signature(
+        transport,
+        request.digest,
+        request.signature_url,
+        request.signature_key_id,
+        request.trust_root,
+    )?;
+    fs::create_dir_all(request.artifact_root.join("objects")).map_err(ControllerError::Io)?;
+    let object = request
+        .artifact_root
+        .join("objects")
+        .join(request.digest.as_str());
+    if object.exists() {
+        verify_file_digest(&object, request.digest)?;
+    } else {
+        download_verified(transport, request.locator, request.digest, &object)?;
+    }
+    Ok(())
+}
+
+fn verify_artifact_signature(
+    transport: &MtlsControllerTransport,
+    digest: &Sha256Digest,
+    signature_url: &str,
+    key_id: &str,
+    trust_root: &Path,
+) -> Result<(), ControllerError> {
+    if !trust_root.is_absolute() || !valid_key_id(key_id) {
+        return Err(ControllerError::InvalidConfig);
+    }
+    let trust_metadata = fs::symlink_metadata(trust_root).map_err(ControllerError::Io)?;
+    if !trust_metadata.file_type().is_dir() {
+        return Err(ControllerError::Artifact);
+    }
+    let key_path = trust_root.join(format!("{key_id}.pub"));
+    let metadata = fs::symlink_metadata(&key_path).map_err(ControllerError::Io)?;
+    if !metadata.file_type().is_file() {
+        return Err(ControllerError::Artifact);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if trust_metadata.uid() != 0
+            || trust_metadata.mode() & 0o022 != 0
+            || metadata.uid() != 0
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err(ControllerError::Artifact);
+        }
+    }
+    #[cfg(not(unix))]
+    return Err(ControllerError::Artifact);
+
+    let public_key =
+        SubjectPublicKeyInfoDer::from_pem_file(&key_path).map_err(|_| ControllerError::Artifact)?;
+    const ED25519_SPKI_PREFIX: &[u8] = &[
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    let key_der = public_key.as_ref();
+    let raw_key = key_der
+        .strip_prefix(ED25519_SPKI_PREFIX)
+        .filter(|value| value.len() == 32)
+        .ok_or(ControllerError::Artifact)?;
+    let signature = fetch_exact_signature(transport, signature_url)?;
+    let digest_bytes = decode_digest(digest.as_str())?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, raw_key)
+        .verify(&digest_bytes, &signature)
+        .map_err(|_| ControllerError::Artifact)
+}
+
+fn fetch_exact_signature(
+    transport: &MtlsControllerTransport,
+    locator: &str,
+) -> Result<[u8; 64], ControllerError> {
+    let (authority, request_path, server_name) = parse_https_locator(locator)?;
+    let mut addresses = authority.to_socket_addrs().map_err(ControllerError::Io)?;
+    let socket = addresses
+        .by_ref()
+        .take(8)
+        .find_map(|address| TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).ok())
+        .ok_or(ControllerError::Unavailable)?;
+    socket
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .and_then(|()| socket.set_write_timeout(Some(IO_TIMEOUT)))
+        .map_err(ControllerError::Io)?;
+    let connection = ClientConnection::new(Arc::clone(&transport.tls), server_name)
+        .map_err(|_| ControllerError::Tls)?;
+    let mut stream = StreamOwned::new(connection, socket);
+    write!(
+        stream,
+        "GET {request_path} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/octet-stream\r\nConnection: close\r\n\r\n"
+    )
+    .and_then(|()| stream.flush())
+    .map_err(ControllerError::Io)?;
+    let (initial, length, content_type) = read_success_header(&mut stream, 64)?;
+    if length != 64 || content_type.as_deref() != Some("application/octet-stream") {
+        return Err(ControllerError::Artifact);
+    }
+    let mut signature = [0_u8; 64];
+    signature[..initial.len()].copy_from_slice(&initial);
+    stream
+        .read_exact(&mut signature[initial.len()..])
+        .map_err(ControllerError::Io)?;
+    Ok(signature)
+}
+
+fn decode_digest(value: &str) -> Result<[u8; 32], ControllerError> {
+    if !valid_digest(value) {
+        return Err(ControllerError::Artifact);
+    }
+    let mut result = [0_u8; 32];
+    for (index, output) in result.iter_mut().enumerate() {
+        let offset = index * 2;
+        *output = u8::from_str_radix(&value[offset..offset + 2], 16)
+            .map_err(|_| ControllerError::Artifact)?;
+    }
+    Ok(result)
+}
+
+fn download_verified(
+    transport: &MtlsControllerTransport,
+    locator: &str,
+    digest: &Sha256Digest,
+    destination: &Path,
+) -> Result<(), ControllerError> {
+    let (authority, request_path, server_name) = parse_https_locator(locator)?;
+    let mut addresses = authority.to_socket_addrs().map_err(ControllerError::Io)?;
+    let mut socket = None;
+    for address in addresses.by_ref().take(8) {
+        if let Ok(candidate) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            socket = Some(candidate);
+            break;
+        }
+    }
+    let socket = socket.ok_or(ControllerError::Unavailable)?;
+    socket
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .and_then(|()| socket.set_write_timeout(Some(IO_TIMEOUT)))
+        .map_err(ControllerError::Io)?;
+    let connection = ClientConnection::new(Arc::clone(&transport.tls), server_name)
+        .map_err(|_| ControllerError::Tls)?;
+    let mut stream = StreamOwned::new(connection, socket);
+    write!(
+        stream,
+        "GET {request_path} HTTP/1.1\r\nHost: {authority}\r\nAccept: application/octet-stream\r\nConnection: close\r\n\r\n"
+    )
+    .and_then(|()| stream.flush())
+    .map_err(ControllerError::Io)?;
+    let (initial, length, _) = read_success_header(&mut stream, MAX_ARTIFACT_BYTES)?;
+    let temporary = destination.with_extension(format!(
+        "part-{}-{}",
+        std::process::id(),
+        NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .map_err(ControllerError::Io)?;
+        let mut hasher = sha2::Sha256::new();
+        let mut written = 0_u64;
+        write_artifact_chunk(&mut file, &mut hasher, &initial, &mut written, length)?;
+        let mut buffer = [0_u8; 64 * 1024];
+        while written < length {
+            let remaining = usize::try_from((length - written).min(buffer.len() as u64))
+                .map_err(|_| ControllerError::Protocol)?;
+            let count = stream
+                .read(&mut buffer[..remaining])
+                .map_err(ControllerError::Io)?;
+            if count == 0 {
+                return Err(ControllerError::Protocol);
+            }
+            write_artifact_chunk(
+                &mut file,
+                &mut hasher,
+                &buffer[..count],
+                &mut written,
+                length,
+            )?;
+        }
+        file.sync_all().map_err(ControllerError::Io)?;
+        if format!("{:x}", hasher.finalize()) != digest.as_str() {
+            return Err(ControllerError::Artifact);
+        }
+        fs::rename(&temporary, destination).map_err(ControllerError::Io)?;
+        File::open(destination.parent().ok_or(ControllerError::InvalidConfig)?)
+            .and_then(|directory| directory.sync_all())
+            .map_err(ControllerError::Io)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+fn write_artifact_chunk(
+    file: &mut File,
+    hasher: &mut sha2::Sha256,
+    bytes: &[u8],
+    written: &mut u64,
+    expected: u64,
+) -> Result<(), ControllerError> {
+    *written = written
+        .checked_add(u64::try_from(bytes.len()).map_err(|_| ControllerError::Protocol)?)
+        .ok_or(ControllerError::Protocol)?;
+    if *written > expected {
+        return Err(ControllerError::Protocol);
+    }
+    file.write_all(bytes).map_err(ControllerError::Io)?;
+    hasher.update(bytes);
+    Ok(())
+}
+
+fn verify_file_digest(path: &Path, expected: &Sha256Digest) -> Result<(), ControllerError> {
+    let mut file = File::open(path).map_err(ControllerError::Io)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut bytes = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(ControllerError::Io)?;
+        if count == 0 {
+            break;
+        }
+        bytes = bytes
+            .checked_add(u64::try_from(count).map_err(|_| ControllerError::Protocol)?)
+            .ok_or(ControllerError::Protocol)?;
+        if bytes > MAX_ARTIFACT_BYTES {
+            return Err(ControllerError::Artifact);
+        }
+        hasher.update(&buffer[..count]);
+    }
+    if format!("{:x}", hasher.finalize()) == expected.as_str() {
+        Ok(())
+    } else {
+        Err(ControllerError::Artifact)
+    }
+}
+
+fn parse_https_locator(
+    locator: &str,
+) -> Result<(String, String, ServerName<'static>), ControllerError> {
+    let remainder = locator
+        .strip_prefix("https://")
+        .ok_or(ControllerError::Protocol)?;
+    let (authority, path) = remainder.split_once('/').ok_or(ControllerError::Protocol)?;
+    if authority.is_empty() || authority.contains(['@', '#']) || path.is_empty() {
+        return Err(ControllerError::Protocol);
+    }
+    let host = authority
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .ok_or(ControllerError::Protocol)?;
+    let server_name = ServerName::try_from(host.to_owned()).map_err(|_| ControllerError::Tls)?;
+    Ok((authority.to_owned(), format!("/{path}"), server_name))
+}
+fn persist_desired_state(path: &Path, response: &WatchResponse) -> Result<(), ControllerError> {
+    let state_root = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(ControllerError::InvalidConfig)?;
+    let issued_at_unix_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ControllerError::Protocol)?
+        .as_secs();
+    let plugins = response
+        .assignments
+        .iter()
+        .map(|assignment| {
+            let digest = Sha256Digest::new(&assignment.revision.artifact_digest)
+                .map_err(|_| ControllerError::Protocol)?;
+            let release =
+                ReleaseId::new(&format!("r-{}", &assignment.revision.artifact_digest[..61]))
+                    .map_err(|_| ControllerError::Protocol)?;
+            Ok(DesiredPlugin {
+                id: assignment.placement.id.clone(),
+                release,
+                artifact: ArtifactSource {
+                    locator: assignment.artifact_url.clone(),
+                },
+                sha256: digest,
+                signature: None,
+                disabled: false,
+            })
+        })
+        .collect::<Result<Vec<_>, ControllerError>>()?;
+    let desired = DesiredStateDocument {
+        schema_version: 1,
+        revision: response.revision,
+        issued_at_unix_seconds,
+        maximum_age_seconds: 300,
+        plugins,
+    };
+    desired
+        .validate(issued_at_unix_seconds)
+        .map_err(|_| ControllerError::Protocol)?;
+    persist_json(&state_root.join("handoff/desired-state.json"), &desired)
+}
+
+fn refresh_desired_state(path: &Path) -> Result<(), ControllerError> {
+    let desired_path = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(ControllerError::InvalidConfig)?
+        .join("handoff/desired-state.json");
+    let metadata = fs::metadata(&desired_path).map_err(ControllerError::Io)?;
+    if metadata.len() > MAX_BODY_BYTES as u64 {
+        return Err(ControllerError::Protocol);
+    }
+    let bytes = fs::read(&desired_path).map_err(ControllerError::Io)?;
+    let mut desired: DesiredStateDocument =
+        serde_json::from_slice(&bytes).map_err(|_| ControllerError::Protocol)?;
+    desired
+        .validate(desired.issued_at_unix_seconds)
+        .map_err(|_| ControllerError::Protocol)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ControllerError::Protocol)?
+        .as_secs();
+    if desired.issued_at_unix_seconds > now {
+        return Err(ControllerError::Protocol);
+    }
+    if now.saturating_sub(desired.issued_at_unix_seconds) < DESIRED_STATE_REFRESH_SECONDS {
+        return Ok(());
+    }
+    desired.issued_at_unix_seconds = now;
+    desired
+        .validate(now)
+        .map_err(|_| ControllerError::Protocol)?;
+    persist_json(&desired_path, &desired)
+}
+
 fn persist_json(path: &Path, value: &impl Serialize) -> Result<(), ControllerError> {
     let parent = path.parent().ok_or(ControllerError::InvalidConfig)?;
     fs::create_dir_all(parent).map_err(ControllerError::Io)?;
@@ -804,6 +1209,69 @@ fn read_response(stream: &mut impl Read) -> Result<Vec<u8>, ControllerError> {
         bytes.extend_from_slice(&buffer[..count]);
     }
     Ok(bytes[header_end..header_end + length].to_vec())
+}
+
+fn read_success_header(
+    stream: &mut impl Read,
+    maximum_body: u64,
+) -> Result<(Vec<u8>, u64, Option<String>), ControllerError> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 1024];
+    let header_end = loop {
+        if bytes.len() >= 16 * 1024 {
+            return Err(ControllerError::Protocol);
+        }
+        let count = stream.read(&mut buffer).map_err(ControllerError::Io)?;
+        if count == 0 {
+            return Err(ControllerError::Protocol);
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+        if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index + 4;
+        }
+    };
+    let header =
+        std::str::from_utf8(&bytes[..header_end]).map_err(|_| ControllerError::Protocol)?;
+    let mut lines = header.lines();
+    let status = response_status(lines.next().ok_or(ControllerError::Protocol)?)?;
+    if status != 200 {
+        return Err(ControllerError::Rejected(status));
+    }
+    let mut length = None;
+    let mut content_type = None;
+    for line in lines {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once(':').ok_or(ControllerError::Protocol)?;
+        if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Err(ControllerError::Protocol);
+            }
+            length = Some(
+                value
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| ControllerError::Protocol)?,
+            );
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(ControllerError::Protocol);
+        } else if name.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                return Err(ControllerError::Protocol);
+            }
+            content_type = Some(value.trim().to_ascii_lowercase());
+        }
+    }
+    let length = length
+        .filter(|length| *length > 0 && *length <= maximum_body)
+        .ok_or(ControllerError::Protocol)?;
+    let initial = bytes.split_off(header_end);
+    if u64::try_from(initial.len()).map_err(|_| ControllerError::Protocol)? > length {
+        return Err(ControllerError::Protocol);
+    }
+    Ok((initial, length, content_type))
 }
 /// Stable redacted controller-client failure.
 #[derive(Debug)]

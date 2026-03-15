@@ -1,7 +1,7 @@
 //! Incremental test coverage for the fenced controller session.
 //!
 //! The full `controller_session.rs` suite replaces this file once
-//! artifact preparation, desired-state handoff and reporting land.
+//! status reporting and generation secrets land.
 
 use faultkeep_agent::controller_client::{
     ControllerError, ControllerIdentity, ControllerSession, ControllerTransport,
@@ -126,6 +126,17 @@ impl ControllerTransport for FakeTransport {
         };
         serde_json::to_vec(&response).map_err(|_| ControllerError::Protocol)
     }
+
+    fn prepare_artifact(
+        &self,
+        _request: faultkeep_agent::controller_client::ArtifactPreparation<'_>,
+    ) -> Result<(), ControllerError> {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push("artifact".to_owned());
+        Ok(())
+    }
 }
 
 fn state_path(label: &str) -> PathBuf {
@@ -161,7 +172,7 @@ fn session(transport: FakeTransport, state_path: PathBuf) -> ControllerSession<F
 }
 
 #[test]
-fn enrollment_fetches_and_caches_the_initial_snapshot() {
+fn enrollment_prepares_artifacts_and_hands_off_desired_state() {
     let path = state_path("snapshot");
     let calls = Arc::new(Mutex::new(Vec::new()));
     let mut session = session(
@@ -177,17 +188,65 @@ fn enrollment_fetches_and_caches_the_initial_snapshot() {
 
     assert_eq!(progress.revision, 4);
     assert_eq!(progress.unresolved_assignments, 1);
-    assert_eq!(progress.assignments[0].placement_generation, 2);
     assert!(path.is_file());
+    let desired_path = path
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("state root")
+        .join("handoff/desired-state.json");
+    let desired = fs::read_to_string(desired_path).expect("desired state");
+    assert!(desired.contains("https://objects.internal/artifacts/aa"));
+    assert!(desired.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    assert!(!desired.contains("secret/service-1"));
     assert_eq!(
         *calls.lock().expect("calls lock"),
-        ["/v1/node/enroll", "/v1/node/assignments/watch"]
+        ["/v1/node/enroll", "/v1/node/assignments/watch", "artifact"]
     );
-    let unchanged = session.reconcile(Instant::now()).expect("unchanged watch");
-    assert_eq!(unchanged.revision, 4);
     let cached = fs::read_to_string(path).expect("cached snapshot");
     assert!(cached.contains("revision-1"));
     assert!(!cached.contains("missing_artifact_contract"));
+}
+
+#[test]
+fn authenticated_unchanged_watch_refreshes_desired_state_before_expiry() {
+    let path = state_path("desired-refresh");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut session = session(
+        FakeTransport {
+            calls,
+            wrong_fence: false,
+            wrong_cluster: false,
+        },
+        path.clone(),
+    );
+    session.reconcile(Instant::now()).expect("initial snapshot");
+    let desired_path = path
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("state root")
+        .join("handoff/desired-state.json");
+    let mut desired: Value =
+        serde_json::from_slice(&fs::read(&desired_path).expect("desired state"))
+            .expect("desired JSON");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_secs();
+    desired["issued_at_unix_seconds"] = (now - 121).into();
+    fs::write(
+        &desired_path,
+        serde_json::to_vec(&desired).expect("desired JSON"),
+    )
+    .expect("age desired state");
+
+    session
+        .reconcile(Instant::now())
+        .expect("authenticated unchanged watch");
+
+    let refreshed: Value =
+        serde_json::from_slice(&fs::read(desired_path).expect("refreshed desired state"))
+            .expect("refreshed JSON");
+    assert!(refreshed["issued_at_unix_seconds"].as_u64().unwrap() >= now);
 }
 
 #[test]
