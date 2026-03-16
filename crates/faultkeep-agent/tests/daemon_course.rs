@@ -3,11 +3,17 @@
 //! Provisional; superseded by `daemon_services.rs` once the
 //! synchronizer service exists.
 
-use faultkeep_agent::daemon::{AgentConfig, DaemonError, SyncerConfig};
+use faultkeep_agent::daemon::{
+    AgentConfig, DaemonError, ReconcileWork, ShutdownToken, SyncerConfig, run_service,
+};
 use std::{
     fs,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const AGENT_CONFIG: &str = include_str!("../../../packaging/config/agent.toml");
@@ -103,4 +109,63 @@ fn worker_listener_and_gateway_trust_are_an_atomic_policy() {
         Err(DaemonError::InvalidConfig)
     ));
     fs::remove_dir_all(root).expect("temporary directory must be removed");
+}
+
+struct StopsItself {
+    shutdown: ShutdownToken,
+    reconciles: Arc<AtomicUsize>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl ReconcileWork for StopsItself {
+    fn reconcile(&mut self) -> Result<(), DaemonError> {
+        self.reconciles.fetch_add(1, Ordering::AcqRel);
+        self.shutdown.request();
+        Ok(())
+    }
+
+    fn shutdown(&mut self, _deadline: Instant) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn cooperative_shutdown_runs_cleanup_once_work_stops() {
+    let shutdown = ShutdownToken::default();
+    let reconciles = Arc::new(AtomicUsize::new(0));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let mut work = StopsItself {
+        shutdown: shutdown.clone(),
+        reconciles: Arc::clone(&reconciles),
+        stopped: Arc::clone(&stopped),
+    };
+    run_service(&mut work, &shutdown, Duration::from_millis(1)).expect("service must stop cleanly");
+    assert_eq!(reconciles.load(Ordering::Acquire), 1);
+    assert!(stopped.load(Ordering::Acquire));
+}
+
+struct FatalWork {
+    stopped: bool,
+}
+
+impl ReconcileWork for FatalWork {
+    fn reconcile(&mut self) -> Result<(), DaemonError> {
+        Err(DaemonError::InvalidConfig)
+    }
+
+    fn shutdown(&mut self, _deadline: Instant) {
+        self.stopped = true;
+    }
+}
+
+#[test]
+fn fatal_failure_is_fail_closed_and_still_cleans_up() {
+    let mut work = FatalWork { stopped: false };
+    let result = run_service(
+        &mut work,
+        &ShutdownToken::default(),
+        Duration::from_millis(1),
+    );
+    assert!(matches!(result, Err(DaemonError::InvalidConfig)));
+    assert!(work.stopped);
 }

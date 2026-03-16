@@ -2,6 +2,10 @@
 
 use crate::controller_client::ControllerError;
 use serde::Deserialize;
+use signal_hook::{
+    consts::{SIGINT, SIGTERM},
+    flag,
+};
 use std::{
     collections::BTreeSet,
     error::Error,
@@ -10,9 +14,17 @@ use std::{
     io::{self, Read},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 const CONFIG_LIMIT: u64 = 64 * 1024;
+const MAXIMUM_BACKOFF: Duration = Duration::from_secs(30);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Strict configuration accepted by the node service.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -222,6 +234,79 @@ impl SyncerConfig {
     }
 }
 
+/// Cloneable, signal-compatible cooperative shutdown token.
+#[derive(Clone, Debug, Default)]
+pub struct ShutdownToken(Arc<AtomicBool>);
+
+impl ShutdownToken {
+    /// Requests shutdown. Repeated calls are harmless.
+    pub fn request(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Returns whether shutdown has been requested.
+    #[must_use]
+    pub fn requested(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Registers termination and interrupt signals against this token.
+    pub fn install_signals(&self) -> Result<(), DaemonError> {
+        flag::register(SIGTERM, Arc::clone(&self.0)).map_err(DaemonError::Io)?;
+        flag::register(SIGINT, Arc::clone(&self.0)).map_err(DaemonError::Io)?;
+        Ok(())
+    }
+
+    fn wait(&self, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        while !self.requested() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25).min(duration));
+        }
+    }
+}
+
+/// A bounded unit of daemon reconciliation, injectable for lifecycle tests.
+pub trait ReconcileWork {
+    /// Performs one idempotent reconciliation pass.
+    fn reconcile(&mut self) -> Result<(), DaemonError>;
+
+    /// Records a failed reconciliation before retry policy is applied.
+    fn reconciliation_failed(&mut self) {}
+
+    /// Performs bounded shutdown after admission closes.
+    fn shutdown(&mut self, _deadline: Instant) {}
+}
+
+/// Runs an idempotent work loop with capped exponential retry delay.
+pub fn run_service<W: ReconcileWork>(
+    work: &mut W,
+    shutdown: &ShutdownToken,
+    interval: Duration,
+) -> Result<(), DaemonError> {
+    if interval.is_zero() {
+        return Err(DaemonError::InvalidConfig);
+    }
+    let mut backoff = interval;
+    while !shutdown.requested() {
+        match work.reconcile() {
+            Ok(()) => backoff = interval,
+            Err(error) if error.retryable() => {
+                work.reconciliation_failed();
+                eprintln!("faultkeep service retry: {error}");
+                backoff = backoff.saturating_mul(2).min(MAXIMUM_BACKOFF);
+            }
+            Err(error) => {
+                work.reconciliation_failed();
+                work.shutdown(Instant::now() + SHUTDOWN_TIMEOUT);
+                return Err(error);
+            }
+        }
+        shutdown.wait(backoff);
+    }
+    work.shutdown(Instant::now() + SHUTDOWN_TIMEOUT);
+    Ok(())
+}
+
 fn valid_https_endpoint(value: &str) -> bool {
     let Some(authority) = value.strip_prefix("https://") else {
         return false;
@@ -331,6 +416,20 @@ pub enum DaemonError {
     Controller(ControllerError),
     /// An operating-system operation failed.
     Io(io::Error),
+}
+
+impl DaemonError {
+    fn retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(_)
+                | Self::ProcessStart
+                | Self::ResourceIsolation
+                | Self::DeadlineExceeded
+                | Self::SecretProviderUnavailable
+                | Self::Controller(_)
+        )
+    }
 }
 
 impl fmt::Display for DaemonError {
