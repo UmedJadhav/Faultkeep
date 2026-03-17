@@ -1,7 +1,16 @@
 //! Bounded production service loops for artifact synchronization and node execution.
 
-use crate::controller_client::ControllerError;
+use crate::{
+    admission::Generation,
+    artifact_download::{
+        ArchiveError, ArchivePolicy, TarArchiveBackend, publish_staging, stage_archive,
+    },
+    artifact_store::{DesiredStateDocument, ReleaseId, Sha256Digest, SyncLock},
+    controller_client::ControllerError,
+    sync_handshake::{HandshakeStore, MutableDataPolicy, SyncPreparationStep},
+};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
     flag,
@@ -10,21 +19,27 @@ use std::{
     collections::BTreeSet,
     error::Error,
     fmt,
-    fs::{self, File},
-    io::{self, Read},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const CONFIG_LIMIT: u64 = 64 * 1024;
+const DESIRED_STATE_LIMIT: u64 = 4 * 1024 * 1024;
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 const MAXIMUM_BACKOFF: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const MAXIMUM_RELEASE_ENTRIES: usize = 16_384;
+const MAXIMUM_PLUGIN_RECORDS: usize = 4_096;
+const MAXIMUM_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+static NEXT_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(1);
 
 /// Strict configuration accepted by the node service.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -307,6 +322,360 @@ pub fn run_service<W: ReconcileWork>(
     Ok(())
 }
 
+/// Runs the production artifact synchronization service until cooperative shutdown.
+pub fn run_syncer(config: SyncerConfig, shutdown: ShutdownToken) -> Result<(), DaemonError> {
+    config.validate()?;
+    prepare_owned_directory(&config.artifact_root)?;
+    prepare_owned_directory(&config.plugin_root)?;
+    let mut service = SyncerService::open(config)?;
+    run_service(&mut service, &shutdown, RECONCILE_INTERVAL)
+}
+
+/// Executes exactly one production synchronization pass.
+///
+/// This entry point is intended for service probes and deterministic acceptance
+/// tests; it acquires the same exclusive lock and applies the same bounds as the daemon.
+pub fn reconcile_syncer_once(config: SyncerConfig) -> Result<(), DaemonError> {
+    config.validate()?;
+    prepare_owned_directory(&config.artifact_root)?;
+    prepare_owned_directory(&config.plugin_root)?;
+    let mut service = SyncerService::open(config)?;
+    service.reconcile()
+}
+
+struct SyncerService {
+    config: SyncerConfig,
+    handshake: HandshakeStore,
+    accepted_revision: u64,
+    _lock: SyncLock,
+}
+
+impl SyncerService {
+    fn open(config: SyncerConfig) -> Result<Self, DaemonError> {
+        validate_shared_directory(&config.handoff_root)?;
+        prepare_owned_directory(&config.artifact_root.join("objects"))?;
+        prepare_owned_directory(&config.artifact_root.join("releases"))?;
+        validate_shared_directory(&config.agent_progress_root)?;
+        let handshake = HandshakeStore::open(
+            &config.plugin_root,
+            &config.agent_progress_root,
+            config.artifact_root.join("releases"),
+        )
+        .map_err(|_| DaemonError::DurableState)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| DaemonError::Clock)?
+            .as_secs();
+        let lock = SyncLock::acquire(
+            config.artifact_root.join("synchronizer.lock"),
+            now,
+            Duration::from_secs(600),
+            process_is_alive,
+        )
+        .map_err(|_| DaemonError::LockUnavailable)?;
+        let accepted_revision = read_revision(&config.artifact_root.join("accepted-revision"))?;
+        Ok(Self {
+            config,
+            handshake,
+            accepted_revision,
+            _lock: lock,
+        })
+    }
+
+    fn desired(&self) -> Result<Option<DesiredStateDocument>, DaemonError> {
+        let path = self.config.handoff_root.join("desired-state.json");
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() && !peer_writable(&metadata) => {}
+            Ok(_) => return Err(DaemonError::UnsafeFilesystem),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(DaemonError::Io(error)),
+        }
+        let bytes = read_bounded(&path, DESIRED_STATE_LIMIT)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| DaemonError::Clock)?
+            .as_secs();
+        DesiredStateDocument::parse(&bytes, now)
+            .map(Some)
+            .map_err(|_| DaemonError::InvalidDesiredState)
+    }
+
+    fn downloaded_object(&self, digest: &Sha256Digest) -> Result<PathBuf, DaemonError> {
+        let path = self
+            .config
+            .artifact_root
+            .join("objects")
+            .join(digest.as_str());
+        let metadata = fs::symlink_metadata(&path).map_err(DaemonError::Io)?;
+        if !metadata.file_type().is_file() || metadata.len() > self.config.maximum_cache_bytes {
+            return Err(DaemonError::UnsafeFilesystem);
+        }
+        Ok(path)
+    }
+
+    fn import_prepared_artifact(
+        &self,
+        release: &ReleaseId,
+        digest: &Sha256Digest,
+    ) -> Result<(), DaemonError> {
+        let source_path = self
+            .config
+            .handoff_root
+            .join("objects")
+            .join(digest.as_str());
+        let mut source = File::open(&source_path).map_err(DaemonError::Io)?;
+        let source_metadata = source.metadata().map_err(DaemonError::Io)?;
+        if !source_metadata.file_type().is_file()
+            || peer_writable(&source_metadata)
+            || source_metadata.len() == 0
+            || source_metadata.len() > MAXIMUM_ARTIFACT_BYTES
+        {
+            return Err(DaemonError::UnsafeFilesystem);
+        }
+        self.verify_content(&source_path, digest)?;
+
+        let objects = self.config.artifact_root.join("objects");
+        let object = objects.join(digest.as_str());
+        if object.exists() {
+            self.verify_content(&object, digest)?;
+        } else {
+            let temporary = objects.join(format!(
+                ".{}.import-{}-{}",
+                digest.as_str(),
+                std::process::id(),
+                NEXT_TEMPORARY_FILE.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut destination = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temporary)
+                .map_err(DaemonError::Io)?;
+            let copied = io::copy(
+                &mut Read::by_ref(&mut source).take(MAXIMUM_ARTIFACT_BYTES.saturating_add(1)),
+                &mut destination,
+            );
+            let copy_result = copied
+                .map_err(DaemonError::Io)
+                .and_then(|bytes| {
+                    if bytes != source_metadata.len() || bytes > MAXIMUM_ARTIFACT_BYTES {
+                        Err(DaemonError::UnsafeFilesystem)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .and_then(|()| destination.sync_all().map_err(DaemonError::Io))
+                .and_then(|()| self.verify_content(&temporary, digest));
+            if let Err(error) = copy_result {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+            match fs::hard_link(&temporary, &object) {
+                Ok(()) => fs::remove_file(&temporary).map_err(DaemonError::Io)?,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    fs::remove_file(&temporary).map_err(DaemonError::Io)?;
+                    self.verify_content(&object, digest)?;
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(DaemonError::Io(error));
+                }
+            }
+            File::open(&objects)
+                .and_then(|directory| directory.sync_all())
+                .map_err(DaemonError::Io)?;
+        }
+
+        let releases = self.config.artifact_root.join("releases");
+        let release_path = releases.join(release.as_str());
+        if release_path.exists() {
+            validate_release_tree(&release_path)?;
+            share_release_readonly(&release_path)?;
+            return Ok(());
+        }
+        let staging = releases.join(format!(
+            ".{}.staging-{}-{}",
+            release.as_str(),
+            std::process::id(),
+            NEXT_TEMPORARY_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let policy = ArchivePolicy {
+            maximum_files: MAXIMUM_RELEASE_ENTRIES,
+            maximum_file_bytes: MAXIMUM_ARTIFACT_BYTES,
+            maximum_expanded_bytes: MAXIMUM_ARTIFACT_BYTES.saturating_mul(4),
+            expected_uid: 0,
+            expected_gid: 0,
+            case_insensitive_paths: false,
+            reserved_paths: BTreeSet::new(),
+        };
+        let mut backend = TarArchiveBackend::default();
+        stage_archive(&mut backend, &object, &staging, &policy)
+            .map_err(|_| DaemonError::UnsafeFilesystem)?;
+        if let Err(error) = share_release_readonly(&staging) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        match publish_staging(&staging, &release_path) {
+            Ok(()) => Ok(()),
+            Err(ArchiveError::DestinationExists) => {
+                let _ = fs::remove_dir_all(&staging);
+                validate_release_tree(&release_path)
+            }
+            Err(_) => {
+                let _ = fs::remove_dir_all(&staging);
+                Err(DaemonError::UnsafeFilesystem)
+            }
+        }
+    }
+
+    fn verify_content(&self, path: &Path, digest: &Sha256Digest) -> Result<(), DaemonError> {
+        let mut file = File::open(path).map_err(DaemonError::Io)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let count = file.read(&mut buffer).map_err(DaemonError::Io)?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+        if format!("{:x}", hasher.finalize()) != digest.as_str() {
+            return Err(DaemonError::DigestMismatch);
+        }
+        Ok(())
+    }
+}
+
+impl ReconcileWork for SyncerService {
+    fn reconcile(&mut self) -> Result<(), DaemonError> {
+        let Some(document) = self.desired()? else {
+            notify_service_manager("STATUS=waiting-for-desired-state")?;
+            return Ok(());
+        };
+        if document.revision < self.accepted_revision {
+            return Err(DaemonError::DesiredStateReplay);
+        }
+        let deadline = Instant::now() + Duration::from_secs(self.config.overall_timeout_seconds);
+        let desired_ids = document
+            .plugins
+            .iter()
+            .map(|plugin| plugin.id.as_str())
+            .collect::<BTreeSet<_>>();
+        for batch in document.plugins.chunks(self.config.maximum_concurrency) {
+            for plugin in batch {
+                if Instant::now() >= deadline {
+                    return Err(DaemonError::DeadlineExceeded);
+                }
+                if plugin.disabled {
+                    self.handshake
+                        .sync_set_disabled(&plugin.id, true)
+                        .map_err(|_| DaemonError::DurableState)?;
+                    continue;
+                }
+                self.handshake
+                    .sync_set_disabled(&plugin.id, false)
+                    .map_err(|_| DaemonError::DurableState)?;
+                let generation =
+                    Generation::new(document.revision).ok_or(DaemonError::InvalidDesiredState)?;
+                self.handshake
+                    .sync_record_preparation_step(
+                        &plugin.id,
+                        &plugin.release,
+                        &plugin.sha256,
+                        generation,
+                        SyncPreparationStep::Requested,
+                    )
+                    .map_err(|_| DaemonError::DurableState)?;
+                self.import_prepared_artifact(&plugin.release, &plugin.sha256)?;
+                let object = self.downloaded_object(&plugin.sha256)?;
+                self.handshake
+                    .sync_record_preparation_step(
+                        &plugin.id,
+                        &plugin.release,
+                        &plugin.sha256,
+                        generation,
+                        SyncPreparationStep::Downloaded,
+                    )
+                    .map_err(|_| DaemonError::DurableState)?;
+                self.verify_content(&object, &plugin.sha256)?;
+                self.handshake
+                    .sync_record_preparation_step(
+                        &plugin.id,
+                        &plugin.release,
+                        &plugin.sha256,
+                        generation,
+                        SyncPreparationStep::Verified,
+                    )
+                    .map_err(|_| DaemonError::DurableState)?;
+                validate_release_tree(
+                    &self
+                        .config
+                        .artifact_root
+                        .join("releases")
+                        .join(plugin.release.as_str()),
+                )?;
+                self.handshake
+                    .sync_record_preparation_step(
+                        &plugin.id,
+                        &plugin.release,
+                        &plugin.sha256,
+                        generation,
+                        SyncPreparationStep::Staged,
+                    )
+                    .map_err(|_| DaemonError::DurableState)?;
+                match self.handshake.sync_request_activation(
+                    &plugin.id,
+                    plugin.release.clone(),
+                    generation,
+                ) {
+                    Ok(_) => {}
+                    Err(crate::sync_handshake::HandshakeError::StaleGeneration)
+                        if document.revision == self.accepted_revision => {}
+                    Err(_) => return Err(DaemonError::DurableState),
+                }
+            }
+        }
+        let mut actual_count = 0usize;
+        for entry in fs::read_dir(&self.config.plugin_root).map_err(DaemonError::Io)? {
+            let entry = entry.map_err(DaemonError::Io)?;
+            actual_count = actual_count.saturating_add(1);
+            if actual_count > MAXIMUM_PLUGIN_RECORDS {
+                return Err(DaemonError::CapacityExceeded);
+            }
+            if !entry.file_type().map_err(DaemonError::Io)?.is_dir() {
+                return Err(DaemonError::UnsafeFilesystem);
+            }
+            let id = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| DaemonError::UnsafeFilesystem)?;
+            if !desired_ids.contains(id.as_str()) {
+                if self
+                    .handshake
+                    .sync_finalize_completed_removal(&id)
+                    .map_err(|_| DaemonError::DurableState)?
+                {
+                    continue;
+                }
+                self.handshake
+                    .sync_request_removal(&id, MutableDataPolicy::Preserve)
+                    .map_err(|_| DaemonError::DurableState)?;
+            }
+        }
+        enforce_cache_bound(&self.config.artifact_root, self.config.maximum_cache_bytes)?;
+        write_revision(
+            &self.config.artifact_root.join("accepted-revision"),
+            document.revision,
+        )?;
+        self.accepted_revision = document.revision;
+        notify_service_manager("READY=1\nSTATUS=reconciled")?;
+        Ok(())
+    }
+
+    fn shutdown(&mut self, _deadline: Instant) {
+        let _ = notify_service_manager("STOPPING=1");
+    }
+}
+
 fn valid_https_endpoint(value: &str) -> bool {
     let Some(authority) = value.strip_prefix("https://") else {
         return false;
@@ -318,6 +687,16 @@ fn valid_https_endpoint(value: &str) -> bool {
 
 fn paths_overlap(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
+}
+
+#[cfg(target_os = "linux")]
+fn process_is_alive(pid: u32) -> bool {
+    Path::new("/proc").join(pid.to_string()).is_dir()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_is_alive(_pid: u32) -> bool {
+    false
 }
 
 fn read_bounded_secure(
@@ -362,6 +741,68 @@ fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, DaemonError> {
     Ok(bytes)
 }
 
+fn prepare_owned_directory(path: &Path) -> Result<(), DaemonError> {
+    fs::create_dir_all(path).map_err(DaemonError::Io)?;
+    let metadata = fs::symlink_metadata(path).map_err(DaemonError::Io)?;
+    if !metadata.file_type().is_dir() || peer_writable(&metadata) {
+        return Err(DaemonError::UnsafeFilesystem);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != rustix::process::geteuid().as_raw() {
+            return Err(DaemonError::InvalidIdentity);
+        }
+    }
+    Ok(())
+}
+
+fn validate_shared_directory(path: &Path) -> Result<(), DaemonError> {
+    let metadata = fs::symlink_metadata(path).map_err(DaemonError::Io)?;
+    if !metadata.file_type().is_dir() || peer_writable(&metadata) {
+        return Err(DaemonError::UnsafeFilesystem);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn share_release_readonly(root: &Path) -> Result<(), DaemonError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut pending = vec![root.to_path_buf()];
+    let mut count = 0usize;
+    while let Some(path) = pending.pop() {
+        let metadata = fs::symlink_metadata(&path).map_err(DaemonError::Io)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        count = count.saturating_add(1);
+        if count > MAXIMUM_RELEASE_ENTRIES {
+            return Err(DaemonError::CapacityExceeded);
+        }
+        if metadata.file_type().is_dir() {
+            for entry in fs::read_dir(&path).map_err(DaemonError::Io)? {
+                pending.push(entry.map_err(DaemonError::Io)?.path());
+            }
+        } else if !metadata.file_type().is_file() {
+            return Err(DaemonError::UnsafeFilesystem);
+        }
+        let owner_mode = metadata.permissions().mode() & 0o700;
+        let group_read_execute = (owner_mode & 0o500) >> 3;
+        fs::set_permissions(
+            &path,
+            fs::Permissions::from_mode(owner_mode | group_read_execute),
+        )
+        .map_err(DaemonError::Io)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn share_release_readonly(_root: &Path) -> Result<(), DaemonError> {
+    Ok(())
+}
+
 #[cfg(unix)]
 fn peer_writable(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -371,6 +812,115 @@ fn peer_writable(metadata: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn peer_writable(_metadata: &fs::Metadata) -> bool {
     false
+}
+
+fn validate_release_tree(root: &Path) -> Result<(), DaemonError> {
+    let root_metadata = fs::symlink_metadata(root).map_err(DaemonError::Io)?;
+    if !root_metadata.file_type().is_dir() || peer_writable(&root_metadata) {
+        return Err(DaemonError::UnsafeFilesystem);
+    }
+    let mut pending = vec![root.to_path_buf()];
+    let mut count = 0usize;
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).map_err(DaemonError::Io)? {
+            let entry = entry.map_err(DaemonError::Io)?;
+            count = count.saturating_add(1);
+            if count > MAXIMUM_RELEASE_ENTRIES {
+                return Err(DaemonError::CapacityExceeded);
+            }
+            let metadata = fs::symlink_metadata(entry.path()).map_err(DaemonError::Io)?;
+            if peer_writable(&metadata) || metadata.file_type().is_symlink() {
+                return Err(DaemonError::UnsafeFilesystem);
+            }
+            if metadata.file_type().is_dir() {
+                pending.push(entry.path());
+            } else if !metadata.file_type().is_file() {
+                return Err(DaemonError::UnsafeFilesystem);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn enforce_cache_bound(root: &Path, maximum: u64) -> Result<(), DaemonError> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut total = 0u64;
+    let mut count = 0usize;
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).map_err(DaemonError::Io)? {
+            let entry = entry.map_err(DaemonError::Io)?;
+            count = count.saturating_add(1);
+            if count > MAXIMUM_RELEASE_ENTRIES * 4 {
+                return Err(DaemonError::CapacityExceeded);
+            }
+            let metadata = fs::symlink_metadata(entry.path()).map_err(DaemonError::Io)?;
+            if metadata.file_type().is_symlink() {
+                return Err(DaemonError::UnsafeFilesystem);
+            }
+            if metadata.file_type().is_dir() {
+                pending.push(entry.path());
+            } else if metadata.file_type().is_file() {
+                total = total
+                    .checked_add(metadata.len())
+                    .ok_or(DaemonError::CapacityExceeded)?;
+                if total > maximum {
+                    return Err(DaemonError::CapacityExceeded);
+                }
+            } else {
+                return Err(DaemonError::UnsafeFilesystem);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_revision(path: &Path) -> Result<u64, DaemonError> {
+    match fs::read_to_string(path) {
+        Ok(value) => value.trim().parse().map_err(|_| DaemonError::DurableState),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(DaemonError::Io(error)),
+    }
+}
+
+fn write_revision(path: &Path, revision: u64) -> Result<(), DaemonError> {
+    let temporary = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMPORARY_FILE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .map_err(DaemonError::Io)?;
+    writeln!(file, "{revision}").map_err(DaemonError::Io)?;
+    file.sync_all().map_err(DaemonError::Io)?;
+    fs::rename(&temporary, path).map_err(DaemonError::Io)?;
+    File::open(path.parent().ok_or(DaemonError::UnsafeFilesystem)?)
+        .and_then(|directory| directory.sync_all())
+        .map_err(DaemonError::Io)
+}
+
+#[cfg(unix)]
+fn notify_service_manager(message: &str) -> Result<(), DaemonError> {
+    use std::os::unix::net::UnixDatagram;
+    let Some(socket) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let path = Path::new(&socket);
+    if !path.is_absolute() {
+        return Err(DaemonError::InvalidNotifySocket);
+    }
+    let sender = UnixDatagram::unbound().map_err(DaemonError::Io)?;
+    sender
+        .send_to(message.as_bytes(), path)
+        .map_err(DaemonError::Io)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn notify_service_manager(_message: &str) -> Result<(), DaemonError> {
+    Ok(())
 }
 
 /// Stable, redacted daemon failure categories.
