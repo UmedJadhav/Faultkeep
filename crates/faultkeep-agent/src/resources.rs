@@ -142,6 +142,116 @@ pub trait SystemManagerTransport: Send + Sync {
     fn list_plugin_scopes(&self) -> Result<Vec<ScopeName>, IsolationError>;
 }
 
+/// Blocking production D-Bus transport for the system service manager.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub struct ZbusSystemManager {
+    connection: zbus::blocking::Connection,
+}
+
+#[cfg(target_os = "linux")]
+impl ZbusSystemManager {
+    /// Connects to the host system bus.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IsolationError::ServiceManager`] when the system bus is not
+    /// available or authentication fails.
+    pub fn connect_system() -> Result<Self, IsolationError> {
+        zbus::blocking::Connection::system()
+            .map(|connection| Self { connection })
+            .map_err(|_| IsolationError::ServiceManager)
+    }
+
+    fn manager(&self) -> Result<zbus::blocking::Proxy<'_>, IsolationError> {
+        zbus::blocking::Proxy::new(
+            &self.connection,
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+        )
+        .map_err(|_| IsolationError::ServiceManager)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SystemManagerTransport for ZbusSystemManager {
+    fn start_transient_scope(&self, request: &TransientScopeRequest) -> Result<(), IsolationError> {
+        use zbus::zvariant::{Array, OwnedObjectPath, OwnedValue, Str, Value};
+
+        let mut properties = Vec::<(&str, OwnedValue)>::with_capacity(request.properties.len());
+        for property in &request.properties {
+            let (name, value) = match property {
+                ScopeProperty::MemoryMax(value) => ("MemoryMax", OwnedValue::from(*value)),
+                ScopeProperty::TasksMax(value) => ("TasksMax", OwnedValue::from(*value)),
+                ScopeProperty::CpuWeight(value) => ("CPUWeight", OwnedValue::from(*value)),
+                ScopeProperty::CpuQuotaPerSecUsec(value) => {
+                    ("CPUQuotaPerSecUSec", OwnedValue::from(*value))
+                }
+                ScopeProperty::Pids(pids) => {
+                    let array = Array::from(pids.clone());
+                    let value = OwnedValue::try_from(Value::from(array))
+                        .map_err(|_| IsolationError::ServiceManager)?;
+                    ("PIDs", value)
+                }
+                ScopeProperty::CollectMode(mode) => {
+                    ("CollectMode", OwnedValue::from(Str::from(*mode)))
+                }
+            };
+            properties.push((name, value));
+        }
+        let auxiliary = Vec::<(&str, Vec<(&str, OwnedValue)>)>::new();
+        let _: OwnedObjectPath = self
+            .manager()?
+            .call(
+                "StartTransientUnit",
+                &(request.name.as_str(), request.mode, properties, auxiliary),
+            )
+            .map_err(|_| IsolationError::ServiceManager)?;
+        Ok(())
+    }
+
+    fn stop_unit(&self, name: &ScopeName) -> Result<(), IsolationError> {
+        use zbus::zvariant::OwnedObjectPath;
+
+        let _: OwnedObjectPath = self
+            .manager()?
+            .call("StopUnit", &(name.as_str(), "replace"))
+            .map_err(|_| IsolationError::ServiceManager)?;
+        Ok(())
+    }
+
+    fn list_plugin_scopes(&self) -> Result<Vec<ScopeName>, IsolationError> {
+        use zbus::zvariant::OwnedObjectPath;
+
+        type UnitRow = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            OwnedObjectPath,
+            u32,
+            String,
+            OwnedObjectPath,
+        );
+        let rows: Vec<UnitRow> = self
+            .manager()?
+            .call(
+                "ListUnitsByPatterns",
+                &(
+                    Vec::<String>::new(),
+                    vec![String::from("faultkeep-plugin-*.scope")],
+                ),
+            )
+            .map_err(|_| IsolationError::ServiceManager)?;
+        rows.into_iter()
+            .map(|row| ScopeName::parse(row.0))
+            .collect()
+    }
+}
+
 /// Process control required to preserve freeze/place/thaw ordering.
 pub trait FrozenProcess: Send + Sync {
     /// Returns the diagnostic PID bound to this owned control capability.
