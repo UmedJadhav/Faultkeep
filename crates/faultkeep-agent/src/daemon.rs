@@ -1,4 +1,7 @@
 //! Bounded production service loops for artifact synchronization and node execution.
+// Course checkpoint: the health endpoint and host identity land before
+// AgentService wires them in; the agent-service commits remove this.
+#![allow(dead_code)]
 
 use crate::{
     admission::Generation,
@@ -6,8 +9,9 @@ use crate::{
         ArchiveError, ArchivePolicy, TarArchiveBackend, publish_staging, stage_archive,
     },
     artifact_store::{DesiredStateDocument, ReleaseId, Sha256Digest, SyncLock},
-    controller_client::ControllerError,
+    controller_client::{ControllerError, NodeCapacity},
     sync_handshake::{HandshakeStore, MutableDataPolicy, SyncPreparationStep},
+    telemetry::{HealthStatus, ProductionTelemetry},
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -21,7 +25,7 @@ use std::{
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -40,7 +44,6 @@ const MAXIMUM_RELEASE_ENTRIES: usize = 16_384;
 const MAXIMUM_PLUGIN_RECORDS: usize = 4_096;
 const MAXIMUM_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 static NEXT_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(1);
-
 /// Strict configuration accepted by the node service.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -341,6 +344,92 @@ pub fn reconcile_syncer_once(config: SyncerConfig) -> Result<(), DaemonError> {
     prepare_owned_directory(&config.plugin_root)?;
     let mut service = SyncerService::open(config)?;
     service.reconcile()
+}
+
+struct HealthServer;
+
+impl HealthServer {
+    fn start(
+        address: SocketAddr,
+        metrics_path: String,
+        telemetry: ProductionTelemetry,
+        shutdown: ShutdownToken,
+    ) -> Result<thread::JoinHandle<Result<(), DaemonError>>, DaemonError> {
+        let listener = TcpListener::bind(address).map_err(DaemonError::Io)?;
+        listener.set_nonblocking(true).map_err(DaemonError::Io)?;
+        Ok(thread::spawn(move || {
+            while !shutdown.requested() {
+                for _ in 0..32 {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            serve_health(stream, &metrics_path, &telemetry)?;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) => return Err(DaemonError::Io(error)),
+                    }
+                }
+                shutdown.wait(Duration::from_millis(50));
+            }
+            Ok(())
+        }))
+    }
+}
+
+fn serve_health(
+    mut stream: TcpStream,
+    metrics_path: &str,
+    telemetry: &ProductionTelemetry,
+) -> Result<(), DaemonError> {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .map_err(DaemonError::Io)?;
+    stream
+        .set_write_timeout(Some(Duration::from_millis(250)))
+        .map_err(DaemonError::Io)?;
+    let mut request = [0_u8; 1024];
+    let size = stream.read(&mut request).map_err(DaemonError::Io)?;
+    let line = request[..size]
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let status = telemetry.health(Instant::now());
+    let metrics_request = line
+        .strip_prefix(b"GET ")
+        .and_then(|line| line.strip_suffix(b" HTTP/1.1\r"))
+        .is_some_and(|path| path == metrics_path.as_bytes());
+    let (ok, content_type, body) = if line.starts_with(b"GET /live ") {
+        let live = status != HealthStatus::NotLive;
+        (
+            live,
+            "text/plain",
+            if live {
+                "live\n".to_owned()
+            } else {
+                "stalled\n".to_owned()
+            },
+        )
+    } else if line.starts_with(b"GET /ready ") {
+        let ready = matches!(status, HealthStatus::Ready | HealthStatus::Degraded);
+        let body = match status {
+            HealthStatus::Ready => "ready\n",
+            HealthStatus::Degraded => "degraded\n",
+            HealthStatus::NotLive | HealthStatus::NotReady => "not-ready\n",
+        };
+        (ready, "text/plain", body.to_owned())
+    } else if metrics_request {
+        match telemetry.render_prometheus() {
+            Ok(metrics) => (true, "text/plain; version=0.0.4", metrics),
+            Err(_) => (false, "text/plain", "telemetry-unavailable\n".to_owned()),
+        }
+    } else {
+        (false, "text/plain", "not-found\n".to_owned())
+    };
+    let status = if ok {
+        "200 OK"
+    } else {
+        "503 Service Unavailable"
+    };
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).map_err(DaemonError::Io)
 }
 
 struct SyncerService {
@@ -921,6 +1010,65 @@ fn notify_service_manager(message: &str) -> Result<(), DaemonError> {
 #[cfg(not(unix))]
 fn notify_service_manager(_message: &str) -> Result<(), DaemonError> {
     Ok(())
+}
+
+fn host_boot_id() -> Result<String, DaemonError> {
+    #[cfg(target_os = "linux")]
+    {
+        let value =
+            fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(DaemonError::Io)?;
+        let value = value.trim().to_owned();
+        if value.is_empty()
+            || value.len() > 128
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(DaemonError::InvalidIdentity);
+        }
+        Ok(value)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(format!("boot-{}", std::process::id()))
+    }
+}
+
+fn agent_incarnation() -> Result<String, DaemonError> {
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| DaemonError::Clock)?
+        .as_nanos();
+    Ok(format!("agent-{}-{started}", std::process::id()))
+}
+
+fn host_capacity() -> Result<NodeCapacity, DaemonError> {
+    let processors = std::thread::available_parallelism()
+        .map_err(DaemonError::Io)?
+        .get();
+    let cpu_millis = u64::try_from(processors)
+        .ok()
+        .and_then(|value| value.checked_mul(1_000))
+        .ok_or(DaemonError::CapacityExceeded)?;
+    #[cfg(target_os = "linux")]
+    let memory_bytes = {
+        let memory = fs::read_to_string("/proc/meminfo").map_err(DaemonError::Io)?;
+        let kib = memory
+            .lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))
+            .and_then(|value| value.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or(DaemonError::InvalidConfig)?;
+        kib.checked_mul(1_024)
+            .ok_or(DaemonError::CapacityExceeded)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let memory_bytes = 1_u64 << 30;
+    Ok(NodeCapacity {
+        cpu_millis,
+        memory_bytes,
+        tasks: 32_768,
+    })
 }
 
 /// Stable, redacted daemon failure categories.
