@@ -1,8 +1,11 @@
 //! Bounded production service loops for artifact synchronization and node execution.
-// Course checkpoint: the health endpoint and host identity land before
-// AgentService wires them in; the agent-service commits remove this.
+// Course checkpoint: node-service helpers land before AgentService
+// wires them in; the agent-service commits remove this allowance.
 #![allow(dead_code)]
 
+#[cfg(any(test, target_os = "linux"))]
+use crate::resources::ResourceIsolator;
+use crate::resources::ScopeName;
 use crate::{
     admission::Generation,
     artifact_download::{
@@ -10,6 +13,7 @@ use crate::{
     },
     artifact_store::{DesiredStateDocument, ReleaseId, Sha256Digest, SyncLock},
     controller_client::{ControllerError, NodeCapacity},
+    manifest::{HealthPolicy, ProcessIntegration, ValidatedManifest},
     sync_handshake::{HandshakeStore, MutableDataPolicy, SyncPreparationStep},
     telemetry::{HealthStatus, ProductionTelemetry},
 };
@@ -20,12 +24,13 @@ use signal_hook::{
     flag,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     error::Error,
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -40,6 +45,8 @@ const DESIRED_STATE_LIMIT: u64 = 4 * 1024 * 1024;
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 const MAXIMUM_BACKOFF: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const MAXIMUM_SHUTDOWN_PARALLELISM: NonZeroUsize =
+    NonZeroUsize::new(16).expect("shutdown parallelism is non-zero");
 const MAXIMUM_RELEASE_ENTRIES: usize = 16_384;
 const MAXIMUM_PLUGIN_RECORDS: usize = 4_096;
 const MAXIMUM_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
@@ -430,6 +437,134 @@ fn serve_health(
         "503 Service Unavailable"
     };
     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).map_err(DaemonError::Io)
+}
+
+fn plugin_ids_at(root: &Path, maximum_plugins: usize) -> Result<Vec<String>, DaemonError> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(root).map_err(DaemonError::Io)? {
+        let entry = entry.map_err(DaemonError::Io)?;
+        if !entry.file_type().map_err(DaemonError::Io)?.is_dir() {
+            return Err(DaemonError::UnsafeFilesystem);
+        }
+        let id = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| DaemonError::UnsafeFilesystem)?;
+        ids.push(id);
+        if ids.len() > maximum_plugins {
+            return Err(DaemonError::CapacityExceeded);
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+fn supported_health_policy(manifest: &ValidatedManifest) -> bool {
+    matches!(
+        (&manifest.integration, &manifest.health),
+        (ProcessIntegration::ExecOnly, HealthPolicy::Process { .. })
+            | (
+                ProcessIntegration::FaultkeepSdk { .. },
+                HealthPolicy::Sdk { .. }
+            )
+    )
+}
+
+fn manifest_is_compatible_with_placement(
+    manifest: &ValidatedManifest,
+    _placement_id: &str,
+) -> bool {
+    // The signed manifest identifies reusable artifact content. A placement is
+    // a fenced runtime instance and receives a new identity when rescheduled.
+    // Binding the two would make an immutable artifact unusable after failover.
+    supported_health_policy(manifest)
+}
+
+fn run_bounded_shutdown<T, F>(
+    items: Vec<T>,
+    maximum_parallelism: NonZeroUsize,
+    deadline: Instant,
+    terminate: F,
+) where
+    T: Send,
+    F: Fn(T, Instant) + Sync,
+{
+    if items.is_empty() {
+        return;
+    }
+    let worker_count = maximum_parallelism.get().min(items.len());
+    let queue = std::sync::Mutex::new(items.into_iter().collect::<VecDeque<_>>());
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let queue = &queue;
+            let terminate = &terminate;
+            scope.spawn(move || {
+                loop {
+                    let item = queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pop_front();
+                    let Some(item) = item else {
+                        break;
+                    };
+                    terminate(item, deadline);
+                }
+            });
+        }
+    });
+}
+
+fn validate_startup_handshakes(
+    handshake: &HandshakeStore,
+    plugins_root: &Path,
+    maximum_plugins: usize,
+) -> Result<(), DaemonError> {
+    for plugin in plugin_ids_at(plugins_root, maximum_plugins)? {
+        handshake
+            .agent_scan(&plugin)
+            .map_err(|_| DaemonError::DurableState)?;
+        handshake
+            .agent_activation_progress(&plugin)
+            .map_err(|_| DaemonError::DurableState)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn scope_name(plugin: &str, generation: Generation) -> Result<ScopeName, DaemonError> {
+    ScopeName::parse(format!(
+        "faultkeep-plugin-{plugin}-{}.scope",
+        generation.get()
+    ))
+    .map_err(|_| DaemonError::ResourceIsolation)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn reconcile_startup_scopes_with<I>(
+    isolator: &I,
+    expected: &BTreeSet<ScopeName>,
+) -> Result<(), DaemonError>
+where
+    I: ResourceIsolator,
+{
+    isolator
+        .reconcile_stale(expected)
+        .map(|_| ())
+        .map_err(|_| DaemonError::ResourceIsolation)
+}
+
+#[cfg(target_os = "linux")]
+fn reconcile_startup_scopes(expected: &BTreeSet<ScopeName>) -> Result<(), DaemonError> {
+    use crate::resources::{SystemdResourceIsolator, ZbusSystemManager};
+
+    let manager =
+        ZbusSystemManager::connect_system().map_err(|_| DaemonError::ResourceIsolation)?;
+    reconcile_startup_scopes_with(&SystemdResourceIsolator::new(manager), expected)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reconcile_startup_scopes(_expected: &BTreeSet<ScopeName>) -> Result<(), DaemonError> {
+    Ok(())
 }
 
 struct SyncerService {
@@ -1170,5 +1305,305 @@ impl Error for DaemonError {
             Self::Io(source) => Some(source),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DaemonError, manifest_is_compatible_with_placement, reconcile_startup_scopes_with,
+        run_bounded_shutdown, scope_name, validate_startup_handshakes,
+    };
+    use crate::{
+        admission::Generation,
+        artifact_store::{ReleaseId, Sha256Digest},
+        manifest::{ValidatedManifest, parse_toml},
+        resources::{
+            FrozenProcess, IsolationError, IsolationLease, ResourceIsolator, ResourceLimits,
+            ScopeName,
+        },
+        sync_handshake::{AgentActivationStep, HandshakeStore, SyncPreparationStep},
+    };
+    use std::{
+        collections::BTreeSet,
+        fs, io,
+        num::NonZeroUsize,
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+        process,
+        sync::{
+            Arc, Barrier, Mutex,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(1);
+
+    struct TestRoot(PathBuf);
+
+    impl TestRoot {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "faultkeep-daemon-{}-{}",
+                process::id(),
+                NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).expect("create test root");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_dir_all(&self.0)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                panic!("cleanup failed: {error}");
+            }
+        }
+    }
+
+    struct RecordingIsolator {
+        calls: Arc<AtomicUsize>,
+        existing: BTreeSet<ScopeName>,
+        removed: Arc<Mutex<Vec<ScopeName>>>,
+        fail: bool,
+    }
+
+    #[test]
+    fn reusable_manifest_identity_does_not_bind_to_ephemeral_placement() {
+        let root = TestRoot::new();
+        let executable = root.0.join("worker");
+        fs::write(&executable, b"#!/bin/sh\nexit 0\n").expect("write executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))
+            .expect("make executable");
+        let raw = parse_toml(
+            r#"
+schema_version = 1
+id = "sample-http"
+executable = "worker"
+
+[integration]
+kind = "exec_only"
+
+[identity]
+uid = 65534
+gid = 65534
+
+[resources]
+memory_mib = 64
+tasks = 32
+cpu_quota_micros = 50000
+cpu_period_micros = 100000
+
+[health]
+kind = "process"
+timeout_ms = 1000
+
+[ipc]
+kind = "disabled"
+
+[restart]
+max_attempts = 5
+window_ms = 60000
+initial_backoff_ms = 100
+maximum_backoff_ms = 5000
+"#,
+        )
+        .expect("parse manifest");
+        let manifest = ValidatedManifest::validate(raw, &root.0).expect("validate manifest");
+
+        assert!(manifest_is_compatible_with_placement(
+            &manifest,
+            "service-0000000000000002-0-19"
+        ));
+        assert_ne!(manifest.id.as_str(), "service-0000000000000002-0-19");
+    }
+
+    impl ResourceIsolator for RecordingIsolator {
+        fn isolate<P: FrozenProcess>(
+            &self,
+            _name: ScopeName,
+            _process: &P,
+            _limits: ResourceLimits,
+        ) -> Result<IsolationLease, IsolationError> {
+            Err(IsolationError::ServiceManager)
+        }
+
+        fn reconcile_stale(
+            &self,
+            expected: &BTreeSet<ScopeName>,
+        ) -> Result<Vec<ScopeName>, IsolationError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            if self.fail {
+                Err(IsolationError::ServiceManager)
+            } else {
+                let removed = self
+                    .existing
+                    .difference(expected)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                self.removed
+                    .lock()
+                    .expect("removed scopes remain available")
+                    .extend(removed.iter().cloned());
+                Ok(removed)
+            }
+        }
+
+        fn cleanup(&self, _name: &ScopeName) -> Result<(), IsolationError> {
+            Err(IsolationError::ServiceManager)
+        }
+    }
+
+    #[test]
+    fn restart_reaps_all_prior_scopes_before_durable_respawn() {
+        let root = TestRoot::new();
+        let plugins = root.0.join("plugins");
+        let store = HandshakeStore::open(
+            &plugins,
+            root.0.join("agent-progress"),
+            root.0.join("releases"),
+        )
+        .expect("open handshake store");
+        let current_generation = Generation::new(7).expect("generation");
+        let current_release = ReleaseId::new("release-current").expect("release");
+        let current_digest = Sha256Digest::new(&"a".repeat(64)).expect("digest");
+        for step in [
+            SyncPreparationStep::Requested,
+            SyncPreparationStep::Downloaded,
+            SyncPreparationStep::Verified,
+            SyncPreparationStep::Staged,
+        ] {
+            store
+                .sync_record_preparation_step(
+                    "worker-a",
+                    &current_release,
+                    &current_digest,
+                    current_generation,
+                    step,
+                )
+                .expect("record preparation progress");
+        }
+        store
+            .sync_request_activation("worker-a", current_release.clone(), current_generation)
+            .expect("record activation intent");
+        for step in [AgentActivationStep::Launched, AgentActivationStep::Ready] {
+            store
+                .agent_record_activation_step(
+                    "worker-a",
+                    &current_release,
+                    current_generation,
+                    step,
+                )
+                .expect("record activation progress");
+        }
+        store
+            .agent_mark_ready("worker-a", &current_release, current_generation)
+            .expect("record exact readiness");
+        store
+            .agent_record_activation_step(
+                "worker-a",
+                &current_release,
+                current_generation,
+                AgentActivationStep::Published,
+            )
+            .expect("record publication");
+
+        let current = scope_name("worker-a", current_generation).expect("current scope");
+        let stale = scope_name("worker-a", Generation::new(6).expect("stale generation"))
+            .expect("stale scope");
+        validate_startup_handshakes(&store, &plugins, 16).expect("durable state is valid");
+        let expected = BTreeSet::new();
+
+        let successful_calls = Arc::new(AtomicUsize::new(0));
+        let removed = Arc::new(Mutex::new(Vec::new()));
+        reconcile_startup_scopes_with(
+            &RecordingIsolator {
+                calls: Arc::clone(&successful_calls),
+                existing: BTreeSet::from([current.clone(), stale.clone()]),
+                removed: Arc::clone(&removed),
+                fail: false,
+            },
+            &expected,
+        )
+        .expect("startup cleanup succeeds");
+        assert_eq!(successful_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            removed
+                .lock()
+                .expect("removed scopes remain available")
+                .as_slice(),
+            &[stale, current]
+        );
+    }
+
+    #[test]
+    fn startup_scope_reconciliation_fails_closed() {
+        let failed_calls = Arc::new(AtomicUsize::new(0));
+        let removed = Arc::new(Mutex::new(Vec::new()));
+        let expected =
+            BTreeSet::from([
+                scope_name("worker-a", Generation::new(7).expect("generation"))
+                    .expect("current scope"),
+            ]);
+        assert!(matches!(
+            reconcile_startup_scopes_with(
+                &RecordingIsolator {
+                    calls: Arc::clone(&failed_calls),
+                    existing: expected.clone(),
+                    removed: Arc::clone(&removed),
+                    fail: true,
+                },
+                &expected,
+            ),
+            Err(DaemonError::ResourceIsolation)
+        ));
+        assert_eq!(failed_calls.load(Ordering::Acquire), 1);
+        assert!(
+            removed
+                .lock()
+                .expect("removed scopes remain available")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn shutdown_uses_bounded_workers_and_one_total_deadline() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let deadlines = Arc::new(Mutex::new(Vec::new()));
+        let first_pair = Arc::new(Barrier::new(2));
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        run_bounded_shutdown(
+            (0..8).collect(),
+            NonZeroUsize::new(2).expect("test parallelism is non-zero"),
+            deadline,
+            {
+                let active = Arc::clone(&active);
+                let maximum = Arc::clone(&maximum);
+                let deadlines = Arc::clone(&deadlines);
+                let first_pair = Arc::clone(&first_pair);
+                move |item, observed_deadline| {
+                    let current = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    maximum.fetch_max(current, Ordering::AcqRel);
+                    if item < 2 {
+                        first_pair.wait();
+                    }
+                    deadlines
+                        .lock()
+                        .expect("deadline records remain available")
+                        .push(observed_deadline);
+                    active.fetch_sub(1, Ordering::AcqRel);
+                }
+            },
+        );
+
+        assert_eq!(maximum.load(Ordering::Acquire), 2);
+        let deadlines = deadlines.lock().expect("deadline records remain available");
+        assert_eq!(deadlines.len(), 8);
+        assert!(deadlines.iter().all(|observed| *observed == deadline));
     }
 }
