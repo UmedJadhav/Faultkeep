@@ -1,7 +1,4 @@
 //! Bounded production service loops for artifact synchronization and node execution.
-// Course checkpoint: activation lands before the reconcile loop drives
-// it; the next commit removes this allowance.
-#![allow(dead_code)]
 
 #[cfg(any(test, target_os = "linux"))]
 use crate::resources::ResourceIsolator;
@@ -13,8 +10,8 @@ use crate::{
     },
     artifact_store::{DesiredStateDocument, ReleaseId, Sha256Digest, SyncLock},
     controller_client::{
-        ControllerError, ControllerIdentity, ControllerSession, MtlsControllerTransport,
-        NodeCapacity,
+        AssignmentState, AssignmentStatus, ControllerError, ControllerIdentity, ControllerSession,
+        MtlsControllerTransport, NodeCapacity,
     },
     manifest::{
         EnvironmentValue, HealthPolicy, IpcPolicy, ProcessIntegration, ValidatedManifest,
@@ -23,8 +20,13 @@ use crate::{
     plugin_supervisor::MonotonicTime,
     process::{ChildIdentity, ExitMonitor, SpawnSpec, TerminationHandle},
     production_lifecycle::{ProductionLifecycle, RestartDecision},
-    sync_handshake::{AgentActivationStep, HandshakeStore, MutableDataPolicy, SyncPreparationStep},
-    telemetry::{HealthStatus, ProductionTelemetry},
+    sync_handshake::{
+        AgentActivationStep, HandshakeAction, HandshakeStore, MutableDataPolicy,
+        SyncPreparationStep,
+    },
+    telemetry::{
+        HealthStatus, PluginObservation, PluginState, ProductionObservation, ProductionTelemetry,
+    },
     worker_runtime::{
         AuthenticatedSdkStream, GatewayAllowList, GenerationSecretFile, SdkRegistrationListener,
         WorkerInvocationRegistry, WorkerListener, WorkerListenerConfig,
@@ -158,6 +160,14 @@ impl AgentConfig {
         }
         if let Some(identity) = &self.node_identity {
             identity.validate()?;
+        }
+        Ok(())
+    }
+
+    fn validate_runtime(&self) -> Result<(), DaemonError> {
+        self.validate()?;
+        if self.node_identity.is_none() {
+            return Err(DaemonError::InvalidIdentity);
         }
         Ok(())
     }
@@ -352,6 +362,29 @@ pub fn run_service<W: ReconcileWork>(
     }
     work.shutdown(Instant::now() + SHUTDOWN_TIMEOUT);
     Ok(())
+}
+
+/// Runs the production node service until cooperative shutdown.
+pub fn run_agent(config: AgentConfig, shutdown: ShutdownToken) -> Result<(), DaemonError> {
+    config.validate_runtime()?;
+    prepare_owned_directory(&config.state_root)?;
+    prepare_owned_directory(&config.runtime_root)?;
+    let telemetry = ProductionTelemetry::new(config.maximum_plugins, PROGRESS_TIMEOUT)
+        .map_err(|_| DaemonError::InvalidConfig)?;
+    let health_thread = HealthServer::start(
+        config.health_listen,
+        config.metrics_path.clone(),
+        telemetry.clone(),
+        shutdown.clone(),
+    )?;
+    telemetry.set_listener_usable(true);
+    let mut service = AgentService::open(config, telemetry)?;
+    let result = run_service(&mut service, &shutdown, RECONCILE_INTERVAL);
+    shutdown.request();
+    health_thread
+        .join()
+        .map_err(|_| DaemonError::WorkerPanicked)??;
+    result
 }
 
 /// Runs the production artifact synchronization service until cooperative shutdown.
@@ -1121,6 +1154,223 @@ fn spawn_production(
     _spec: SpawnSpec,
 ) -> Result<crate::process::SpawnedPlugin, DaemonError> {
     Err(DaemonError::UnsupportedManifest)
+}
+
+impl ReconcileWork for AgentService {
+    fn reconcile(&mut self) -> Result<(), DaemonError> {
+        let reconcile_started = Instant::now();
+        let controller_progress = self
+            .controller
+            .as_mut()
+            .map(|controller| {
+                controller
+                    .reconcile(Instant::now())
+                    .map_err(DaemonError::Controller)
+            })
+            .transpose()?;
+        let ids = self.plugin_ids()?;
+        let mut failed = Vec::new();
+        for id in &ids {
+            let Some(active) = self.active.get(id) else {
+                continue;
+            };
+            let healthy = declared_health(active);
+            let active = self
+                .active
+                .get_mut(id)
+                .expect("active process remains installed during health evaluation");
+            let _ = active.lifecycle.poll(monotonic_now());
+            active.lifecycle.health(monotonic_now(), healthy);
+            if !healthy || active.exit.try_wait().is_some() {
+                failed.push(id.clone());
+            }
+        }
+        for id in failed {
+            self.telemetry.record_plugin_exit(true);
+            self.invocation_registry.remove(&id);
+            if let Some(mut active) = self.active.remove(&id) {
+                active.lifecycle.exited(monotonic_now());
+                let release = active.release.clone();
+                let generation = active.generation;
+                let lifecycle = active.lifecycle;
+                let runtime_directory = active.runtime_directory.clone();
+                let _ = active
+                    .termination
+                    .terminate(Instant::now() + SHUTDOWN_TIMEOUT);
+                drop(active.sdk_stream);
+                drop(active.secret_file);
+                if let Some(directory) = runtime_directory {
+                    let _ = fs::remove_dir(directory);
+                }
+                self.pending_restarts.insert(
+                    id,
+                    PendingRestart {
+                        release,
+                        generation,
+                        lifecycle,
+                    },
+                );
+            }
+        }
+        for id in &ids {
+            match self
+                .handshake
+                .agent_scan(id)
+                .map_err(|_| DaemonError::DurableState)?
+            {
+                HandshakeAction::Noop => {}
+                HandshakeAction::Ready(ready) => {
+                    if self
+                        .active
+                        .get(id)
+                        .is_none_or(|active| active.exit.try_wait().is_some())
+                    {
+                        self.activate(id, ready.release, ready.generation.generation())?;
+                    }
+                }
+                HandshakeAction::Activate(intent) => {
+                    self.activate(id, intent.release, intent.generation.generation())?;
+                }
+                HandshakeAction::EnsureDisabled => self.stop(id, Instant::now() + SHUTDOWN_TIMEOUT),
+                HandshakeAction::Remove(_) => {
+                    self.stop(id, Instant::now() + SHUTDOWN_TIMEOUT);
+                    self.handshake
+                        .agent_complete_removal(id)
+                        .map_err(|_| DaemonError::DurableState)?;
+                }
+            }
+        }
+        if let Some(progress) = controller_progress {
+            let reports = progress
+                .assignments
+                .iter()
+                .map(|assignment| {
+                    let (state, detail_code) = match self.active.get(&assignment.placement_id) {
+                        Some(active)
+                            if active.release.as_str() == assignment.release_id
+                                && active.exit.try_wait().is_none() =>
+                        {
+                            (AssignmentState::Ready, None)
+                        }
+                        Some(active) if active.exit.try_wait().is_some() => {
+                            (AssignmentState::Failed, Some("process_exited".to_owned()))
+                        }
+                        _ => (AssignmentState::Starting, None),
+                    };
+                    AssignmentStatus {
+                        placement_id: assignment.placement_id.clone(),
+                        placement_generation: assignment.placement_generation,
+                        state,
+                        detail_code,
+                    }
+                })
+                .collect::<Vec<_>>();
+            self.controller
+                .as_ref()
+                .ok_or(DaemonError::Controller(ControllerError::Fenced))?
+                .report_statuses(&reports)
+                .map_err(DaemonError::Controller)?;
+        }
+        let ipc_listener_usable = !self
+            .worker_listener
+            .as_ref()
+            .is_some_and(|listener| !listener.ready());
+        self.telemetry.set_listener_usable(ipc_listener_usable);
+        let desired_plugins = ids
+            .iter()
+            .map(|id| {
+                if let Some(active) = self.active.get(id) {
+                    let healthy = active.lifecycle.ready() && active.exit.try_wait().is_none();
+                    PluginObservation {
+                        plugin: id.clone(),
+                        desired_generation: active.generation.get(),
+                        current_generation: Some(active.generation.get()),
+                        state: if healthy {
+                            PluginState::Ready
+                        } else {
+                            PluginState::Failed
+                        },
+                        healthy,
+                    }
+                } else if let Some(pending) = self.pending_restarts.get(id) {
+                    PluginObservation {
+                        plugin: id.clone(),
+                        desired_generation: pending.generation.get(),
+                        current_generation: None,
+                        state: PluginState::Starting,
+                        healthy: false,
+                    }
+                } else {
+                    PluginObservation {
+                        plugin: id.clone(),
+                        desired_generation: 0,
+                        current_generation: None,
+                        state: PluginState::Disabled,
+                        healthy: true,
+                    }
+                }
+            })
+            .collect();
+        self.telemetry
+            .record_reconciliation(
+                ProductionObservation {
+                    runtime_runnable: self.active.len(),
+                    runtime_mailbox_depth: self.pending_restarts.len(),
+                    driver_in_flight: 0,
+                    ipc_connections: self
+                        .active
+                        .values()
+                        .filter(|active| active.sdk_stream.is_some())
+                        .count(),
+                    ipc_pending_requests: 0,
+                    desired_plugins,
+                    ..ProductionObservation::default()
+                },
+                reconcile_started.elapsed(),
+            )
+            .map_err(|_| DaemonError::CapacityExceeded)?;
+        notify_service_manager("READY=1\nSTATUS=reconciled")?;
+        Ok(())
+    }
+
+    fn reconciliation_failed(&mut self) {
+        self.telemetry.record_reconciliation_failure();
+    }
+
+    fn shutdown(&mut self, deadline: Instant) {
+        for id in self.active.keys() {
+            self.invocation_registry.remove(id);
+        }
+        let active = self
+            .active
+            .drain()
+            .map(|(_, process)| process)
+            .collect::<Vec<_>>();
+        run_bounded_shutdown(
+            active,
+            MAXIMUM_SHUTDOWN_PARALLELISM,
+            deadline,
+            |active, shared_deadline| {
+                let ActiveProcess {
+                    termination,
+                    sdk_stream,
+                    secret_file,
+                    runtime_directory,
+                    ..
+                } = active;
+                let _report = termination.terminate(shared_deadline);
+                drop(sdk_stream);
+                drop(secret_file);
+                if let Some(directory) = runtime_directory {
+                    let _remove_result = fs::remove_dir(directory);
+                }
+            },
+        );
+        if let Some(listener) = self.worker_listener.take() {
+            let _ = listener.shutdown();
+        }
+        let _ = notify_service_manager("STOPPING=1");
+    }
 }
 
 fn run_bounded_shutdown<T, F>(
