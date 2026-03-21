@@ -1,5 +1,5 @@
 //! Bounded production service loops for artifact synchronization and node execution.
-// Course checkpoint: node-service helpers land before AgentService
+// Course checkpoint: node-service pieces land before the reconcile loop
 // wires them in; the agent-service commits remove this allowance.
 #![allow(dead_code)]
 
@@ -12,10 +12,20 @@ use crate::{
         ArchiveError, ArchivePolicy, TarArchiveBackend, publish_staging, stage_archive,
     },
     artifact_store::{DesiredStateDocument, ReleaseId, Sha256Digest, SyncLock},
-    controller_client::{ControllerError, NodeCapacity},
+    controller_client::{
+        ControllerError, ControllerIdentity, ControllerSession, MtlsControllerTransport,
+        NodeCapacity,
+    },
     manifest::{HealthPolicy, ProcessIntegration, ValidatedManifest},
+    plugin_supervisor::MonotonicTime,
+    process::{ExitMonitor, SpawnSpec, TerminationHandle},
+    production_lifecycle::ProductionLifecycle,
     sync_handshake::{HandshakeStore, MutableDataPolicy, SyncPreparationStep},
     telemetry::{HealthStatus, ProductionTelemetry},
+    worker_runtime::{
+        AuthenticatedSdkStream, GatewayAllowList, GenerationSecretFile, WorkerInvocationRegistry,
+        WorkerListener, WorkerListenerConfig,
+    },
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -24,7 +34,7 @@ use signal_hook::{
     flag,
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     error::Error,
     fmt,
     fs::{self, File, OpenOptions},
@@ -33,17 +43,25 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(target_os = "linux")]
+use std::{
+    future::Future,
+    task::{Context, Poll, Wake, Waker},
+};
+
 const CONFIG_LIMIT: u64 = 64 * 1024;
 const DESIRED_STATE_LIMIT: u64 = 4 * 1024 * 1024;
+const MANIFEST_LIMIT: u64 = 1024 * 1024;
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 const MAXIMUM_BACKOFF: Duration = Duration::from_secs(30);
+const PROGRESS_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const MAXIMUM_SHUTDOWN_PARALLELISM: NonZeroUsize =
     NonZeroUsize::new(16).expect("shutdown parallelism is non-zero");
@@ -51,6 +69,7 @@ const MAXIMUM_RELEASE_ENTRIES: usize = 16_384;
 const MAXIMUM_PLUGIN_RECORDS: usize = 4_096;
 const MAXIMUM_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 static NEXT_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(1);
+
 /// Strict configuration accepted by the node service.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -439,6 +458,137 @@ fn serve_health(
     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).map_err(DaemonError::Io)
 }
 
+struct ActiveProcess {
+    release: ReleaseId,
+    generation: Generation,
+    exit: ExitMonitor,
+    termination: TerminationHandle,
+    sdk_stream: Option<Arc<AuthenticatedSdkStream>>,
+    secret_file: Option<GenerationSecretFile>,
+    runtime_directory: Option<PathBuf>,
+    health_policy: HealthPolicy,
+    lifecycle: ProductionLifecycle,
+}
+
+struct PendingRestart {
+    release: ReleaseId,
+    generation: Generation,
+    lifecycle: ProductionLifecycle,
+}
+
+struct AgentService {
+    config: AgentConfig,
+    handshake: HandshakeStore,
+    telemetry: ProductionTelemetry,
+    active: HashMap<String, ActiveProcess>,
+    pending_restarts: HashMap<String, PendingRestart>,
+    controller: Option<ControllerSession<MtlsControllerTransport>>,
+    invocation_registry: Arc<WorkerInvocationRegistry>,
+    worker_listener: Option<WorkerListener>,
+}
+
+impl AgentService {
+    fn open(config: AgentConfig, telemetry: ProductionTelemetry) -> Result<Self, DaemonError> {
+        let plugins = config.state_root.join("plugins");
+        let agent_progress = config.state_root.join("agent-progress");
+        let releases = config.state_root.join("artifacts/releases");
+        validate_shared_directory(&plugins)?;
+        validate_shared_directory(&releases)?;
+        prepare_owned_directory(&agent_progress)?;
+        let handshake = HandshakeStore::open(&plugins, &agent_progress, releases)
+            .map_err(|_| DaemonError::DurableState)?;
+        validate_startup_handshakes(&handshake, &plugins, config.maximum_plugins)?;
+        reconcile_startup_scopes(&BTreeSet::new())?;
+        let controller = config
+            .node_identity
+            .as_ref()
+            .map(|identity| {
+                let controller_identity = ControllerIdentity {
+                    node_id: identity.node_id.clone(),
+                    boot_id: host_boot_id()?,
+                    agent_incarnation: agent_incarnation()?,
+                    advertise_address: identity.advertise_address,
+                    tls_ca: identity.tls_ca.clone(),
+                    tls_certificate: identity.tls_certificate.clone(),
+                    tls_private_key: identity.tls_private_key.clone(),
+                    artifact_trust_root: PathBuf::from("/etc/faultkeep/artifact-trust"),
+                };
+                let transport =
+                    MtlsControllerTransport::new(&config.controller, &controller_identity)
+                        .map_err(DaemonError::Controller)?;
+                ControllerSession::new(
+                    transport,
+                    controller_identity,
+                    host_capacity()?,
+                    config.state_root.join("agent/assignments.json"),
+                )
+                .map_err(DaemonError::Controller)
+            })
+            .transpose()?;
+        let invocation_registry = Arc::new(WorkerInvocationRegistry::new());
+        let worker_listener = if let Some(bind) = config.worker_listen {
+            let identity = config
+                .node_identity
+                .as_ref()
+                .ok_or(DaemonError::InvalidConfig)?;
+            let allowed_gateways = GatewayAllowList::new(config.gateway_spki_sha256.clone())
+                .map_err(|_| DaemonError::InvalidConfig)?;
+            let handler: Arc<dyn crate::worker_runtime::GatewayFrameHandler> =
+                invocation_registry.clone();
+            Some(
+                WorkerListener::start(
+                    WorkerListenerConfig {
+                        bind,
+                        tls_ca: identity.tls_ca.clone(),
+                        tls_certificate: identity.tls_certificate.clone(),
+                        tls_private_key: identity.tls_private_key.clone(),
+                        allowed_gateways,
+                        maximum_connections: 1,
+                        io_timeout: Duration::from_secs(5),
+                    },
+                    handler,
+                )
+                .map_err(|_| DaemonError::ProcessStart)?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            config,
+            handshake,
+            telemetry,
+            active: HashMap::new(),
+            pending_restarts: HashMap::new(),
+            controller,
+            invocation_registry,
+            worker_listener,
+        })
+    }
+
+    fn plugin_ids(&self) -> Result<Vec<String>, DaemonError> {
+        plugin_ids_at(
+            &self.config.state_root.join("plugins"),
+            self.config.maximum_plugins,
+        )
+    }
+}
+
+impl AgentService {
+    fn stop(&mut self, plugin: &str, deadline: Instant) {
+        self.pending_restarts.remove(plugin);
+        self.invocation_registry.remove(plugin);
+        if let Some(active) = self.active.remove(plugin) {
+            let _ = active.termination.terminate(deadline);
+            let runtime_directory = active.runtime_directory.clone();
+            drop(active.sdk_stream);
+            drop(active.secret_file);
+            if let Some(directory) = runtime_directory {
+                let _ = fs::remove_dir(directory);
+            }
+        }
+    }
+}
+
 fn plugin_ids_at(root: &Path, maximum_plugins: usize) -> Result<Vec<String>, DaemonError> {
     let mut ids = Vec::new();
     for entry in fs::read_dir(root).map_err(DaemonError::Io)? {
@@ -457,6 +607,33 @@ fn plugin_ids_at(root: &Path, maximum_plugins: usize) -> Result<Vec<String>, Dae
     }
     ids.sort();
     Ok(ids)
+}
+
+fn retire_active(active: ActiveProcess, deadline: Instant) {
+    let _ = active.termination.terminate(deadline);
+    let runtime_directory = active.runtime_directory.clone();
+    drop(active.sdk_stream);
+    drop(active.secret_file);
+    if let Some(directory) = runtime_directory {
+        let _ = fs::remove_dir(directory);
+    }
+}
+
+fn declared_health(active: &ActiveProcess) -> bool {
+    if active.exit.try_wait().is_some() {
+        return false;
+    }
+    match (&active.health_policy, &active.sdk_stream) {
+        (HealthPolicy::Process { .. }, None) => true,
+        (HealthPolicy::Sdk { timeout }, Some(stream)) => stream.probe_health(*timeout).is_ok(),
+        _ => false,
+    }
+}
+
+fn monotonic_now() -> MonotonicTime {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+    MonotonicTime::from_millis(u64::try_from(elapsed).unwrap_or(u64::MAX))
 }
 
 fn supported_health_policy(manifest: &ValidatedManifest) -> bool {
@@ -478,6 +655,78 @@ fn manifest_is_compatible_with_placement(
     // a fenced runtime instance and receives a new identity when rescheduled.
     // Binding the two would make an immutable artifact unusable after failover.
     supported_health_policy(manifest)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_production(
+    root: &Path,
+    plugin: &str,
+    generation: Generation,
+    supplementary_groups: Vec<u32>,
+    manifest_limits: crate::manifest::ResourceLimits,
+    spec: SpawnSpec,
+) -> Result<crate::process::SpawnedPlugin, DaemonError> {
+    use crate::{
+        process::ProcessSpawner,
+        production::{
+            IsolatedProductionProcessSpawner, ManifestPrivileges, OwnedTrustedLauncherSpawner,
+            ProductionProcessSpawner, ProductionSpawnPolicy,
+        },
+        resources::{ResourceLimits, SystemdResourceIsolator, ZbusSystemManager},
+    };
+    use std::{num::NonZeroU64, os::unix::fs::MetadataExt};
+
+    let release_owner = fs::metadata(root).map_err(DaemonError::Io)?.uid();
+    let mut policy = ProductionSpawnPolicy::deny_by_default(
+        root,
+        "/usr/libexec/faultkeep-launcher",
+        release_owner,
+    );
+    policy.allowed_environment = spec
+        .environment
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    let privileges = ManifestPrivileges {
+        supplementary_groups,
+        capabilities: BTreeSet::new(),
+    };
+    let process = ProductionProcessSpawner::new(policy, privileges, OwnedTrustedLauncherSpawner);
+    let quota = manifest_limits
+        .cpu_quota
+        .as_micros()
+        .checked_mul(1_000_000)
+        .and_then(|value| value.checked_div(manifest_limits.cpu_period.as_micros()))
+        .and_then(|value| u64::try_from(value).ok())
+        .and_then(NonZeroU64::new);
+    let limits = ResourceLimits::new(
+        NonZeroU64::new(manifest_limits.memory_bytes).ok_or(DaemonError::InvalidManifest)?,
+        NonZeroU64::new(u64::from(manifest_limits.tasks)).ok_or(DaemonError::InvalidManifest)?,
+        100,
+        quota,
+    )
+    .map_err(|_| DaemonError::InvalidManifest)?;
+    let scope = scope_name(plugin, generation)?;
+    let manager = ZbusSystemManager::connect_system().map_err(|_| DaemonError::ProcessStart)?;
+    let spawner = IsolatedProductionProcessSpawner::new(
+        process,
+        SystemdResourceIsolator::new(manager),
+        scope,
+        limits,
+    );
+    block_on(ProcessSpawner::spawn(&spawner, spec)).map_err(|_| DaemonError::ProcessStart)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_production(
+    _root: &Path,
+    _plugin: &str,
+    _generation: Generation,
+    _supplementary_groups: Vec<u32>,
+    _manifest_limits: crate::manifest::ResourceLimits,
+    _spec: SpawnSpec,
+) -> Result<crate::process::SpawnedPlugin, DaemonError> {
+    Err(DaemonError::UnsupportedManifest)
 }
 
 fn run_bounded_shutdown<T, F>(
@@ -1145,6 +1394,28 @@ fn notify_service_manager(message: &str) -> Result<(), DaemonError> {
 #[cfg(not(unix))]
 fn notify_service_manager(_message: &str) -> Result<(), DaemonError> {
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct ThreadWaker(thread::Thread);
+#[cfg(target_os = "linux")]
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn block_on<F: Future>(future: F) -> F::Output {
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread::park(),
+        }
+    }
 }
 
 fn host_boot_id() -> Result<String, DaemonError> {
