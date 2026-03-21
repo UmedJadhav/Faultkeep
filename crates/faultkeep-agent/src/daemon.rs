@@ -1,13 +1,13 @@
 //! Bounded production service loops for artifact synchronization and node execution.
-// Course checkpoint: node-service pieces land before the reconcile loop
-// wires them in; the agent-service commits remove this allowance.
+// Course checkpoint: activation lands before the reconcile loop drives
+// it; the next commit removes this allowance.
 #![allow(dead_code)]
 
 #[cfg(any(test, target_os = "linux"))]
 use crate::resources::ResourceIsolator;
 use crate::resources::ScopeName;
 use crate::{
-    admission::Generation,
+    admission::{AdmissionRegistry, Generation, LaunchExpectation, ProcessIdentity},
     artifact_download::{
         ArchiveError, ArchivePolicy, TarArchiveBackend, publish_staging, stage_archive,
     },
@@ -16,15 +16,18 @@ use crate::{
         ControllerError, ControllerIdentity, ControllerSession, MtlsControllerTransport,
         NodeCapacity,
     },
-    manifest::{HealthPolicy, ProcessIntegration, ValidatedManifest},
+    manifest::{
+        EnvironmentValue, HealthPolicy, IpcPolicy, ProcessIntegration, ValidatedManifest,
+        parse_toml,
+    },
     plugin_supervisor::MonotonicTime,
-    process::{ExitMonitor, SpawnSpec, TerminationHandle},
-    production_lifecycle::ProductionLifecycle,
-    sync_handshake::{HandshakeStore, MutableDataPolicy, SyncPreparationStep},
+    process::{ChildIdentity, ExitMonitor, SpawnSpec, TerminationHandle},
+    production_lifecycle::{ProductionLifecycle, RestartDecision},
+    sync_handshake::{AgentActivationStep, HandshakeStore, MutableDataPolicy, SyncPreparationStep},
     telemetry::{HealthStatus, ProductionTelemetry},
     worker_runtime::{
-        AuthenticatedSdkStream, GatewayAllowList, GenerationSecretFile, WorkerInvocationRegistry,
-        WorkerListener, WorkerListenerConfig,
+        AuthenticatedSdkStream, GatewayAllowList, GenerationSecretFile, SdkRegistrationListener,
+        WorkerInvocationRegistry, WorkerListener, WorkerListenerConfig,
     },
 };
 use serde::Deserialize;
@@ -573,22 +576,6 @@ impl AgentService {
     }
 }
 
-impl AgentService {
-    fn stop(&mut self, plugin: &str, deadline: Instant) {
-        self.pending_restarts.remove(plugin);
-        self.invocation_registry.remove(plugin);
-        if let Some(active) = self.active.remove(plugin) {
-            let _ = active.termination.terminate(deadline);
-            let runtime_directory = active.runtime_directory.clone();
-            drop(active.sdk_stream);
-            drop(active.secret_file);
-            if let Some(directory) = runtime_directory {
-                let _ = fs::remove_dir(directory);
-            }
-        }
-    }
-}
-
 fn plugin_ids_at(root: &Path, maximum_plugins: usize) -> Result<Vec<String>, DaemonError> {
     let mut ids = Vec::new();
     for entry in fs::read_dir(root).map_err(DaemonError::Io)? {
@@ -607,6 +594,413 @@ fn plugin_ids_at(root: &Path, maximum_plugins: usize) -> Result<Vec<String>, Dae
     }
     ids.sort();
     Ok(ids)
+}
+
+impl AgentService {
+    fn activate(
+        &mut self,
+        plugin: &str,
+        release: ReleaseId,
+        generation: Generation,
+    ) -> Result<(), DaemonError> {
+        if let Some(active) = self.active.get_mut(plugin)
+            && active.release == release
+            && active.generation == generation
+            && active.exit.try_wait().is_none()
+        {
+            let healthy = declared_health(active);
+            active.lifecycle.health(monotonic_now(), healthy);
+            if active.lifecycle.ready() {
+                self.handshake
+                    .agent_record_activation_step(
+                        plugin,
+                        &release,
+                        generation,
+                        AgentActivationStep::Ready,
+                    )
+                    .map_err(|_| DaemonError::DurableState)?;
+                self.handshake
+                    .agent_mark_ready(plugin, &release, generation)
+                    .map_err(|_| DaemonError::DurableState)?;
+                self.handshake
+                    .agent_record_activation_step(
+                        plugin,
+                        &release,
+                        generation,
+                        AgentActivationStep::Published,
+                    )
+                    .map_err(|_| DaemonError::DurableState)?;
+                self.handshake
+                    .agent_record_activation_step(
+                        plugin,
+                        &release,
+                        generation,
+                        AgentActivationStep::Retired,
+                    )
+                    .map_err(|_| DaemonError::DurableState)?;
+                return Ok(());
+            }
+        }
+        let retry_lifecycle =
+            if self.pending_restarts.get(plugin).is_some_and(|pending| {
+                pending.release != release || pending.generation != generation
+            }) {
+                self.pending_restarts.remove(plugin);
+                None
+            } else if let Some(pending) = self.pending_restarts.get_mut(plugin) {
+                match pending.lifecycle.poll(monotonic_now()) {
+                    RestartDecision::Start => self
+                        .pending_restarts
+                        .remove(plugin)
+                        .map(|pending| pending.lifecycle),
+                    RestartDecision::Waiting | RestartDecision::Disabled => return Ok(()),
+                }
+            } else {
+                None
+            };
+        let root = self
+            .handshake
+            .immutable_releases_root()
+            .join(release.as_str());
+        validate_release_tree(&root)?;
+        let manifest_bytes =
+            read_bounded_secure(&root.join("manifest.toml"), MANIFEST_LIMIT, "manifest")?;
+        let manifest_text =
+            std::str::from_utf8(&manifest_bytes).map_err(|_| DaemonError::InvalidManifest)?;
+        let raw = parse_toml(manifest_text).map_err(|_| DaemonError::InvalidManifest)?;
+        let manifest =
+            ValidatedManifest::validate(raw, &root).map_err(|_| DaemonError::InvalidManifest)?;
+        if !manifest_is_compatible_with_placement(&manifest, plugin) {
+            return Err(DaemonError::UnsupportedManifest);
+        }
+        let health_policy = manifest.health.clone();
+        let registration_timeout = match &health_policy {
+            HealthPolicy::Sdk { timeout } => *timeout,
+            _ => Duration::from_secs(10),
+        };
+        let mut lifecycle = match retry_lifecycle {
+            Some(lifecycle) => lifecycle,
+            None => ProductionLifecycle::start(
+                &manifest.integration,
+                &health_policy,
+                manifest.restart,
+                monotonic_now(),
+            )
+            .map_err(|_| DaemonError::InvalidManifest)?,
+        };
+        let sdk = match (&manifest.integration, &manifest.ipc) {
+            (ProcessIntegration::ExecOnly, IpcPolicy::Disabled) => None,
+            (
+                ProcessIntegration::FaultkeepSdk { .. },
+                IpcPolicy::AuthenticatedUds {
+                    socket,
+                    auth_secret,
+                },
+            ) => {
+                if self.worker_listener.is_none() {
+                    return Err(DaemonError::UnsupportedManifest);
+                }
+                let controller = self
+                    .controller
+                    .as_ref()
+                    .ok_or(DaemonError::SecretProviderUnavailable)?;
+                let secret = controller
+                    .resolve_generation_secret(plugin, auth_secret.expose_to_resolver())
+                    .map_err(DaemonError::Controller)?;
+                let socket_name = socket.to_str().ok_or(DaemonError::InvalidManifest)?;
+                let runtime_directory = self
+                    .config
+                    .runtime_root
+                    .join(format!("{plugin}-{}", generation.get()));
+                let listener = SdkRegistrationListener::bind(
+                    runtime_directory.clone(),
+                    socket_name,
+                    manifest.identity.uid,
+                    manifest.identity.gid,
+                )
+                .map_err(|_| DaemonError::ProcessStart)?;
+                let secret_file = GenerationSecretFile::create(
+                    &runtime_directory,
+                    "generation.secret",
+                    &secret,
+                    manifest.identity.uid,
+                    manifest.identity.gid,
+                )
+                .map_err(|_| DaemonError::SecretProviderUnavailable)?;
+                Some((secret, listener, secret_file, runtime_directory))
+            }
+            _ => return Err(DaemonError::UnsupportedManifest),
+        };
+        let identity = ChildIdentity::new(manifest.identity.uid, manifest.identity.gid)
+            .map_err(|_| DaemonError::InvalidIdentity)?;
+        let mut spec = SpawnSpec::new(manifest.executable.as_path());
+        spec.arguments = manifest.arguments;
+        spec.current_dir = Some(PathBuf::from("."));
+        spec.clear_environment = true;
+        spec.identity = Some(identity);
+        spec.environment = manifest
+            .environment
+            .into_iter()
+            .map(|(name, value)| match value {
+                EnvironmentValue::Literal(value) => Ok((name, value)),
+                EnvironmentValue::Secret(_) => Err(DaemonError::SecretProviderUnavailable),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some((_, listener, secret_file, _)) = &sdk {
+            spec.environment.push((
+                "FAULTKEEP_SDK_SOCKET".into(),
+                listener.path().as_os_str().to_owned(),
+            ));
+            spec.environment.push((
+                "FAULTKEEP_SDK_SECRET_FILE".into(),
+                secret_file.path().as_os_str().to_owned(),
+            ));
+            spec.environment.push((
+                "FAULTKEEP_SDK_GENERATION".into(),
+                generation.get().to_string().into(),
+            ));
+        }
+        let spawned = match spawn_production(
+            &root,
+            plugin,
+            generation,
+            manifest.identity.supplementary_groups,
+            manifest.resources,
+            spec,
+        ) {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                lifecycle.spawn_failed(monotonic_now());
+                if !self.active.contains_key(plugin) {
+                    self.pending_restarts.insert(
+                        plugin.to_owned(),
+                        PendingRestart {
+                            release,
+                            generation,
+                            lifecycle,
+                        },
+                    );
+                }
+                return Err(error);
+            }
+        };
+        if spawned.exit.try_wait().is_some() {
+            lifecycle.spawn_failed(monotonic_now());
+            if !self.active.contains_key(plugin) {
+                self.pending_restarts.insert(
+                    plugin.to_owned(),
+                    PendingRestart {
+                        release,
+                        generation,
+                        lifecycle,
+                    },
+                );
+            }
+            return Err(DaemonError::ProcessStart);
+        }
+        if self
+            .handshake
+            .agent_record_activation_step(
+                plugin,
+                &release,
+                generation,
+                AgentActivationStep::Launched,
+            )
+            .is_err()
+        {
+            let _ = spawned
+                .termination
+                .terminate(Instant::now() + SHUTDOWN_TIMEOUT);
+            return Err(DaemonError::DurableState);
+        }
+        lifecycle.spawned(monotonic_now());
+        let sdk_result = if let Some((secret, listener, secret_file, runtime_directory)) = sdk {
+            (|| {
+                let registry = AdmissionRegistry::new();
+                let process = ProcessIdentity::new(
+                    spawned.pid.get(),
+                    NEXT_TEMPORARY_FILE.fetch_add(1, Ordering::Relaxed),
+                )
+                .ok_or(DaemonError::ProcessStart)?;
+                registry
+                    .install(LaunchExpectation {
+                        plugin: manifest.id.clone(),
+                        generation,
+                        process,
+                        uid: manifest.identity.uid,
+                        gid: manifest.identity.gid,
+                        expires_at: Instant::now() + registration_timeout,
+                    })
+                    .map_err(|_| DaemonError::ProcessStart)?;
+                let stream = listener
+                    .admit_once(&registry, &secret, Instant::now() + registration_timeout)
+                    .map_err(|_| DaemonError::ProcessStart)?;
+                let stream = Arc::new(stream);
+                Ok(Some((stream, secret, secret_file, runtime_directory)))
+            })()
+        } else {
+            Ok(None)
+        };
+        let sdk = match sdk_result {
+            Ok(active) => active,
+            Err(error) => {
+                let _ = spawned
+                    .termination
+                    .terminate(Instant::now() + SHUTDOWN_TIMEOUT);
+                lifecycle.exited(monotonic_now());
+                if !self.active.contains_key(plugin) {
+                    self.pending_restarts.insert(
+                        plugin.to_owned(),
+                        PendingRestart {
+                            release,
+                            generation,
+                            lifecycle,
+                        },
+                    );
+                }
+                return Err(error);
+            }
+        };
+        if sdk.is_some() {
+            lifecycle.authenticated(monotonic_now());
+        }
+        let healthy = match (&health_policy, &sdk) {
+            (HealthPolicy::Process { .. }, None) => spawned.exit.try_wait().is_none(),
+            (HealthPolicy::Sdk { timeout }, Some((stream, ..))) => {
+                stream.probe_health(*timeout).is_ok() && spawned.exit.try_wait().is_none()
+            }
+            _ => false,
+        };
+        lifecycle.health(monotonic_now(), healthy);
+        if !lifecycle.ready() {
+            let _ = spawned
+                .termination
+                .terminate(Instant::now() + SHUTDOWN_TIMEOUT);
+            lifecycle.exited(monotonic_now());
+            if !self.active.contains_key(plugin) {
+                self.pending_restarts.insert(
+                    plugin.to_owned(),
+                    PendingRestart {
+                        release,
+                        generation,
+                        lifecycle,
+                    },
+                );
+            }
+            return Err(DaemonError::ProcessStart);
+        }
+        if self
+            .handshake
+            .agent_record_activation_step(plugin, &release, generation, AgentActivationStep::Ready)
+            .is_err()
+        {
+            let _ = spawned
+                .termination
+                .terminate(Instant::now() + SHUTDOWN_TIMEOUT);
+            return Err(DaemonError::DurableState);
+        }
+        let registration = if let Some((stream, secret, secret_file, runtime_directory)) = sdk {
+            (|| {
+                let fence = self
+                    .controller
+                    .as_ref()
+                    .ok_or(DaemonError::SecretProviderUnavailable)?
+                    .invocation_fence(plugin)
+                    .map_err(DaemonError::Controller)?;
+                let staged = self
+                    .invocation_registry
+                    .stage(fence, secret, Arc::clone(&stream))
+                    .map_err(|_| DaemonError::ProcessStart)?;
+                Ok((
+                    Some(stream),
+                    Some(secret_file),
+                    Some(runtime_directory),
+                    Some(staged),
+                ))
+            })()
+        } else {
+            Ok((None, None, None, None))
+        };
+        let (sdk_stream, secret_file, runtime_directory, staged_registration) = match registration {
+            Ok(registration) => registration,
+            Err(error) => {
+                let _ = spawned
+                    .termination
+                    .terminate(Instant::now() + SHUTDOWN_TIMEOUT);
+                return Err(error);
+            }
+        };
+        if self
+            .handshake
+            .agent_mark_ready(plugin, &release, generation)
+            .is_err()
+        {
+            let _ = spawned
+                .termination
+                .terminate(Instant::now() + SHUTDOWN_TIMEOUT);
+            return Err(DaemonError::DurableState);
+        }
+        if self
+            .handshake
+            .agent_record_activation_step(
+                plugin,
+                &release,
+                generation,
+                AgentActivationStep::Published,
+            )
+            .is_err()
+        {
+            let _ = spawned
+                .termination
+                .terminate(Instant::now() + SHUTDOWN_TIMEOUT);
+            return Err(DaemonError::DurableState);
+        }
+        if let Some(staged) = staged_registration {
+            staged.commit();
+        } else {
+            self.invocation_registry.remove(plugin);
+        }
+        let previous = self.active.insert(
+            plugin.to_owned(),
+            ActiveProcess {
+                release: release.clone(),
+                generation,
+                exit: spawned.exit,
+                termination: spawned.termination,
+                sdk_stream,
+                secret_file,
+                runtime_directory,
+                health_policy,
+                lifecycle,
+            },
+        );
+        if let Some(previous) = previous {
+            retire_active(previous, Instant::now() + SHUTDOWN_TIMEOUT);
+        }
+        self.handshake
+            .agent_record_activation_step(
+                plugin,
+                &release,
+                generation,
+                AgentActivationStep::Retired,
+            )
+            .map_err(|_| DaemonError::DurableState)?;
+        Ok(())
+    }
+
+    fn stop(&mut self, plugin: &str, deadline: Instant) {
+        self.pending_restarts.remove(plugin);
+        self.invocation_registry.remove(plugin);
+        if let Some(active) = self.active.remove(plugin) {
+            let _ = active.termination.terminate(deadline);
+            let runtime_directory = active.runtime_directory.clone();
+            drop(active.sdk_stream);
+            drop(active.secret_file);
+            if let Some(directory) = runtime_directory {
+                let _ = fs::remove_dir(directory);
+            }
+        }
+    }
 }
 
 fn retire_active(active: ActiveProcess, deadline: Instant) {
