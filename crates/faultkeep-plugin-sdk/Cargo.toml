@@ -1,0 +1,13 @@
+[package]
+name = "faultkeep-plugin-sdk"
+description = "Typed local plugin sessions for Faultkeep"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+faultkeep-agent = { version = "=0.0.0", path = "../faultkeep-agent" }
+
+[lints]
+workspace = true
