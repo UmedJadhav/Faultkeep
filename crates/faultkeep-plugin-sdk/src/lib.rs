@@ -265,3 +265,108 @@ impl Error for SessionError {
         }
     }
 }
+
+/// Health policy that escalates repeated internal worker failures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FailureHealth {
+    threshold: std::num::NonZeroUsize,
+    consecutive: usize,
+}
+
+impl FailureHealth {
+    /// Creates a failure threshold.
+    #[must_use]
+    pub const fn new(threshold: std::num::NonZeroUsize) -> Self {
+        Self {
+            threshold,
+            consecutive: 0,
+        }
+    }
+
+    /// Records an internal failure and returns whether process health remains.
+    pub fn record_failure(&mut self) -> bool {
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.is_healthy()
+    }
+
+    /// Clears failure history after a successful operation.
+    pub fn record_success(&mut self) {
+        self.consecutive = 0;
+    }
+
+    /// Reports whether replacement is not yet required.
+    #[must_use]
+    pub fn is_healthy(self) -> bool {
+        self.consecutive < self.threshold.get()
+    }
+}
+
+/// Ordered plugin shutdown boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PluginShutdownStage {
+    /// Requests are still admitted.
+    Serving,
+    /// New IPC requests have stopped.
+    AdmissionStopped,
+    /// Internal actor topology has stopped.
+    TopologyStopped,
+    /// In-flight I/O has been cancelled or drained.
+    IoDrained,
+    /// Registration stream may now close.
+    SessionClosed,
+}
+
+/// Enforces runtime shutdown before local session closure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PluginShutdown {
+    stage: PluginShutdownStage,
+}
+
+impl Default for PluginShutdown {
+    fn default() -> Self {
+        Self {
+            stage: PluginShutdownStage::Serving,
+        }
+    }
+}
+
+impl PluginShutdown {
+    /// Advances exactly one ordered shutdown boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for skipped, repeated, or reversed stages.
+    pub fn advance(&mut self, next: PluginShutdownStage) -> Result<(), ShutdownOrderError> {
+        let expected = match self.stage {
+            PluginShutdownStage::Serving => PluginShutdownStage::AdmissionStopped,
+            PluginShutdownStage::AdmissionStopped => PluginShutdownStage::TopologyStopped,
+            PluginShutdownStage::TopologyStopped => PluginShutdownStage::IoDrained,
+            PluginShutdownStage::IoDrained => PluginShutdownStage::SessionClosed,
+            PluginShutdownStage::SessionClosed => return Err(ShutdownOrderError),
+        };
+        if next != expected {
+            return Err(ShutdownOrderError);
+        }
+        self.stage = next;
+        Ok(())
+    }
+
+    /// Returns the current shutdown boundary.
+    #[must_use]
+    pub const fn stage(self) -> PluginShutdownStage {
+        self.stage
+    }
+}
+
+/// Shutdown transition violated the required ordering.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShutdownOrderError;
+
+impl fmt::Display for ShutdownOrderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("plugin shutdown stages are out of order")
+    }
+}
+
+impl Error for ShutdownOrderError {}

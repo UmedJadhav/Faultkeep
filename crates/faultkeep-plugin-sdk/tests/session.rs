@@ -1,7 +1,4 @@
-//! Stage tests: typed session and fencing tests.
-//!
-//! Provisional; superseded by `session.rs` when health and
-//! shutdown ordering land.
+//! Typed session, fencing, health, and shutdown tests.
 
 use faultkeep_agent::{
     admission::Generation,
@@ -9,10 +6,10 @@ use faultkeep_agent::{
     protocol::{Envelope, MessageKind, ProtocolLimits},
 };
 use faultkeep_plugin_sdk::{
-    OperationError, OperationHandler, PluginOperation, SessionError, SessionIdentity,
-    SessionLimits, TypedSession,
+    FailureHealth, OperationError, OperationHandler, PluginOperation, PluginShutdown,
+    PluginShutdownStage, SessionError, SessionIdentity, SessionLimits, TypedSession,
 };
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 
 struct Echo;
 
@@ -87,6 +84,35 @@ fn stale_process_response_cannot_cross_generation() {
         session().handle_envelope(request(6)),
         Err(SessionError::StaleGeneration)
     ));
+}
+
+#[test]
+fn repeated_worker_failure_deliberately_fails_health() {
+    let mut health = FailureHealth::new(NonZeroUsize::new(3).expect("non-zero"));
+    assert!(health.record_failure());
+    assert!(health.record_failure());
+    assert!(!health.record_failure());
+    health.record_success();
+    assert!(health.is_healthy());
+}
+
+#[test]
+fn runtime_shutdown_must_finish_before_session_closes() {
+    let mut shutdown = PluginShutdown::default();
+    assert!(
+        shutdown
+            .advance(PluginShutdownStage::SessionClosed)
+            .is_err()
+    );
+    for stage in [
+        PluginShutdownStage::AdmissionStopped,
+        PluginShutdownStage::TopologyStopped,
+        PluginShutdownStage::IoDrained,
+        PluginShutdownStage::SessionClosed,
+    ] {
+        shutdown.advance(stage).expect("ordered stage");
+    }
+    assert_eq!(shutdown.stage(), PluginShutdownStage::SessionClosed);
 }
 
 #[cfg(unix)]
