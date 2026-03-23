@@ -1,0 +1,3 @@
+//! Fenced control-plane resources, persistence contracts, identity, and scheduling.
+
+pub mod model;

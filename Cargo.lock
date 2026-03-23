@@ -603,6 +603,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "faultkeep-control"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "faultkeep-core"
 version = "0.0.0"
 
