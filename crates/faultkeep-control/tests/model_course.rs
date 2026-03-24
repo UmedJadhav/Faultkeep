@@ -1,10 +1,116 @@
-//! Stage tests: identifier, version and project schema tests.
+//! Stage tests: service schema compatibility tests.
 //!
-//! Provisional; superseded by `model_validation.rs` once services
-//! and their validation exist.
+//! Provisional; superseded by `model_validation.rs` once
+//! semantic validation exists.
 
 use faultkeep_control::model::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn valid_service() -> Service {
+    Service {
+        api_version: API_VERSION,
+        metadata: ObjectMeta {
+            id: ResourceId("svc-1".into()),
+            resource_version: ResourceVersion(7),
+            generation: 2,
+            name: "api".into(),
+        },
+        spec: ServiceSpec {
+            project: ProjectId("project-1".into()),
+            revision: RevisionId("revision-1".into()),
+            replicas: 3,
+            resources: ResourceRequirements {
+                cpu_request_millis: 100,
+                cpu_limit_millis: 500,
+                memory_request_bytes: 1024,
+                memory_limit_bytes: 4096,
+                tasks_request: 2,
+                tasks_limit: 8,
+            },
+            ports: vec![PortSpec {
+                name: "http".into(),
+                target_port: 8080,
+                host_port: None,
+                host_policy: HostPortPolicy::Dynamic,
+                protocol: PortProtocol::Http,
+            }],
+            placement: PlacementPolicy {
+                required_labels: BTreeMap::from([("region".into(), "west".into())]),
+                preferred_labels: BTreeMap::new(),
+                tolerated_taints: BTreeSet::new(),
+                anti_affinity_key: Some("zone".into()),
+            },
+            execution_policy_ref: "policy/default".into(),
+            health: HealthChecks {
+                startup: None,
+                readiness: Some(HealthCheck::Http {
+                    port: "http".into(),
+                    path: "/ready".into(),
+                    timeout_seconds: 2,
+                }),
+                liveness: None,
+            },
+            restart: RestartPolicy::OnFailure,
+            graceful_deadline_seconds: 30,
+            rollout: RolloutStrategy::default(),
+            config_refs: vec!["config/app".into()],
+            secret_refs: vec!["secret/db".into()],
+            local_data: Vec::new(),
+            acknowledge_local_data_loss: false,
+            exposure: Exposure::Fleet,
+            router_metadata: BTreeMap::from([("route".into(), "api".into())]),
+        },
+        status: DeploymentStatus::default(),
+    }
+}
+
+#[test]
+fn complete_resource_round_trips_losslessly() {
+    let service = valid_service();
+    let encoded = serde_json::to_vec(&service).expect("serialize");
+    let decoded: Service = serde_json::from_slice(&encoded).expect("deserialize");
+    assert_eq!(decoded, service);
+}
+
+#[test]
+fn unknown_fields_are_rejected() {
+    let mut value = serde_json::to_value(valid_service()).expect("serialize");
+    value
+        .as_object_mut()
+        .expect("object")
+        .insert("containers".into(), serde_json::json!([]));
+    assert!(serde_json::from_value::<Service>(value).is_err());
+}
+
+#[test]
+fn previous_shape_defaults_new_optional_fields() {
+    let mut value = serde_json::to_value(valid_service()).expect("serialize");
+    let spec = value
+        .get_mut("spec")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("spec");
+    for field in [
+        "ports",
+        "placement",
+        "health",
+        "restart",
+        "graceful_deadline_seconds",
+        "rollout",
+        "config_refs",
+        "secret_refs",
+        "local_data",
+        "acknowledge_local_data_loss",
+        "exposure",
+        "router_metadata",
+    ] {
+        spec.remove(field);
+    }
+    value.as_object_mut().expect("object").remove("status");
+    let decoded: Service = serde_json::from_value(value).expect("backward-compatible decode");
+    assert_eq!(decoded.spec.graceful_deadline_seconds, 30);
+    assert_eq!(decoded.spec.restart, RestartPolicy::OnFailure);
+    assert_eq!(decoded.status, DeploymentStatus::default());
+}
 
 #[test]
 fn server_identifiers_and_versions_are_distinct_types() {

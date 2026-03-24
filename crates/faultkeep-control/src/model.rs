@@ -1,7 +1,7 @@
 //! Versioned control-plane resources and their semantic validation boundary.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
@@ -159,6 +159,304 @@ pub struct MutationPrecondition {
     pub idempotency_key: String,
     /// Version that the caller observed.
     pub expected_resource_version: ResourceVersion,
+}
+
+/// Complete service resource with separately owned specification and status.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    /// Schema discriminator.
+    pub api_version: u32,
+    /// Server-owned metadata.
+    pub metadata: ObjectMeta,
+    /// User-authored desired state.
+    pub spec: ServiceSpec,
+    /// Controller-authored observed state.
+    #[serde(default)]
+    pub status: DeploymentStatus,
+}
+
+/// User-authored desired workload state.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceSpec {
+    /// Owning project.
+    pub project: ProjectId,
+    /// Immutable revision to execute.
+    pub revision: RevisionId,
+    /// Desired replica count.
+    pub replicas: u32,
+    /// Requested and enforced resources.
+    pub resources: ResourceRequirements,
+    /// Named network listeners.
+    #[serde(default)]
+    pub ports: Vec<PortSpec>,
+    /// Placement constraints.
+    #[serde(default)]
+    pub placement: PlacementPolicy,
+    /// Reference to process identity and capabilities policy.
+    pub execution_policy_ref: String,
+    /// Startup, readiness, and liveness probes.
+    #[serde(default)]
+    pub health: HealthChecks,
+    /// Process restart behavior.
+    #[serde(default)]
+    pub restart: RestartPolicy,
+    /// Graceful termination deadline in seconds.
+    #[serde(default = "default_grace_seconds")]
+    pub graceful_deadline_seconds: u32,
+    /// Deployment transition policy.
+    #[serde(default)]
+    pub rollout: RolloutStrategy,
+    /// Non-secret configuration references.
+    #[serde(default)]
+    pub config_refs: Vec<String>,
+    /// Secret references; never secret values.
+    #[serde(default)]
+    pub secret_refs: Vec<String>,
+    /// Node-local data declarations.
+    #[serde(default)]
+    pub local_data: Vec<LocalData>,
+    /// Explicit acknowledgement needed for cross-node local-data replacement.
+    #[serde(default)]
+    pub acknowledge_local_data_loss: bool,
+    /// Endpoint publication policy.
+    #[serde(default)]
+    pub exposure: Exposure,
+    /// Opaque-to-the-scheduler router metadata with bounded string values.
+    #[serde(default)]
+    pub router_metadata: BTreeMap<String, String>,
+}
+
+/// Integer resource vector with separate requests and hard limits.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRequirements {
+    /// Requested milli-CPU used for placement.
+    pub cpu_request_millis: u64,
+    /// Enforced milli-CPU ceiling.
+    pub cpu_limit_millis: u64,
+    /// Requested memory bytes used for placement.
+    pub memory_request_bytes: u64,
+    /// Enforced memory ceiling.
+    pub memory_limit_bytes: u64,
+    /// Requested task slots used for placement.
+    pub tasks_request: u32,
+    /// Enforced task ceiling.
+    pub tasks_limit: u32,
+}
+
+/// Host-port allocation policy.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostPortPolicy {
+    /// Allocate a free port transactionally.
+    #[default]
+    Dynamic,
+    /// Require the specified host port.
+    Fixed,
+}
+
+/// Named TCP or HTTP listener.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortSpec {
+    /// Stable port name.
+    pub name: String,
+    /// Application port.
+    pub target_port: u16,
+    /// Optional fixed host port.
+    #[serde(default)]
+    pub host_port: Option<u16>,
+    /// Host allocation policy.
+    #[serde(default)]
+    pub host_policy: HostPortPolicy,
+    /// Protocol understood by endpoint routing.
+    pub protocol: PortProtocol,
+}
+
+/// Supported endpoint protocols.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortProtocol {
+    /// Byte-stream TCP.
+    Tcp,
+    /// HTTP/1 or HTTP/2 terminated by the router.
+    Http,
+}
+
+/// Placement filters and preferences.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementPolicy {
+    /// Labels that must match exactly.
+    #[serde(default)]
+    pub required_labels: BTreeMap<String, String>,
+    /// Labels rewarded during scoring.
+    #[serde(default)]
+    pub preferred_labels: BTreeMap<String, String>,
+    /// Node taints tolerated by this service.
+    #[serde(default)]
+    pub tolerated_taints: BTreeSet<String>,
+    /// Label key across which replicas should spread.
+    #[serde(default)]
+    pub anti_affinity_key: Option<String>,
+}
+
+/// Supported health check definition.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HealthCheck {
+    /// TCP dial check against a named port.
+    Tcp {
+        /// Named listener.
+        port: String,
+        /// Per-check deadline.
+        timeout_seconds: u32,
+    },
+    /// HTTP request against a named HTTP port.
+    Http {
+        /// Named HTTP listener.
+        port: String,
+        /// Absolute request path.
+        path: String,
+        /// Per-check deadline.
+        timeout_seconds: u32,
+    },
+    /// Agent SDK health signal.
+    Sdk {
+        /// Maximum interval without a report.
+        timeout_seconds: u32,
+    },
+}
+
+/// Startup, readiness, and liveness checks.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthChecks {
+    /// Startup gate.
+    #[serde(default)]
+    pub startup: Option<HealthCheck>,
+    /// Endpoint readiness gate.
+    #[serde(default)]
+    pub readiness: Option<HealthCheck>,
+    /// Restart-triggering liveness gate.
+    #[serde(default)]
+    pub liveness: Option<HealthCheck>,
+}
+
+/// Restart behavior for terminal processes.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartPolicy {
+    /// Never restart automatically.
+    Never,
+    /// Restart only on failure.
+    #[default]
+    OnFailure,
+    /// Restart after every terminal outcome.
+    Always,
+}
+
+/// Rolling deployment controls.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolloutStrategy {
+    /// Extra replicas allowed during a transition.
+    pub max_surge: u32,
+    /// Replicas allowed to be unavailable.
+    pub max_unavailable: u32,
+    /// Continuous authenticated readiness required before availability is counted.
+    #[serde(default = "default_minimum_readiness_seconds")]
+    pub minimum_readiness_seconds: u32,
+    /// Maximum time without measurable rollout progress.
+    #[serde(default = "default_progress_deadline_seconds")]
+    pub progress_deadline_seconds: u32,
+    /// Return to the last stable revision after a progress deadline.
+    #[serde(default = "default_automatic_rollback")]
+    pub automatic_rollback: bool,
+}
+
+impl Default for RolloutStrategy {
+    fn default() -> Self {
+        Self {
+            max_surge: 1,
+            max_unavailable: 0,
+            minimum_readiness_seconds: default_minimum_readiness_seconds(),
+            progress_deadline_seconds: default_progress_deadline_seconds(),
+            automatic_rollback: true,
+        }
+    }
+}
+
+/// Node-local data used by a workload.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalData {
+    /// Stable declaration name.
+    pub name: String,
+    /// Absolute agent-approved mount reference.
+    pub path_ref: String,
+}
+
+/// Endpoint publication scope.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exposure {
+    /// Reachable only from the node.
+    #[default]
+    Node,
+    /// Reachable inside the private fleet.
+    Fleet,
+    /// Published through an authenticated edge router.
+    External,
+}
+
+/// Controller-authored service status.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeploymentStatus {
+    /// Last spec generation reconciled.
+    pub observed_generation: u64,
+    /// Desired replica count observed.
+    pub desired_replicas: u32,
+    /// Assigned replicas.
+    pub assigned_replicas: u32,
+    /// Ready replicas.
+    pub ready_replicas: u32,
+    /// Structured conditions.
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+}
+
+/// One status condition.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Condition {
+    /// Machine-readable condition kind.
+    pub kind: String,
+    /// Whether the condition currently holds.
+    pub active: bool,
+    /// Machine-readable reason.
+    pub reason: String,
+    /// Human-readable detail without sensitive values.
+    pub message: String,
+}
+
+fn default_grace_seconds() -> u32 {
+    30
+}
+
+const fn default_minimum_readiness_seconds() -> u32 {
+    5
+}
+
+const fn default_progress_deadline_seconds() -> u32 {
+    600
+}
+
+const fn default_automatic_rollback() -> bool {
+    true
 }
 
 fn default_generation() -> u64 {
