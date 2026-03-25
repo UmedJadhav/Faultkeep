@@ -2,3 +2,4 @@
 
 pub mod model;
 pub mod rollout;
+pub mod scheduler;
