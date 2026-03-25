@@ -1,0 +1,349 @@
+//! Durable, deterministic rolling deployment reconciliation.
+
+use crate::model::{PlacementId, RevisionId, ServiceSpec};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+
+/// Policy applied to one rolling deployment.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolloutPolicy {
+    /// Desired steady-state replica count.
+    pub replicas: u32,
+    /// Maximum replicas above the desired count.
+    pub max_surge: u32,
+    /// Maximum desired replicas that may be unavailable.
+    pub max_unavailable: u32,
+    /// Required continuous authenticated readiness interval.
+    pub minimum_readiness_ms: u64,
+    /// Maximum interval without measurable progress.
+    pub progress_deadline_ms: u64,
+    /// Whether a missed deadline returns to the last stable revision.
+    pub automatic_rollback: bool,
+}
+
+impl RolloutPolicy {
+    /// Creates controller policy from a validated service specification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RolloutError::InvalidPolicy`] when rollout bounds cannot be
+    /// enforced or [`RolloutError::Arithmetic`] when seconds cannot be
+    /// represented in milliseconds.
+    pub fn from_service(spec: &ServiceSpec) -> Result<Self, RolloutError> {
+        let policy = Self {
+            replicas: spec.replicas,
+            max_surge: spec.rollout.max_surge,
+            max_unavailable: spec.rollout.max_unavailable,
+            minimum_readiness_ms: u64::from(spec.rollout.minimum_readiness_seconds)
+                .checked_mul(1_000)
+                .ok_or(RolloutError::Arithmetic)?,
+            progress_deadline_ms: u64::from(spec.rollout.progress_deadline_seconds)
+                .checked_mul(1_000)
+                .ok_or(RolloutError::Arithmetic)?,
+            automatic_rollback: spec.rollout.automatic_rollback,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Validates safety and arithmetic constraints.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid disruption bounds, an update unable to make progress,
+    /// a zero deadline, or replica arithmetic overflow.
+    pub fn validate(self) -> Result<(), RolloutError> {
+        if self.max_unavailable > self.replicas
+            || self.progress_deadline_ms == 0
+            || (self.replicas > 0 && self.max_surge == 0 && self.max_unavailable == 0)
+        {
+            return Err(RolloutError::InvalidPolicy);
+        }
+        self.replicas
+            .checked_add(self.max_surge)
+            .ok_or(RolloutError::Arithmetic)?;
+        Ok(())
+    }
+}
+
+/// Controller-visible lifecycle of one placement.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplicaLifecycle {
+    /// Assignment has not reached the running state.
+    Pending,
+    /// Process is running but is not currently ready.
+    Running,
+    /// Process is running and supplied readiness evidence.
+    Ready,
+    /// Process has terminated and does not consume rollout capacity.
+    Terminal,
+}
+
+/// Certificate-session-bound readiness proof reported by an enrolled node.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthenticatedReadiness {
+    /// Placement for which readiness was observed.
+    pub placement_id: PlacementId,
+    /// Node session that authenticated the report.
+    pub node_session_epoch: u64,
+    /// Beginning of the current uninterrupted ready interval.
+    pub ready_since_ms: u64,
+    /// Controller time after which this observation is stale.
+    pub valid_until_ms: u64,
+}
+
+/// Current controller observation for one placement.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicaObservation {
+    /// Placement identity.
+    pub placement_id: PlacementId,
+    /// Stable scheduling slot.
+    pub replica_ordinal: u32,
+    /// Monotonic assignment generation for this slot.
+    pub placement_generation: u64,
+    /// Revision actually reported by the node.
+    pub revision_id: RevisionId,
+    /// Session fence from the assignment.
+    pub node_session_epoch: u64,
+    /// Current lifecycle.
+    pub lifecycle: ReplicaLifecycle,
+    /// Authenticated readiness evidence, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<AuthenticatedReadiness>,
+    /// Whether the placement is being withdrawn or drained.
+    #[serde(default)]
+    pub draining: bool,
+}
+
+/// Counts for one immutable revision.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionAvailability {
+    /// Immutable revision.
+    pub revision_id: RevisionId,
+    /// Non-terminal placement count.
+    pub replicas: u32,
+    /// Continuously ready, authenticated, non-draining count.
+    pub available: u32,
+}
+
+/// Revision-partitioned availability derived from one observation snapshot.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AvailabilitySnapshot {
+    /// Total non-terminal placements.
+    pub total_replicas: u32,
+    /// Total available placements.
+    pub total_available: u32,
+    /// Deterministically ordered per-revision counts.
+    pub revisions: Vec<RevisionAvailability>,
+}
+
+impl AvailabilitySnapshot {
+    /// Returns `(replicas, available)` for a revision.
+    #[must_use]
+    pub fn counts(&self, revision: &RevisionId) -> (u32, u32) {
+        self.revisions
+            .iter()
+            .find(|item| &item.revision_id == revision)
+            .map_or((0, 0), |item| (item.replicas, item.available))
+    }
+}
+
+/// Machine-readable, non-secret reason retained for audit and recovery.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutFailureCode {
+    /// No availability or replacement progress occurred before the deadline.
+    ProgressDeadlineExceeded,
+    /// A rollback also failed to make progress before its deadline.
+    RollbackDeadlineExceeded,
+    /// An operator explicitly paused reconciliation.
+    OperatorPaused,
+}
+
+/// Bounded failure evidence safe to retain in control-plane status.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolloutEvidence {
+    /// Stable failure classification.
+    pub code: RolloutFailureCode,
+    /// Revision that failed to become stable.
+    pub failed_revision: RevisionId,
+    /// Controller timestamp of the decision.
+    pub observed_at_ms: u64,
+    /// Milliseconds since the last durable progress checkpoint.
+    pub stalled_for_ms: u64,
+    /// Available replicas of the active target at the decision point.
+    pub target_available: u32,
+    /// Desired replica count at the decision point.
+    pub desired_replicas: u32,
+}
+
+/// Durable rollout state persisted inside controller-owned service status.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RolloutState {
+    /// All desired placements are converged to one revision.
+    Stable {
+        /// Current stable revision.
+        revision: RevisionId,
+    },
+    /// A replacement revision is being introduced.
+    Updating {
+        /// Last stable revision retained for rollback.
+        stable_revision: RevisionId,
+        /// Desired replacement revision.
+        target_revision: RevisionId,
+    },
+    /// The controller is restoring the last stable revision.
+    RollingBack {
+        /// Revision that missed its deadline.
+        failed_revision: RevisionId,
+        /// Known stable revision being restored.
+        target_revision: RevisionId,
+        /// Original deadline evidence.
+        evidence: RolloutEvidence,
+    },
+    /// Automated mutation is stopped pending an explicit update.
+    Paused {
+        /// Last known stable revision.
+        stable_revision: RevisionId,
+        /// Revision that failed.
+        failed_revision: RevisionId,
+        /// Structured non-secret evidence.
+        evidence: RolloutEvidence,
+    },
+}
+
+/// Complete persisted checkpoint sufficient to recover after restart.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DurableRollout {
+    /// Service specification generation that owns this state.
+    pub spec_generation: u64,
+    /// Current transition state.
+    pub state: RolloutState,
+    /// Controller time at the most recent measurable progress.
+    pub last_progress_ms: u64,
+    /// Highest available target count durably observed.
+    pub target_available_high_watermark: u32,
+    /// Lowest retiring replica count durably observed.
+    pub retiring_replicas_low_watermark: u32,
+}
+
+impl DurableRollout {
+    /// Creates a stable durable checkpoint.
+    #[must_use]
+    pub const fn stable(revision: RevisionId, spec_generation: u64, now_ms: u64) -> Self {
+        Self {
+            spec_generation,
+            state: RolloutState::Stable { revision },
+            last_progress_ms: now_ms,
+            target_available_high_watermark: 0,
+            retiring_replicas_low_watermark: 0,
+        }
+    }
+}
+
+/// Pure controller rollout state machine.
+pub struct RolloutController;
+
+impl RolloutController {
+    /// Derives authenticated, revision-partitioned availability.
+    ///
+    /// # Errors
+    ///
+    /// Rejects timestamps that are internally inconsistent or from the future.
+    pub fn availability(
+        policy: RolloutPolicy,
+        observations: &[ReplicaObservation],
+        now_ms: u64,
+    ) -> Result<AvailabilitySnapshot, RolloutError> {
+        policy.validate()?;
+        let mut counts: BTreeMap<RevisionId, (u32, u32)> = BTreeMap::new();
+        let mut total_replicas = 0_u32;
+        let mut total_available = 0_u32;
+        for observation in observations {
+            if observation.lifecycle == ReplicaLifecycle::Terminal {
+                continue;
+            }
+            total_replicas = total_replicas
+                .checked_add(1)
+                .ok_or(RolloutError::Arithmetic)?;
+            let counts = counts.entry(observation.revision_id.clone()).or_default();
+            counts.0 = counts.0.checked_add(1).ok_or(RolloutError::Arithmetic)?;
+            if is_available(observation, policy.minimum_readiness_ms, now_ms)? {
+                counts.1 = counts.1.checked_add(1).ok_or(RolloutError::Arithmetic)?;
+                total_available = total_available
+                    .checked_add(1)
+                    .ok_or(RolloutError::Arithmetic)?;
+            }
+        }
+        Ok(AvailabilitySnapshot {
+            total_replicas,
+            total_available,
+            revisions: counts
+                .into_iter()
+                .map(
+                    |(revision_id, (replicas, available))| RevisionAvailability {
+                        revision_id,
+                        replicas,
+                        available,
+                    },
+                )
+                .collect(),
+        })
+    }
+}
+
+fn is_available(
+    observation: &ReplicaObservation,
+    minimum_readiness_ms: u64,
+    now_ms: u64,
+) -> Result<bool, RolloutError> {
+    let Some(proof) = &observation.readiness else {
+        return Ok(false);
+    };
+    if proof.ready_since_ms > now_ms || proof.valid_until_ms < proof.ready_since_ms {
+        return Err(RolloutError::InvalidObservationTime);
+    }
+    Ok(observation.lifecycle == ReplicaLifecycle::Ready
+        && !observation.draining
+        && proof.placement_id == observation.placement_id
+        && proof.node_session_epoch == observation.node_session_epoch
+        && now_ms <= proof.valid_until_ms
+        && now_ms.saturating_sub(proof.ready_since_ms) >= minimum_readiness_ms)
+}
+
+/// Rollout validation or transition failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RolloutError {
+    /// Policy values cannot preserve the requested rollout invariants.
+    InvalidPolicy,
+    /// Checked arithmetic failed.
+    Arithmetic,
+    /// Stored specification generation differs from the caller's precondition.
+    VersionConflict,
+    /// Another transition is active and supersede was not requested.
+    TransitionConflict,
+    /// A readiness timestamp is future-dated or internally inconsistent.
+    InvalidObservationTime,
+    /// More than one live placement claims the same scheduling slot.
+    DuplicateReplicaOrdinal,
+}
+
+impl fmt::Display for RolloutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "rollout error: {self:?}")
+    }
+}
+
+impl Error for RolloutError {}

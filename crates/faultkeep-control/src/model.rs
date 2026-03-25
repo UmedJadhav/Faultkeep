@@ -427,6 +427,9 @@ pub struct DeploymentStatus {
     /// Structured conditions.
     #[serde(default)]
     pub conditions: Vec<Condition>,
+    /// Durable rollout checkpoint used to resume reconciliation after failover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<crate::rollout::DurableRollout>,
 }
 
 /// One status condition.
