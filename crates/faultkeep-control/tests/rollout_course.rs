@@ -1,12 +1,12 @@
-//! Stage tests: rollout availability tests.
+//! Stage tests: rollout availability and transition tests.
 //!
 //! Provisional; superseded by `rollout_control.rs` once the
 //! reconcile planner and scheduler exist.
 
 use faultkeep_control::model::{PlacementId, RevisionId};
 use faultkeep_control::rollout::{
-    AuthenticatedReadiness, ReplicaLifecycle, ReplicaObservation, RolloutController, RolloutError,
-    RolloutPolicy,
+    AuthenticatedReadiness, DurableRollout, ReplicaLifecycle, ReplicaObservation,
+    RolloutController, RolloutError, RolloutPolicy, RolloutState, UpdateMode,
 };
 use proptest::prelude::*;
 
@@ -46,6 +46,19 @@ fn policy() -> RolloutPolicy {
         minimum_readiness_ms: 10,
         progress_deadline_ms: 100,
         automatic_rollback: true,
+    }
+}
+
+fn updating() -> DurableRollout {
+    DurableRollout {
+        spec_generation: 2,
+        state: RolloutState::Updating {
+            stable_revision: revision("a"),
+            target_revision: revision("b"),
+        },
+        last_progress_ms: 0,
+        target_available_high_watermark: 0,
+        retiring_replicas_low_watermark: u32::MAX,
     }
 }
 
@@ -99,6 +112,44 @@ fn future_or_internally_inconsistent_readiness_is_rejected() {
     assert_eq!(
         RolloutController::availability(policy(), &[reversed], 20),
         Err(RolloutError::InvalidObservationTime)
+    );
+}
+
+#[test]
+fn active_update_requires_explicit_supersede_and_compare_and_swap() {
+    let mut durable = updating();
+    assert_eq!(
+        RolloutController::update(&mut durable, 1, revision("c"), UpdateMode::Supersede, 10),
+        Err(RolloutError::VersionConflict)
+    );
+    assert_eq!(
+        RolloutController::update(&mut durable, 2, revision("c"), UpdateMode::Conflict, 10),
+        Err(RolloutError::TransitionConflict)
+    );
+    RolloutController::update(&mut durable, 2, revision("c"), UpdateMode::Supersede, 10)
+        .expect("explicit supersede");
+    assert_eq!(durable.spec_generation, 3);
+    assert_eq!(
+        durable.state,
+        RolloutState::Updating {
+            stable_revision: revision("a"),
+            target_revision: revision("c")
+        }
+    );
+}
+
+#[test]
+fn same_revision_spec_update_advances_generation_without_rollout() {
+    let mut durable = DurableRollout::stable(revision("a"), 4, 10);
+    RolloutController::update(&mut durable, 4, revision("a"), UpdateMode::Supersede, 20)
+        .expect("same-revision specification update");
+    assert_eq!(durable.spec_generation, 5);
+    assert_eq!(durable.last_progress_ms, 20);
+    assert_eq!(
+        durable.state,
+        RolloutState::Stable {
+            revision: revision("a")
+        }
     );
 }
 

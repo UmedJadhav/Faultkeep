@@ -252,10 +252,166 @@ impl DurableRollout {
     }
 }
 
+/// Required behavior when a new target overlaps an existing transition.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    /// Reject the update while another transition is active.
+    Conflict,
+    /// Explicitly replace the active target while retaining the stable base.
+    Supersede,
+}
+
+/// Stable action kind used in idempotency keys.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutActionKind {
+    /// Create a placement.
+    Start,
+    /// Fence and terminate a placement.
+    Stop,
+    /// Retain an automatic rollback audit record.
+    RecordRollback,
+}
+
+/// Deterministic action identity; safe to replay after controller failover.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolloutActionKey {
+    /// Owning service specification generation.
+    pub spec_generation: u64,
+    /// Mutation kind.
+    pub kind: RolloutActionKind,
+    /// Stable slot or placement subject.
+    pub subject: String,
+}
+
+/// One idempotent scheduler or audit mutation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RolloutAction {
+    /// Create a target placement in a free scheduling slot.
+    Start {
+        /// Deterministic idempotency key.
+        key: RolloutActionKey,
+        /// Revision to start.
+        revision_id: RevisionId,
+        /// Scheduling slot, including bounded temporary surge slots.
+        replica_ordinal: u32,
+        /// Expected monotonic assignment generation for idempotent replay.
+        placement_generation: u64,
+    },
+    /// Remove a particular observed placement.
+    Stop {
+        /// Deterministic idempotency key.
+        key: RolloutActionKey,
+        /// Placement to fence and stop.
+        placement_id: PlacementId,
+    },
+    /// Append structured rollback evidence to the audit stream.
+    RecordRollback {
+        /// Deterministic idempotency key.
+        key: RolloutActionKey,
+        /// Evidence already stored in durable rollout state.
+        evidence: RolloutEvidence,
+    },
+}
+
 /// Pure controller rollout state machine.
 pub struct RolloutController;
 
 impl RolloutController {
+    /// Starts a revision transition with compare-and-swap and explicit overlap behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns a version conflict for a stale generation, or a transition
+    /// conflict when `mode` does not permit replacing active work.
+    pub fn update(
+        durable: &mut DurableRollout,
+        expected_generation: u64,
+        target_revision: RevisionId,
+        mode: UpdateMode,
+        now_ms: u64,
+    ) -> Result<(), RolloutError> {
+        if durable.spec_generation != expected_generation {
+            return Err(RolloutError::VersionConflict);
+        }
+        let stable_revision = match &durable.state {
+            RolloutState::Stable { revision } => {
+                if revision == &target_revision {
+                    durable.spec_generation = durable
+                        .spec_generation
+                        .checked_add(1)
+                        .ok_or(RolloutError::Arithmetic)?;
+                    durable.last_progress_ms = now_ms;
+                    return Ok(());
+                }
+                revision.clone()
+            }
+            RolloutState::Updating {
+                stable_revision, ..
+            }
+            | RolloutState::Paused {
+                stable_revision, ..
+            } => {
+                if mode == UpdateMode::Conflict {
+                    return Err(RolloutError::TransitionConflict);
+                }
+                stable_revision.clone()
+            }
+            RolloutState::RollingBack {
+                target_revision, ..
+            } => {
+                if mode == UpdateMode::Conflict {
+                    return Err(RolloutError::TransitionConflict);
+                }
+                target_revision.clone()
+            }
+        };
+        durable.spec_generation = durable
+            .spec_generation
+            .checked_add(1)
+            .ok_or(RolloutError::Arithmetic)?;
+        durable.state = RolloutState::Updating {
+            stable_revision,
+            target_revision,
+        };
+        durable.last_progress_ms = now_ms;
+        durable.target_available_high_watermark = 0;
+        durable.retiring_replicas_low_watermark = u32::MAX;
+        Ok(())
+    }
+
+    /// Explicitly pauses an active transition with bounded structured evidence.
+    pub fn pause(durable: &mut DurableRollout, now_ms: u64) {
+        let (stable_revision, failed_revision) = match &durable.state {
+            RolloutState::Updating {
+                stable_revision,
+                target_revision,
+            } => (stable_revision.clone(), target_revision.clone()),
+            RolloutState::RollingBack {
+                failed_revision,
+                target_revision,
+                ..
+            } => (target_revision.clone(), failed_revision.clone()),
+            RolloutState::Stable { .. } | RolloutState::Paused { .. } => return,
+        };
+        let evidence = RolloutEvidence {
+            code: RolloutFailureCode::OperatorPaused,
+            failed_revision: failed_revision.clone(),
+            observed_at_ms: now_ms,
+            stalled_for_ms: now_ms.saturating_sub(durable.last_progress_ms),
+            target_available: durable.target_available_high_watermark,
+            desired_replicas: 0,
+        };
+        durable.state = RolloutState::Paused {
+            stable_revision,
+            failed_revision,
+            evidence,
+        };
+    }
+
     /// Derives authenticated, revision-partitioned availability.
     ///
     /// # Errors
