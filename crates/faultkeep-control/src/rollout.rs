@@ -2,7 +2,7 @@
 
 use crate::model::{PlacementId, RevisionId, ServiceSpec};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
@@ -320,6 +320,15 @@ pub enum RolloutAction {
 /// Pure controller rollout state machine.
 pub struct RolloutController;
 
+struct DeadlineContext {
+    target_revision: RevisionId,
+    retiring_revision: RevisionId,
+    target_available: u32,
+    rollback: bool,
+    now_ms: u64,
+    stalled_for_ms: u64,
+}
+
 impl RolloutController {
     /// Starts a revision transition with compare-and-swap and explicit overlap behavior.
     ///
@@ -457,6 +466,205 @@ impl RolloutController {
                 .collect(),
         })
     }
+
+    /// Plans at most one scheduler mutation plus an optional audit mutation.
+    ///
+    /// The durable value must be persisted atomically with accepted action keys.
+    /// Replaying the same observation after restart produces the same key.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid policy, observation time, duplicate live slots, or
+    /// arithmetic overflow.
+    pub fn reconcile(
+        durable: &mut DurableRollout,
+        policy: RolloutPolicy,
+        observations: &[ReplicaObservation],
+        now_ms: u64,
+    ) -> Result<Vec<RolloutAction>, RolloutError> {
+        policy.validate()?;
+        ensure_unique_live_slots(observations)?;
+        let availability = Self::availability(policy, observations, now_ms)?;
+        let (retiring_revision, target_revision, rollback) = match &durable.state {
+            RolloutState::Stable { .. } | RolloutState::Paused { .. } => return Ok(Vec::new()),
+            RolloutState::Updating {
+                stable_revision,
+                target_revision,
+            } => (stable_revision.clone(), target_revision.clone(), false),
+            RolloutState::RollingBack {
+                failed_revision,
+                target_revision,
+                ..
+            } => (failed_revision.clone(), target_revision.clone(), true),
+        };
+        let (target_replicas, target_available) = availability.counts(&target_revision);
+        let (retiring_replicas, _) = availability.counts(&retiring_revision);
+
+        if target_available > durable.target_available_high_watermark {
+            durable.target_available_high_watermark = target_available;
+            durable.last_progress_ms = now_ms;
+        }
+        if durable.retiring_replicas_low_watermark == u32::MAX {
+            durable.retiring_replicas_low_watermark = retiring_replicas;
+        } else if retiring_replicas < durable.retiring_replicas_low_watermark {
+            durable.retiring_replicas_low_watermark = retiring_replicas;
+            durable.last_progress_ms = now_ms;
+        }
+
+        if target_available >= policy.replicas
+            && transition_complete(policy.replicas, &target_revision, observations)
+        {
+            durable.state = RolloutState::Stable {
+                revision: target_revision,
+            };
+            durable.target_available_high_watermark = target_available;
+            durable.retiring_replicas_low_watermark = 0;
+            return Ok(Vec::new());
+        }
+
+        let stalled_for_ms = now_ms.saturating_sub(durable.last_progress_ms);
+        if stalled_for_ms > policy.progress_deadline_ms {
+            return Self::handle_deadline(
+                durable,
+                policy,
+                DeadlineContext {
+                    target_revision,
+                    retiring_revision,
+                    target_available,
+                    rollback,
+                    now_ms,
+                    stalled_for_ms,
+                },
+            );
+        }
+
+        if target_available >= policy.replicas
+            && let Some(old) = observations.iter().find(|item| {
+                item.lifecycle != ReplicaLifecycle::Terminal
+                    && item.revision_id == retiring_revision
+            })
+        {
+            return Ok(vec![stop_action(durable.spec_generation, old)]);
+        }
+
+        let occupied: BTreeSet<u32> = observations
+            .iter()
+            .filter(|item| item.lifecycle != ReplicaLifecycle::Terminal)
+            .map(|item| item.replica_ordinal)
+            .collect();
+        let capacity = policy
+            .replicas
+            .checked_add(policy.max_surge)
+            .ok_or(RolloutError::Arithmetic)?;
+        if availability.total_replicas < capacity
+            && target_replicas < policy.replicas
+            && let Some(replica_ordinal) = (0..capacity).find(|slot| !occupied.contains(slot))
+        {
+            let placement_generation = observations
+                .iter()
+                .filter(|item| item.replica_ordinal == replica_ordinal)
+                .map(|item| item.placement_generation)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(RolloutError::Arithmetic)?;
+            return Ok(vec![start_action(
+                durable.spec_generation,
+                target_revision,
+                replica_ordinal,
+                placement_generation,
+            )]);
+        }
+
+        let minimum_available = policy.replicas.saturating_sub(policy.max_unavailable);
+        if availability.total_available > minimum_available
+            && let Some(old) = observations.iter().find(|item| {
+                item.lifecycle != ReplicaLifecycle::Terminal
+                    && item.revision_id == retiring_revision
+                    && !item.draining
+            })
+        {
+            return Ok(vec![stop_action(durable.spec_generation, old)]);
+        }
+
+        // Once the old revision is gone, replace a temporary surge slot with a
+        // missing canonical slot so ordinary steady-state scheduling remains safe.
+        if retiring_replicas == 0 {
+            let missing_canonical = (0..policy.replicas).find(|slot| !occupied.contains(slot));
+            if let Some(extra) = observations.iter().find(|item| {
+                item.lifecycle != ReplicaLifecycle::Terminal
+                    && item.revision_id == target_revision
+                    && item.replica_ordinal >= policy.replicas
+            }) {
+                let extra_available = is_available(extra, policy.minimum_readiness_ms, now_ms)?;
+                if (missing_canonical.is_some() || target_replicas > policy.replicas)
+                    && (!extra_available || availability.total_available > minimum_available)
+                {
+                    return Ok(vec![stop_action(durable.spec_generation, extra)]);
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn handle_deadline(
+        durable: &mut DurableRollout,
+        policy: RolloutPolicy,
+        context: DeadlineContext,
+    ) -> Result<Vec<RolloutAction>, RolloutError> {
+        let DeadlineContext {
+            target_revision,
+            retiring_revision,
+            target_available,
+            rollback,
+            now_ms,
+            stalled_for_ms,
+        } = context;
+        let evidence = RolloutEvidence {
+            code: if rollback {
+                RolloutFailureCode::RollbackDeadlineExceeded
+            } else {
+                RolloutFailureCode::ProgressDeadlineExceeded
+            },
+            failed_revision: if rollback {
+                retiring_revision.clone()
+            } else {
+                target_revision.clone()
+            },
+            observed_at_ms: now_ms,
+            stalled_for_ms,
+            target_available,
+            desired_replicas: policy.replicas,
+        };
+        if rollback || !policy.automatic_rollback {
+            durable.state = RolloutState::Paused {
+                stable_revision: if rollback {
+                    target_revision
+                } else {
+                    retiring_revision
+                },
+                failed_revision: evidence.failed_revision.clone(),
+                evidence,
+            };
+            return Ok(Vec::new());
+        }
+        durable.state = RolloutState::RollingBack {
+            failed_revision: target_revision,
+            target_revision: retiring_revision,
+            evidence: evidence.clone(),
+        };
+        durable.last_progress_ms = now_ms;
+        durable.target_available_high_watermark = 0;
+        durable.retiring_replicas_low_watermark = u32::MAX;
+        Ok(vec![RolloutAction::RecordRollback {
+            key: RolloutActionKey {
+                spec_generation: durable.spec_generation,
+                kind: RolloutActionKind::RecordRollback,
+                subject: evidence.failed_revision.0.clone(),
+            },
+            evidence,
+        }])
+    }
 }
 
 fn is_available(
@@ -476,6 +684,63 @@ fn is_available(
         && proof.node_session_epoch == observation.node_session_epoch
         && now_ms <= proof.valid_until_ms
         && now_ms.saturating_sub(proof.ready_since_ms) >= minimum_readiness_ms)
+}
+
+fn ensure_unique_live_slots(observations: &[ReplicaObservation]) -> Result<(), RolloutError> {
+    let mut slots = BTreeSet::new();
+    if observations
+        .iter()
+        .filter(|item| item.lifecycle != ReplicaLifecycle::Terminal)
+        .any(|item| !slots.insert(item.replica_ordinal))
+    {
+        return Err(RolloutError::DuplicateReplicaOrdinal);
+    }
+    Ok(())
+}
+
+fn transition_complete(
+    replicas: u32,
+    target_revision: &RevisionId,
+    observations: &[ReplicaObservation],
+) -> bool {
+    let live: Vec<_> = observations
+        .iter()
+        .filter(|item| item.lifecycle != ReplicaLifecycle::Terminal)
+        .collect();
+    u32::try_from(live.len()).ok() == Some(replicas)
+        && live
+            .iter()
+            .all(|item| &item.revision_id == target_revision && item.replica_ordinal < replicas)
+        && (0..replicas).all(|slot| live.iter().any(|item| item.replica_ordinal == slot))
+}
+
+fn start_action(
+    spec_generation: u64,
+    revision_id: RevisionId,
+    replica_ordinal: u32,
+    placement_generation: u64,
+) -> RolloutAction {
+    RolloutAction::Start {
+        key: RolloutActionKey {
+            spec_generation,
+            kind: RolloutActionKind::Start,
+            subject: format!("{}:{replica_ordinal}:{placement_generation}", revision_id.0),
+        },
+        revision_id,
+        replica_ordinal,
+        placement_generation,
+    }
+}
+
+fn stop_action(spec_generation: u64, observation: &ReplicaObservation) -> RolloutAction {
+    RolloutAction::Stop {
+        key: RolloutActionKey {
+            spec_generation,
+            kind: RolloutActionKind::Stop,
+            subject: observation.placement_id.0.clone(),
+        },
+        placement_id: observation.placement_id.clone(),
+    }
 }
 
 /// Rollout validation or transition failure.

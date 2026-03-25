@@ -1,14 +1,19 @@
-//! Stage tests: rollout availability and transition tests.
+//! Stage tests: rollout recovery and safety-bound tests.
 //!
 //! Provisional; superseded by `rollout_control.rs` once the
-//! reconcile planner and scheduler exist.
+//! scheduler exists.
 
-use faultkeep_control::model::{PlacementId, RevisionId};
+use faultkeep_control::model::{
+    API_VERSION, DeploymentStatus, HealthChecks, ObjectMeta, PlacementId, PlacementPolicy,
+    ProjectId, ResourceId, ResourceRequirements, ResourceVersion, RestartPolicy, RevisionId,
+    RolloutStrategy, Service, ServiceSpec,
+};
 use faultkeep_control::rollout::{
-    AuthenticatedReadiness, DurableRollout, ReplicaLifecycle, ReplicaObservation,
-    RolloutController, RolloutError, RolloutPolicy, RolloutState, UpdateMode,
+    AuthenticatedReadiness, DurableRollout, ReplicaLifecycle, ReplicaObservation, RolloutAction,
+    RolloutController, RolloutError, RolloutFailureCode, RolloutPolicy, RolloutState, UpdateMode,
 };
 use proptest::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn revision(value: &str) -> RevisionId {
     RevisionId::parse(value).expect("fixture revision")
@@ -116,6 +121,189 @@ fn future_or_internally_inconsistent_readiness_is_rejected() {
 }
 
 #[test]
+fn persisted_state_recovers_with_the_same_idempotent_action() {
+    let observations = vec![
+        observation("a-0", 0, "a", 0),
+        observation("a-1", 1, "a", 0),
+        observation("a-2", 2, "a", 0),
+    ];
+    let mut first = updating();
+    let first_action = RolloutController::reconcile(&mut first, policy(), &observations, 20)
+        .expect("first reconcile");
+    let encoded = serde_json::to_vec(&first).expect("serialize checkpoint");
+    let mut recovered: DurableRollout =
+        serde_json::from_slice(&encoded).expect("deserialize checkpoint");
+    let recovered_action =
+        RolloutController::reconcile(&mut recovered, policy(), &observations, 20)
+            .expect("recovered reconcile");
+
+    assert_eq!(first_action, recovered_action);
+    assert_eq!(first, recovered);
+    let serialized_action = serde_json::to_vec(&first_action[0]).expect("serialize action");
+    let replayed_action: RolloutAction =
+        serde_json::from_slice(&serialized_action).expect("deserialize action");
+    assert_eq!(first_action[0], replayed_action);
+    let key = match &first_action[0] {
+        RolloutAction::Start { key, .. }
+        | RolloutAction::Stop { key, .. }
+        | RolloutAction::RecordRollback { key, .. } => key.clone(),
+    };
+    let mut accepted_keys = BTreeSet::new();
+    assert!(accepted_keys.insert(key.clone()));
+    assert!(
+        !accepted_keys.insert(key),
+        "failover replay must deduplicate"
+    );
+    assert!(matches!(
+        first_action.as_slice(),
+        [RolloutAction::Start {
+            replica_ordinal: 3,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn replacement_after_a_terminal_start_uses_the_next_assignment_generation() {
+    let mut durable = updating();
+    let mut observations = vec![
+        observation("a-0", 0, "a", 0),
+        observation("a-1", 1, "a", 0),
+        observation("a-2", 2, "a", 0),
+    ];
+    let mut failed = observation("failed-b", 3, "b", 0);
+    failed.lifecycle = ReplicaLifecycle::Terminal;
+    failed.readiness = None;
+    failed.placement_generation = 5;
+    observations.push(failed);
+
+    let actions = RolloutController::reconcile(&mut durable, policy(), &observations, 20)
+        .expect("replacement action");
+    assert!(matches!(
+        actions.as_slice(),
+        [RolloutAction::Start {
+            replica_ordinal: 3,
+            placement_generation: 6,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn rollout_converges_with_bounded_surge_and_canonical_slots() {
+    let mut durable = updating();
+    let mut observations = vec![
+        observation("a-0", 0, "a", 0),
+        observation("a-1", 1, "a", 0),
+        observation("a-2", 2, "a", 0),
+    ];
+    let selected = policy();
+
+    for step in 0_u64..32 {
+        let now_ms = 20 + step;
+        let actions = RolloutController::reconcile(&mut durable, selected, &observations, now_ms)
+            .expect("reconcile");
+        assert!(observations.len() <= 4, "surge bound");
+        for action in actions {
+            match action {
+                RolloutAction::Start {
+                    revision_id,
+                    replica_ordinal,
+                    placement_generation,
+                    ..
+                } => {
+                    let mut item = observation(
+                        &format!("new-{step}"),
+                        replica_ordinal,
+                        &revision_id.0,
+                        now_ms.saturating_sub(selected.minimum_readiness_ms),
+                    );
+                    item.placement_generation = placement_generation;
+                    observations.push(item);
+                }
+                RolloutAction::Stop { placement_id, .. } => {
+                    observations.retain(|item| item.placement_id != placement_id);
+                }
+                RolloutAction::RecordRollback { .. } => panic!("healthy rollout rolled back"),
+            }
+        }
+        if matches!(durable.state, RolloutState::Stable { .. }) {
+            break;
+        }
+    }
+
+    assert_eq!(
+        durable.state,
+        RolloutState::Stable {
+            revision: revision("b")
+        }
+    );
+    assert_eq!(observations.len(), 3);
+    assert!(
+        observations
+            .iter()
+            .all(|item| item.revision_id == revision("b"))
+    );
+    let slots: BTreeSet<_> = observations
+        .iter()
+        .map(|item| item.replica_ordinal)
+        .collect();
+    assert_eq!(slots, BTreeSet::from([0, 1, 2]));
+}
+
+#[test]
+fn zero_surge_uses_unavailability_budget_without_crossing_it() {
+    let mut durable = updating();
+    let mut selected = policy();
+    selected.max_surge = 0;
+    let observations = vec![
+        observation("a-0", 0, "a", 0),
+        observation("a-1", 1, "a", 0),
+        observation("a-2", 2, "a", 0),
+    ];
+    let actions =
+        RolloutController::reconcile(&mut durable, selected, &observations, 20).expect("reconcile");
+    assert!(matches!(actions.as_slice(), [RolloutAction::Stop { .. }]));
+    assert_eq!(
+        RolloutController::availability(selected, &observations, 20)
+            .expect("availability")
+            .total_available,
+        3
+    );
+}
+
+#[test]
+fn deadline_rolls_back_and_a_failed_rollback_pauses_with_structured_evidence() {
+    let mut durable = updating();
+    let observations = vec![
+        observation("a-0", 0, "a", 0),
+        observation("a-1", 1, "a", 0),
+        ReplicaObservation {
+            lifecycle: ReplicaLifecycle::Running,
+            readiness: None,
+            ..observation("bad", 3, "b", 0)
+        },
+    ];
+    let actions =
+        RolloutController::reconcile(&mut durable, policy(), &observations, 101).expect("deadline");
+    let [RolloutAction::RecordRollback { evidence, .. }] = actions.as_slice() else {
+        panic!("expected rollback audit action")
+    };
+    assert_eq!(evidence.code, RolloutFailureCode::ProgressDeadlineExceeded);
+    assert_eq!(evidence.failed_revision, revision("b"));
+    assert!(matches!(durable.state, RolloutState::RollingBack { .. }));
+
+    let no_observations = Vec::new();
+    RolloutController::reconcile(&mut durable, policy(), &no_observations, 202)
+        .expect("rollback deadline");
+    let RolloutState::Paused { evidence, .. } = &durable.state else {
+        panic!("failed rollback must pause")
+    };
+    assert_eq!(evidence.code, RolloutFailureCode::RollbackDeadlineExceeded);
+    assert_eq!(evidence.failed_revision, revision("b"));
+}
+
+#[test]
 fn active_update_requires_explicit_supersede_and_compare_and_swap() {
     let mut durable = updating();
     assert_eq!(
@@ -173,4 +361,72 @@ proptest! {
         let should_count = session_matches && placement_matches && !draining && old_enough;
         prop_assert_eq!(result.total_available, u32::from(should_count));
     }
+}
+
+fn service() -> Service {
+    Service {
+        api_version: API_VERSION,
+        metadata: ObjectMeta {
+            id: ResourceId("service".into()),
+            resource_version: ResourceVersion(1),
+            generation: 2,
+            name: "service".into(),
+        },
+        spec: ServiceSpec {
+            project: ProjectId("project".into()),
+            revision: revision("b"),
+            replicas: 1,
+            resources: ResourceRequirements {
+                cpu_request_millis: 100,
+                cpu_limit_millis: 200,
+                memory_request_bytes: 1_024,
+                memory_limit_bytes: 2_048,
+                tasks_request: 1,
+                tasks_limit: 2,
+            },
+            ports: Vec::new(),
+            placement: PlacementPolicy::default(),
+            execution_policy_ref: "default".into(),
+            health: HealthChecks::default(),
+            restart: RestartPolicy::OnFailure,
+            graceful_deadline_seconds: 10,
+            rollout: RolloutStrategy {
+                max_surge: 1,
+                max_unavailable: 0,
+                minimum_readiness_seconds: 0,
+                progress_deadline_seconds: 10,
+                automatic_rollback: true,
+            },
+            config_refs: Vec::new(),
+            secret_refs: Vec::new(),
+            local_data: Vec::new(),
+            acknowledge_local_data_loss: false,
+            exposure: Default::default(),
+            router_metadata: BTreeMap::new(),
+        },
+        status: DeploymentStatus::default(),
+    }
+}
+
+#[test]
+fn service_json_without_new_rollout_fields_uses_safe_defaults() {
+    let mut encoded = serde_json::to_value(service()).expect("encode service");
+    let rollout = encoded
+        .pointer_mut("/spec/rollout")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("rollout object");
+    rollout.remove("minimum_readiness_seconds");
+    rollout.remove("progress_deadline_seconds");
+    rollout.remove("automatic_rollback");
+    encoded
+        .pointer_mut("/status")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("status object")
+        .remove("rollout");
+
+    let decoded: Service = serde_json::from_value(encoded).expect("decode legacy service");
+    assert_eq!(decoded.spec.rollout.minimum_readiness_seconds, 5);
+    assert_eq!(decoded.spec.rollout.progress_deadline_seconds, 600);
+    assert!(decoded.spec.rollout.automatic_rollback);
+    assert_eq!(decoded.status.rollout, None);
 }
