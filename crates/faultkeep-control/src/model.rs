@@ -443,6 +443,201 @@ pub struct Condition {
     pub message: String,
 }
 
+/// Immutable artifact and compatibility description.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revision {
+    /// Server-owned metadata.
+    pub metadata: ObjectMeta,
+    /// Owning service.
+    pub service_id: ServiceId,
+    /// Content-addressed artifact reference.
+    pub artifact_digest: String,
+    /// Exact immutable artifact byte length used for quota admission.
+    pub artifact_size_bytes: u64,
+    /// Configuration schema identity.
+    pub config_schema: String,
+    /// Required agent protocol major.
+    pub protocol_major: u16,
+    /// Minimum compatible protocol minor.
+    pub minimum_protocol_minor: u16,
+}
+
+/// Node control state.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeState {
+    /// Heartbeats are current and assignments are accepted.
+    Ready,
+    /// Heartbeats are late, but workload death is not assumed.
+    Suspect,
+    /// Loss deadline elapsed.
+    NotReady,
+    /// New assignments are disabled and existing work is evicting.
+    Draining,
+    /// Identity is removed and may not reconnect.
+    Deleted,
+}
+
+/// Integer node capacity or allocation.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capacity {
+    /// Milli-CPU units.
+    pub cpu_millis: u64,
+    /// Memory bytes.
+    pub memory_bytes: u64,
+    /// Task slots.
+    pub tasks: u32,
+}
+
+/// Registered node resource.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    /// Server-owned metadata.
+    pub metadata: ObjectMeta,
+    /// Stable certificate-bound identity.
+    pub node_id: NodeId,
+    /// Scheduling labels.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Scheduling exclusions.
+    #[serde(default)]
+    pub taints: BTreeSet<String>,
+    /// Physical capacity.
+    pub capacity: Capacity,
+    /// Capacity available to managed workloads.
+    pub allocatable: Capacity,
+    /// Heartbeat-derived state.
+    pub state: NodeState,
+    /// Controller-issued stream epoch.
+    pub session_epoch: u64,
+    /// Agent protocol version.
+    pub protocol_major: u16,
+    /// Agent protocol minor.
+    pub protocol_minor: u16,
+}
+
+/// Replica assignment with all relevant fencing tokens.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    /// Stable ID.
+    pub id: PlacementId,
+    /// Service owning the ordinal.
+    pub service_id: ServiceId,
+    /// Replica ordinal, unique within the service.
+    pub replica_ordinal: u32,
+    /// Assigned node.
+    pub node_id: NodeId,
+    /// Revision to execute.
+    pub revision_id: RevisionId,
+    /// Named host ports reserved atomically.
+    pub ports: BTreeMap<String, u16>,
+    /// Leader fencing token.
+    pub controller_epoch: u64,
+    /// Node stream fencing token.
+    pub node_session_epoch: u64,
+    /// Assignment generation for this ordinal.
+    pub placement_generation: u64,
+}
+
+/// Routable endpoint emitted from a ready placement.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Endpoint {
+    /// Placement supplying the endpoint.
+    pub placement_id: PlacementId,
+    /// Revision actually running.
+    pub revision_id: RevisionId,
+    /// Node address.
+    pub address: String,
+    /// Whether traffic may be sent.
+    pub ready: bool,
+    /// Named resolved ports.
+    pub ports: BTreeMap<String, u16>,
+}
+
+impl ServiceSpec {
+    /// Checks cross-field and bounded-input invariants.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.replicas > 100_000 || !valid_name(&self.execution_policy_ref, 256) {
+            return Err(ValidationError::OutOfRange);
+        }
+        let r = self.resources;
+        if r.cpu_request_millis == 0
+            || r.memory_request_bytes == 0
+            || r.tasks_request == 0
+            || r.cpu_request_millis > r.cpu_limit_millis
+            || r.memory_request_bytes > r.memory_limit_bytes
+            || r.tasks_request > r.tasks_limit
+        {
+            return Err(ValidationError::InvalidResources);
+        }
+        if self.graceful_deadline_seconds == 0
+            || self.rollout.max_unavailable > self.replicas
+            || self.rollout.progress_deadline_seconds == 0
+            || (self.replicas > 0
+                && self.rollout.max_surge == 0
+                && self.rollout.max_unavailable == 0)
+        {
+            return Err(ValidationError::OutOfRange);
+        }
+        let mut names = BTreeSet::new();
+        for port in &self.ports {
+            if !valid_name(&port.name, 63) || port.target_port == 0 || !names.insert(&port.name) {
+                return Err(ValidationError::InvalidPort);
+            }
+            match (port.host_policy, port.host_port) {
+                (HostPortPolicy::Fixed, Some(value)) if value > 0 => {}
+                (HostPortPolicy::Dynamic, None) => {}
+                _ => return Err(ValidationError::InvalidPort),
+            }
+        }
+        for check in [
+            &self.health.startup,
+            &self.health.readiness,
+            &self.health.liveness,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match check {
+                HealthCheck::Tcp {
+                    port,
+                    timeout_seconds,
+                }
+                | HealthCheck::Http {
+                    port,
+                    timeout_seconds,
+                    ..
+                } => {
+                    if *timeout_seconds == 0 || !names.contains(port) {
+                        return Err(ValidationError::InvalidHealthCheck);
+                    }
+                }
+                HealthCheck::Sdk { timeout_seconds } if *timeout_seconds == 0 => {
+                    return Err(ValidationError::InvalidHealthCheck);
+                }
+                HealthCheck::Sdk { .. } => {}
+            }
+        }
+        if self.router_metadata.len() > 64
+            || self
+                .router_metadata
+                .iter()
+                .any(|(key, value)| !valid_name(key, 128) || value.len() > 1024)
+            || self.config_refs.len() > 128
+            || self.secret_refs.len() > 128
+            || self.local_data.len() > 32
+        {
+            return Err(ValidationError::OutOfRange);
+        }
+        Ok(())
+    }
+}
+
 fn default_grace_seconds() -> u32 {
     30
 }

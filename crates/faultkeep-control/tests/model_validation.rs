@@ -1,7 +1,4 @@
-//! Stage tests: service schema compatibility tests.
-//!
-//! Provisional; superseded by `model_validation.rs` once
-//! semantic validation exists.
+//! Resource schema compatibility and semantic validation tests.
 
 use faultkeep_control::model::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,6 +64,7 @@ fn valid_service() -> Service {
 #[test]
 fn complete_resource_round_trips_losslessly() {
     let service = valid_service();
+    service.spec.validate().expect("fixture is valid");
     let encoded = serde_json::to_vec(&service).expect("serialize");
     let decoded: Service = serde_json::from_slice(&encoded).expect("deserialize");
     assert_eq!(decoded, service);
@@ -110,6 +108,30 @@ fn previous_shape_defaults_new_optional_fields() {
     assert_eq!(decoded.spec.graceful_deadline_seconds, 30);
     assert_eq!(decoded.spec.restart, RestartPolicy::OnFailure);
     assert_eq!(decoded.status, DeploymentStatus::default());
+}
+
+#[test]
+fn semantic_cross_field_errors_are_rejected() {
+    let mut service = valid_service();
+    service.spec.resources.cpu_request_millis = 501;
+    assert_eq!(
+        service.spec.validate(),
+        Err(ValidationError::InvalidResources)
+    );
+
+    let mut service = valid_service();
+    service.spec.ports[0].host_policy = HostPortPolicy::Fixed;
+    assert_eq!(service.spec.validate(), Err(ValidationError::InvalidPort));
+
+    let mut service = valid_service();
+    service.spec.health.readiness = Some(HealthCheck::Tcp {
+        port: "missing".into(),
+        timeout_seconds: 1,
+    });
+    assert_eq!(
+        service.spec.validate(),
+        Err(ValidationError::InvalidHealthCheck)
+    );
 }
 
 #[test]
