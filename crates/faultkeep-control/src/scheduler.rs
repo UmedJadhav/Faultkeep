@@ -4,6 +4,7 @@ use crate::model::{
     Capacity, HostPortPolicy, Node, NodeId, NodeState, Placement, PlacementId, RevisionId, Service,
     ServiceId,
 };
+use crate::rollout::{RolloutAction, RolloutActionKind};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -272,6 +273,156 @@ impl Scheduler {
         Ok(plan)
     }
 
+    /// Materializes rollout state-machine actions into fenced scheduler mutations.
+    ///
+    /// This path deliberately bypasses ordinary revision convergence so a rolling
+    /// deployment can retain old and new placements concurrently. Every action
+    /// key must be bound to the service's current desired-state generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScheduleError::InvalidRolloutAction`] for stale keys, duplicate
+    /// slots, unknown placements, or a request exceeding the surge bound.
+    pub fn materialize_rollout(
+        &self,
+        snapshot: &SchedulerSnapshot<'_>,
+        service: &Service,
+        actions: &[RolloutAction],
+    ) -> Result<SchedulePlan, ScheduleError> {
+        if snapshot.controller_epoch == 0 {
+            return Err(ScheduleError::InvalidEpoch);
+        }
+        service
+            .spec
+            .validate()
+            .map_err(|_| ScheduleError::InvalidService)?;
+        let service_id = ServiceId(service.metadata.id.0.clone());
+        let mut nodes: BTreeMap<NodeId, WorkingNode<'_>> = snapshot
+            .nodes
+            .iter()
+            .map(|node| {
+                (
+                    node.node.node_id.clone(),
+                    WorkingNode {
+                        source: node,
+                        allocated: node.allocated,
+                        ports: node.reserved_ports.clone(),
+                    },
+                )
+            })
+            .collect();
+        let mut current: BTreeMap<u32, &ObservedPlacement> = snapshot
+            .placements
+            .iter()
+            .filter(|item| {
+                item.placement.service_id == service_id
+                    && !matches!(
+                        item.state,
+                        PlacementState::Terminal | PlacementState::Fenced
+                    )
+            })
+            .map(|item| (item.placement.replica_ordinal, item))
+            .collect();
+        if current.len()
+            != snapshot
+                .placements
+                .iter()
+                .filter(|item| {
+                    item.placement.service_id == service_id
+                        && !matches!(
+                            item.state,
+                            PlacementState::Terminal | PlacementState::Fenced
+                        )
+                })
+                .count()
+        {
+            return Err(ScheduleError::InvalidRolloutAction);
+        }
+        let maximum = service
+            .spec
+            .replicas
+            .checked_add(service.spec.rollout.max_surge)
+            .ok_or(ScheduleError::AccountingOverflow)?;
+        let mut active =
+            u32::try_from(current.len()).map_err(|_| ScheduleError::AccountingOverflow)?;
+        let mut planned_nodes = Vec::new();
+        let mut plan = SchedulePlan::default();
+
+        for action in actions {
+            match action {
+                RolloutAction::RecordRollback { key, .. } => {
+                    validate_rollout_key(
+                        service,
+                        key.spec_generation,
+                        key.kind,
+                        RolloutActionKind::RecordRollback,
+                    )?;
+                }
+                RolloutAction::Stop { key, placement_id } => {
+                    validate_rollout_key(
+                        service,
+                        key.spec_generation,
+                        key.kind,
+                        RolloutActionKind::Stop,
+                    )?;
+                    let Some((ordinal, observed)) = current
+                        .iter()
+                        .find(|(_, item)| item.placement.id == *placement_id)
+                        .map(|(ordinal, item)| (*ordinal, *item))
+                    else {
+                        return Err(ScheduleError::InvalidRolloutAction);
+                    };
+                    release_placement(observed, &mut nodes)?;
+                    current.remove(&ordinal);
+                    active = active
+                        .checked_sub(1)
+                        .ok_or(ScheduleError::AccountingOverflow)?;
+                    plan.actions.push(ScheduleAction::Fence {
+                        placement_id: placement_id.clone(),
+                        controller_epoch: snapshot.controller_epoch,
+                    });
+                }
+                RolloutAction::Start {
+                    key,
+                    revision_id,
+                    replica_ordinal,
+                    placement_generation,
+                } => {
+                    validate_rollout_key(
+                        service,
+                        key.spec_generation,
+                        key.kind,
+                        RolloutActionKind::Start,
+                    )?;
+                    if current.contains_key(replica_ordinal) || active >= maximum {
+                        return Err(ScheduleError::InvalidRolloutAction);
+                    }
+                    let mut target = service.clone();
+                    target.spec.revision = revision_id.clone();
+                    let placement = self
+                        .place(
+                            &target,
+                            *replica_ordinal,
+                            snapshot,
+                            &current,
+                            &planned_nodes,
+                            &mut nodes,
+                        )
+                        .map_err(ScheduleError::RolloutPlacementPending)?;
+                    if placement.placement_generation != *placement_generation {
+                        return Err(ScheduleError::InvalidRolloutAction);
+                    }
+                    active = active
+                        .checked_add(1)
+                        .ok_or(ScheduleError::AccountingOverflow)?;
+                    planned_nodes.push(placement.node_id.clone());
+                    plan.actions.push(ScheduleAction::Create(placement));
+                }
+            }
+        }
+        Ok(plan)
+    }
+
     fn keep_existing(
         &self,
         service: &Service,
@@ -459,6 +610,18 @@ impl Scheduler {
             placement_generation: generation,
         })
     }
+}
+
+fn validate_rollout_key(
+    service: &Service,
+    spec_generation: u64,
+    actual: RolloutActionKind,
+    expected: RolloutActionKind,
+) -> Result<(), ScheduleError> {
+    if spec_generation != service.metadata.generation || actual != expected {
+        return Err(ScheduleError::InvalidRolloutAction);
+    }
+    Ok(())
 }
 
 struct WorkingNode<'a> {

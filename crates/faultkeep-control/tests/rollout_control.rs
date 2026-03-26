@@ -1,16 +1,17 @@
-//! Stage tests: rollout recovery and safety-bound tests.
-//!
-//! Provisional; superseded by `rollout_control.rs` once the
-//! scheduler exists.
+//! Durable rollout recovery, safety-bound, and scheduler integration tests.
 
 use faultkeep_control::model::{
-    API_VERSION, DeploymentStatus, HealthChecks, ObjectMeta, PlacementId, PlacementPolicy,
-    ProjectId, ResourceId, ResourceRequirements, ResourceVersion, RestartPolicy, RevisionId,
-    RolloutStrategy, Service, ServiceSpec,
+    API_VERSION, Capacity, DeploymentStatus, HealthChecks, Node, NodeId, NodeState, ObjectMeta,
+    Placement, PlacementId, PlacementPolicy, ProjectId, ResourceId, ResourceRequirements,
+    ResourceVersion, RestartPolicy, RevisionId, RolloutStrategy, Service, ServiceId, ServiceSpec,
 };
 use faultkeep_control::rollout::{
     AuthenticatedReadiness, DurableRollout, ReplicaLifecycle, ReplicaObservation, RolloutAction,
     RolloutController, RolloutError, RolloutFailureCode, RolloutPolicy, RolloutState, UpdateMode,
+};
+use faultkeep_control::scheduler::{
+    NodeSnapshot, ObservedPlacement, PlacementState, ScheduleAction, ScheduleError, Scheduler,
+    SchedulerPolicy, SchedulerSnapshot,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -429,4 +430,151 @@ fn service_json_without_new_rollout_fields_uses_safe_defaults() {
     assert_eq!(decoded.spec.rollout.progress_deadline_seconds, 600);
     assert!(decoded.spec.rollout.automatic_rollback);
     assert_eq!(decoded.status.rollout, None);
+}
+
+fn node() -> NodeSnapshot {
+    let capacity = Capacity {
+        cpu_millis: 1_000,
+        memory_bytes: 1_000_000,
+        tasks: 10,
+    };
+    NodeSnapshot {
+        node: Node {
+            metadata: ObjectMeta {
+                id: ResourceId("node-resource".into()),
+                resource_version: ResourceVersion(1),
+                generation: 1,
+                name: "node".into(),
+            },
+            node_id: NodeId("node".into()),
+            labels: BTreeMap::new(),
+            taints: BTreeSet::new(),
+            capacity,
+            allocatable: capacity,
+            state: NodeState::Ready,
+            session_epoch: 7,
+            protocol_major: 1,
+            protocol_minor: 0,
+        },
+        allocated: Capacity::default(),
+        reserved_ports: BTreeSet::new(),
+    }
+}
+
+#[test]
+fn scheduler_materializes_generation_bound_surge_action() {
+    let service = service();
+    let nodes = [node()];
+    let services = [service.clone()];
+    let placements = Vec::new();
+    let protocols = BTreeMap::from([(revision("b"), (1, 0))]);
+    let snapshot = SchedulerSnapshot {
+        now_ms: 20,
+        controller_epoch: 9,
+        services: &services,
+        nodes: &nodes,
+        placements: &placements,
+        revision_protocols: &protocols,
+    };
+    let mut durable = DurableRollout {
+        spec_generation: 2,
+        state: RolloutState::Updating {
+            stable_revision: revision("a"),
+            target_revision: revision("b"),
+        },
+        last_progress_ms: 0,
+        target_available_high_watermark: 0,
+        retiring_replicas_low_watermark: 0,
+    };
+    let action = RolloutController::reconcile(
+        &mut durable,
+        RolloutPolicy {
+            replicas: 1,
+            max_surge: 1,
+            max_unavailable: 0,
+            minimum_readiness_ms: 0,
+            progress_deadline_ms: 10_000,
+            automatic_rollback: true,
+        },
+        &[],
+        20,
+    )
+    .expect("rollout action");
+    let scheduler = Scheduler::new(SchedulerPolicy::new(100, 20_000, 21_000).expect("policy"));
+    let plan = scheduler
+        .materialize_rollout(&snapshot, &service, &action)
+        .expect("materialize");
+    let [ScheduleAction::Create(placement)] = plan.actions.as_slice() else {
+        panic!("expected create")
+    };
+    assert_eq!(placement.revision_id, revision("b"));
+    assert_eq!(placement.replica_ordinal, 0);
+
+    let mut stale = action;
+    let RolloutAction::Start { key, .. } = &mut stale[0] else {
+        panic!("start")
+    };
+    key.spec_generation = 1;
+    assert_eq!(
+        scheduler.materialize_rollout(&snapshot, &service, &stale),
+        Err(ScheduleError::InvalidRolloutAction)
+    );
+}
+
+#[test]
+fn scheduler_materializes_stop_with_controller_fence() {
+    let service = service();
+    let nodes = [node()];
+    let services = [service.clone()];
+    let placement = Placement {
+        id: PlacementId("old".into()),
+        service_id: ServiceId("service".into()),
+        replica_ordinal: 0,
+        node_id: NodeId("node".into()),
+        revision_id: revision("a"),
+        ports: BTreeMap::new(),
+        controller_epoch: 9,
+        node_session_epoch: 7,
+        placement_generation: 1,
+    };
+    let placements = [ObservedPlacement {
+        placement,
+        state: PlacementState::Ready,
+        node_lost_since_ms: None,
+        requested: Capacity {
+            cpu_millis: 100,
+            memory_bytes: 1_024,
+            tasks: 1,
+        },
+    }];
+    let mut nodes_with_allocation = nodes;
+    nodes_with_allocation[0].allocated = placements[0].requested;
+    let protocols = BTreeMap::from([(revision("b"), (1, 0))]);
+    let snapshot = SchedulerSnapshot {
+        now_ms: 20,
+        controller_epoch: 9,
+        services: &services,
+        nodes: &nodes_with_allocation,
+        placements: &placements,
+        revision_protocols: &protocols,
+    };
+    let observations = [observation("old", 0, "a", 0)];
+    let mut durable = updating();
+    let mut zero_surge = policy();
+    zero_surge.replicas = 1;
+    zero_surge.max_surge = 0;
+    zero_surge.max_unavailable = 1;
+    let actions = RolloutController::reconcile(&mut durable, zero_surge, &observations, 20)
+        .expect("stop action");
+    let scheduler = Scheduler::new(SchedulerPolicy::new(100, 20_000, 21_000).expect("policy"));
+    let plan = scheduler
+        .materialize_rollout(&snapshot, &service, &actions)
+        .expect("materialize stop");
+    assert_eq!(
+        plan.actions,
+        vec![ScheduleAction::Fence {
+            placement_id: PlacementId("old".into()),
+            controller_epoch: 9,
+        }]
+    );
 }
