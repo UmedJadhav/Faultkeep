@@ -5,3 +5,4 @@ pub mod function_model;
 pub mod model;
 pub mod rollout;
 pub mod scheduler;
+pub mod store;
