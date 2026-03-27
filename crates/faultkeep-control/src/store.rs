@@ -1,6 +1,7 @@
 //! Repository contracts, PostgreSQL schema operations, and a deterministic test store.
 
-use crate::model::{Placement, ResourceId, ResourceVersion};
+use crate::model::{DeploymentStatus, Placement, ProjectId, ResourceId, ResourceVersion, Service};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
@@ -183,6 +184,40 @@ pub enum WatchBatch {
 
 /// Serializable repository operations required by controllers.
 pub trait ControlRepository {
+    /// Fetches one service by its stable identity.
+    fn service(&self, id: &ResourceId) -> Result<Option<Service>, StoreError>;
+    /// Lists one project page in stable resource-identity order.
+    fn list_services(
+        &self,
+        project: &ProjectId,
+        after: Option<&ResourceId>,
+        limit: usize,
+    ) -> Result<Vec<Service>, StoreError>;
+    /// Creates a service exactly once for an idempotency key.
+    fn create_service(
+        &mut self,
+        service: Service,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Service, StoreError>;
+    /// Replaces user-authored desired state using compare-and-swap.
+    fn update_service(
+        &mut self,
+        service: Service,
+        expected: ResourceVersion,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Service, StoreError>;
+    /// Replaces controller-authored status under resource-version and leader fences.
+    fn update_service_status(
+        &mut self,
+        id: &ResourceId,
+        status: DeploymentStatus,
+        expected: ResourceVersion,
+        controller_epoch: u64,
+        now_ms: u64,
+        actor: &str,
+    ) -> Result<Service, StoreError>;
     /// Acquires or renews the singleton lease using the store clock.
     fn acquire_leader(
         &mut self,
@@ -205,9 +240,12 @@ pub trait ControlRepository {
 #[derive(Clone, Debug)]
 pub struct MemoryRepository {
     bounds: StoreBounds,
+    services: BTreeMap<ResourceId, Service>,
+    names: BTreeMap<(ProjectId, String), ResourceId>,
     placements: BTreeMap<crate::model::PlacementId, Placement>,
     ordinals: BTreeSet<(crate::model::ServiceId, u32)>,
     ports: BTreeSet<(crate::model::NodeId, u16)>,
+    idempotency: BTreeMap<String, IdempotencyResult>,
     leader: Option<LeaderLease>,
     leader_incarnation: Option<String>,
     cluster_incarnation: String,
@@ -217,6 +255,13 @@ pub struct MemoryRepository {
     next_sequence: u64,
     oldest_retained_sequence: u64,
     available: bool,
+    next_resource_id: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct IdempotencyResult {
+    fingerprint: String,
+    service: Service,
 }
 
 impl MemoryRepository {
@@ -224,9 +269,12 @@ impl MemoryRepository {
     pub fn new(bounds: StoreBounds) -> Self {
         Self {
             bounds,
+            services: BTreeMap::new(),
+            names: BTreeMap::new(),
             placements: BTreeMap::new(),
             ordinals: BTreeSet::new(),
             ports: BTreeSet::new(),
+            idempotency: BTreeMap::new(),
             leader: None,
             leader_incarnation: None,
             cluster_incarnation: MEMORY_CLUSTER_INCARNATION.to_owned(),
@@ -236,6 +284,7 @@ impl MemoryRepository {
             next_sequence: 1,
             oldest_retained_sequence: 1,
             available: true,
+            next_resource_id: 1,
         }
     }
 
@@ -334,6 +383,174 @@ impl MemoryRepository {
 }
 
 impl ControlRepository for MemoryRepository {
+    fn service(&self, id: &ResourceId) -> Result<Option<Service>, StoreError> {
+        self.check_available()?;
+        Ok(self.services.get(id).cloned())
+    }
+
+    fn list_services(
+        &self,
+        project: &ProjectId,
+        after: Option<&ResourceId>,
+        limit: usize,
+    ) -> Result<Vec<Service>, StoreError> {
+        self.check_available()?;
+        if !(1..=1_000).contains(&limit) {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok(self
+            .services
+            .iter()
+            .filter(|(id, service)| {
+                service.spec.project == *project && after.is_none_or(|cursor| *id > cursor)
+            })
+            .take(limit)
+            .map(|(_, service)| service.clone())
+            .collect())
+    }
+
+    fn create_service(
+        &mut self,
+        mut service: Service,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Service, StoreError> {
+        self.check_available()?;
+        check_key(idempotency_key)?;
+        service
+            .spec
+            .validate()
+            .map_err(|_| StoreError::InvalidInput)?;
+        if service.status != DeploymentStatus::default() {
+            return Err(StoreError::InvalidInput);
+        }
+        let fingerprint = service_fingerprint(&service)?;
+        if let Some(previous) = self.idempotency.get(idempotency_key) {
+            return if previous.fingerprint == fingerprint {
+                Ok(previous.service.clone())
+            } else {
+                Err(StoreError::IdempotencyMismatch)
+            };
+        }
+        let name_key = (service.spec.project.clone(), service.metadata.name.clone());
+        if self.names.contains_key(&name_key) {
+            return Err(StoreError::AlreadyExists);
+        }
+        service.metadata.generation = 1;
+        service.metadata.id = ResourceId(format!("service-{:016x}", self.next_resource_id));
+        self.next_resource_id = self
+            .next_resource_id
+            .checked_add(1)
+            .ok_or(StoreError::Exhausted)?;
+        service.metadata.resource_version = self.allocate_version()?;
+        let result = service.clone();
+        self.commit_resource_event(
+            service.metadata.id.clone(),
+            service.metadata.resource_version,
+            "service.created",
+            actor,
+        )?;
+        self.names.insert(name_key, service.metadata.id.clone());
+        self.services.insert(service.metadata.id.clone(), service);
+        self.idempotency.insert(
+            idempotency_key.to_owned(),
+            IdempotencyResult {
+                fingerprint,
+                service: result.clone(),
+            },
+        );
+        Ok(result)
+    }
+
+    fn update_service(
+        &mut self,
+        mut service: Service,
+        expected: ResourceVersion,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Service, StoreError> {
+        self.check_available()?;
+        check_key(idempotency_key)?;
+        service
+            .spec
+            .validate()
+            .map_err(|_| StoreError::InvalidInput)?;
+        let fingerprint = service_fingerprint(&service)?;
+        if let Some(previous) = self.idempotency.get(idempotency_key) {
+            return if previous.fingerprint == fingerprint {
+                Ok(previous.service.clone())
+            } else {
+                Err(StoreError::IdempotencyMismatch)
+            };
+        }
+        let current = self
+            .services
+            .get(&service.metadata.id)
+            .ok_or(StoreError::NotFound)?;
+        if current.metadata.resource_version != expected {
+            return Err(StoreError::Conflict);
+        }
+        if current.spec.project != service.spec.project
+            || current.metadata.name != service.metadata.name
+            || current.status != service.status
+        {
+            return Err(StoreError::ImmutableField);
+        }
+        service.metadata.generation = current
+            .metadata
+            .generation
+            .checked_add(1)
+            .ok_or(StoreError::Exhausted)?;
+        service.metadata.resource_version = self.allocate_version()?;
+        let result = service.clone();
+        self.commit_resource_event(
+            service.metadata.id.clone(),
+            service.metadata.resource_version,
+            "service.updated",
+            actor,
+        )?;
+        self.services.insert(service.metadata.id.clone(), service);
+        self.idempotency.insert(
+            idempotency_key.to_owned(),
+            IdempotencyResult {
+                fingerprint,
+                service: result.clone(),
+            },
+        );
+        Ok(result)
+    }
+
+    fn update_service_status(
+        &mut self,
+        id: &ResourceId,
+        status: DeploymentStatus,
+        expected: ResourceVersion,
+        controller_epoch: u64,
+        now_ms: u64,
+        actor: &str,
+    ) -> Result<Service, StoreError> {
+        self.check_available()?;
+        self.check_epoch(controller_epoch, now_ms)?;
+        let current = self.services.get(id).ok_or(StoreError::NotFound)?;
+        if current.metadata.resource_version != expected {
+            return Err(StoreError::Conflict);
+        }
+        if status.observed_generation > current.metadata.generation {
+            return Err(StoreError::InvalidInput);
+        }
+        let mut updated = current.clone();
+        updated.status = status;
+        updated.metadata.resource_version = self.allocate_version()?;
+        self.commit_resource_event(
+            updated.metadata.id.clone(),
+            updated.metadata.resource_version,
+            "service.status.updated",
+            actor,
+        )?;
+        self.services.insert(id.clone(), updated.clone());
+        Ok(updated)
+    }
+
     fn acquire_leader(
         &mut self,
         holder: &str,
@@ -447,11 +664,37 @@ impl ControlRepository for MemoryRepository {
     }
 }
 
+fn check_key(key: &str) -> Result<(), StoreError> {
+    if valid_simple(key) && key.len() <= 128 {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidInput)
+    }
+}
+
 fn valid_simple(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn service_fingerprint(service: &Service) -> Result<String, StoreError> {
+    #[derive(Serialize)]
+    struct Fingerprint<'a> {
+        encoding_version: u8,
+        name: &'a str,
+        spec: &'a crate::model::ServiceSpec,
+        status: &'a DeploymentStatus,
+    }
+
+    serde_json::to_string(&Fingerprint {
+        encoding_version: 1,
+        name: &service.metadata.name,
+        spec: &service.spec,
+        status: &service.status,
+    })
+    .map_err(|_| StoreError::InvalidInput)
 }
 
 /// Repository failure with distinct retry/fencing semantics.
