@@ -1,6 +1,12 @@
-//! Stage tests: store bounds and schema migration ordering.
+//! Stage tests: store bounds, migrations, leases and fenced placements.
 
+use faultkeep_control::model::*;
 use faultkeep_control::store::*;
+use std::collections::BTreeMap;
+
+fn repository() -> MemoryRepository {
+    MemoryRepository::new(StoreBounds::new(8, 2_000, 3).expect("bounds"))
+}
 
 #[test]
 fn migrations_are_forward_ordered_and_restore_invertible() {
@@ -65,4 +71,69 @@ fn migrations_are_forward_ordered_and_restore_invertible() {
         assert_eq!(path.len(), POSTGRES_MIGRATIONS.len() - current);
     }
     assert_eq!(migration_path(999), Err(StoreError::UnsupportedSchema));
+}
+
+#[test]
+fn expired_leader_is_fenced_and_ports_and_ordinals_are_atomic() {
+    let mut repo = repository();
+    let first = repo.acquire_leader("controller-a", 0, 100).expect("lease");
+    let second = repo
+        .acquire_leader("controller-b", 100, 100)
+        .expect("takeover");
+    assert!(second.fencing_epoch > first.fencing_epoch);
+    let placement = |id: &str, ordinal, port, epoch| Placement {
+        id: PlacementId(id.into()),
+        service_id: ServiceId("svc-1".into()),
+        replica_ordinal: ordinal,
+        node_id: NodeId("node-1".into()),
+        revision_id: RevisionId("revision-1".into()),
+        ports: BTreeMap::from([("http".into(), port)]),
+        controller_epoch: epoch,
+        node_session_epoch: 1,
+        placement_generation: 1,
+    };
+    assert_eq!(
+        repo.create_placement(
+            placement("p-old", 0, 30000, first.fencing_epoch),
+            "old",
+            100
+        ),
+        Err(StoreError::Fenced)
+    );
+    repo.create_placement(placement("p-1", 0, 30000, second.fencing_epoch), "new", 101)
+        .expect("placement");
+    assert_eq!(
+        repo.create_placement(placement("p-2", 1, 30000, second.fencing_epoch), "new", 102),
+        Err(StoreError::PortConflict)
+    );
+    assert_eq!(repo.placements().count(), 1);
+}
+
+#[test]
+fn expired_lease_and_database_disconnect_fail_closed() {
+    let mut repo = repository();
+    let lease = repo.acquire_leader("controller-a", 10, 20).expect("lease");
+    let placement = Placement {
+        id: PlacementId("p-1".into()),
+        service_id: ServiceId("svc-1".into()),
+        replica_ordinal: 0,
+        node_id: NodeId("node-1".into()),
+        revision_id: RevisionId("revision-1".into()),
+        ports: BTreeMap::new(),
+        controller_epoch: lease.fencing_epoch,
+        node_session_epoch: 1,
+        placement_generation: 1,
+    };
+    assert_eq!(
+        repo.create_placement(placement, "controller-a", 30),
+        Err(StoreError::Fenced)
+    );
+    repo.set_available(false);
+    assert_eq!(repo.watch(0, 1), Err(StoreError::Unavailable));
+    assert_eq!(
+        repo.acquire_leader("controller-b", 31, 20),
+        Err(StoreError::Unavailable)
+    );
+    repo.set_available(true);
+    assert!(repo.acquire_leader("controller-b", 31, 20).is_ok());
 }

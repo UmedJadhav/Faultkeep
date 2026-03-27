@@ -1,7 +1,11 @@
 //! Repository contracts, PostgreSQL schema operations, and a deterministic test store.
 
+use crate::model::{Placement, ResourceId, ResourceVersion};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
+
+const MEMORY_CLUSTER_INCARNATION: &str = "memory-cluster-incarnation-1";
 
 /// Limits every database interaction so outages cannot stall reconciliation forever.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,6 +126,332 @@ pub fn migration_path(current_version: u32) -> Result<&'static [SqlMigration], S
         return Err(StoreError::UnsupportedSchema);
     }
     Ok(&POSTGRES_MIGRATIONS[current..])
+}
+
+/// Current leader lease returned from durable storage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaderLease {
+    /// Controller identity.
+    pub holder: String,
+    /// Monotonic fence attached to all owned work.
+    pub fencing_epoch: u64,
+    /// Store-clock expiration instant in milliseconds.
+    pub expires_at_ms: u64,
+}
+
+/// Audit entry committed atomically with a resource mutation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuditRecord {
+    /// Global audit sequence.
+    pub sequence: u64,
+    /// Affected resource.
+    pub resource_id: ResourceId,
+    /// New resource version.
+    pub resource_version: ResourceVersion,
+    /// Sanitized action.
+    pub action: String,
+    /// Authenticated actor identity.
+    pub actor: String,
+}
+
+/// Durable watcher event committed with its source mutation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutboxEvent {
+    /// Gap-detectable global sequence.
+    pub sequence: u64,
+    /// Affected resource.
+    pub resource_id: ResourceId,
+    /// New version.
+    pub resource_version: ResourceVersion,
+    /// Event kind.
+    pub kind: String,
+}
+
+/// Result of a bounded outbox read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WatchBatch {
+    /// Contiguous events after the requested sequence.
+    Events(Vec<OutboxEvent>),
+    /// The requested cursor predates retained history; take a snapshot.
+    SnapshotRequired {
+        /// Oldest event that remains readable.
+        oldest_available: u64,
+        /// Latest committed sequence.
+        current: u64,
+    },
+}
+
+/// Serializable repository operations required by controllers.
+pub trait ControlRepository {
+    /// Acquires or renews the singleton lease using the store clock.
+    fn acquire_leader(
+        &mut self,
+        holder: &str,
+        now_ms: u64,
+        lease_ms: u64,
+    ) -> Result<LeaderLease, StoreError>;
+    /// Atomically reserves an ordinal, ports, and a fenced placement.
+    fn create_placement(
+        &mut self,
+        placement: Placement,
+        actor: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError>;
+    /// Reads a bounded contiguous outbox page.
+    fn watch(&self, after_sequence: u64, limit: usize) -> Result<WatchBatch, StoreError>;
+}
+
+/// Deterministic serializable repository for controller and migration tests.
+#[derive(Clone, Debug)]
+pub struct MemoryRepository {
+    bounds: StoreBounds,
+    placements: BTreeMap<crate::model::PlacementId, Placement>,
+    ordinals: BTreeSet<(crate::model::ServiceId, u32)>,
+    ports: BTreeSet<(crate::model::NodeId, u16)>,
+    leader: Option<LeaderLease>,
+    leader_incarnation: Option<String>,
+    cluster_incarnation: String,
+    audit: Vec<AuditRecord>,
+    outbox: Vec<OutboxEvent>,
+    next_resource_version: u64,
+    next_sequence: u64,
+    oldest_retained_sequence: u64,
+    available: bool,
+}
+
+impl MemoryRepository {
+    /// Creates an empty repository.
+    pub fn new(bounds: StoreBounds) -> Self {
+        Self {
+            bounds,
+            placements: BTreeMap::new(),
+            ordinals: BTreeSet::new(),
+            ports: BTreeSet::new(),
+            leader: None,
+            leader_incarnation: None,
+            cluster_incarnation: MEMORY_CLUSTER_INCARNATION.to_owned(),
+            audit: Vec::new(),
+            outbox: Vec::new(),
+            next_resource_version: 1,
+            next_sequence: 1,
+            oldest_retained_sequence: 1,
+            available: true,
+        }
+    }
+
+    /// Returns configured operational bounds.
+    #[must_use]
+    pub const fn bounds(&self) -> StoreBounds {
+        self.bounds
+    }
+
+    /// Returns committed audit entries.
+    #[must_use]
+    pub fn audit(&self) -> &[AuditRecord] {
+        &self.audit
+    }
+
+    /// Returns committed placements.
+    pub fn placements(&self) -> impl Iterator<Item = &Placement> {
+        self.placements.values()
+    }
+
+    /// Enables deterministic database-disconnect and recovery tests.
+    pub fn set_available(&mut self, available: bool) {
+        self.available = available;
+    }
+
+    /// Discards an old prefix to model bounded outbox retention.
+    pub fn compact_outbox_through(&mut self, sequence: u64) {
+        self.outbox.retain(|event| event.sequence > sequence);
+        self.oldest_retained_sequence = sequence.saturating_add(1).min(self.next_sequence);
+    }
+
+    /// Returns the durable cluster incarnation used to qualify local authority.
+    #[must_use]
+    pub fn cluster_incarnation(&self) -> &str {
+        &self.cluster_incarnation
+    }
+
+    fn check_available(&self) -> Result<(), StoreError> {
+        if self.available {
+            Ok(())
+        } else {
+            Err(StoreError::Unavailable)
+        }
+    }
+
+    fn check_epoch(&self, epoch: u64, now_ms: u64) -> Result<(), StoreError> {
+        match &self.leader {
+            Some(lease)
+                if lease.fencing_epoch == epoch
+                    && lease.expires_at_ms > now_ms
+                    && self.leader_incarnation.as_deref()
+                        == Some(self.cluster_incarnation.as_str()) =>
+            {
+                Ok(())
+            }
+            _ => Err(StoreError::Fenced),
+        }
+    }
+
+    fn commit_resource_event(
+        &mut self,
+        id: ResourceId,
+        version: ResourceVersion,
+        action: &str,
+        actor: &str,
+    ) -> Result<(), StoreError> {
+        let sequence = self.next_sequence;
+        self.next_sequence = self
+            .next_sequence
+            .checked_add(1)
+            .ok_or(StoreError::Exhausted)?;
+        self.audit.push(AuditRecord {
+            sequence,
+            resource_id: id.clone(),
+            resource_version: version,
+            action: action.to_owned(),
+            actor: actor.to_owned(),
+        });
+        self.outbox.push(OutboxEvent {
+            sequence,
+            resource_id: id,
+            resource_version: version,
+            kind: action.to_owned(),
+        });
+        Ok(())
+    }
+
+    fn allocate_version(&mut self) -> Result<ResourceVersion, StoreError> {
+        let version = ResourceVersion(self.next_resource_version);
+        self.next_resource_version = self
+            .next_resource_version
+            .checked_add(1)
+            .ok_or(StoreError::Exhausted)?;
+        Ok(version)
+    }
+}
+
+impl ControlRepository for MemoryRepository {
+    fn acquire_leader(
+        &mut self,
+        holder: &str,
+        now_ms: u64,
+        lease_ms: u64,
+    ) -> Result<LeaderLease, StoreError> {
+        self.check_available()?;
+        if !valid_simple(holder) || lease_ms == 0 {
+            return Err(StoreError::InvalidInput);
+        }
+        if let Some(current) = &self.leader
+            && current.holder != holder
+            && current.expires_at_ms > now_ms
+            && self.leader_incarnation.as_deref() == Some(self.cluster_incarnation.as_str())
+        {
+            return Err(StoreError::LeaseHeld);
+        }
+        let previous_epoch = self.leader.as_ref().map(|lease| lease.fencing_epoch);
+        let epoch = match &self.leader {
+            Some(current)
+                if current.holder == holder
+                    && current.expires_at_ms > now_ms
+                    && self.leader_incarnation.as_deref()
+                        == Some(self.cluster_incarnation.as_str()) =>
+            {
+                current.fencing_epoch
+            }
+            Some(current) => current
+                .fencing_epoch
+                .checked_add(1)
+                .ok_or(StoreError::Exhausted)?,
+            None => 1,
+        };
+        let lease = LeaderLease {
+            holder: holder.to_owned(),
+            fencing_epoch: epoch,
+            expires_at_ms: now_ms.checked_add(lease_ms).ok_or(StoreError::Exhausted)?,
+        };
+        if previous_epoch != Some(epoch) {
+            let version = self.allocate_version()?;
+            self.commit_resource_event(
+                ResourceId("controller-leadership".into()),
+                version,
+                "controller.leader_acquired",
+                holder,
+            )?;
+        }
+        self.leader_incarnation = Some(self.cluster_incarnation.clone());
+        self.leader = Some(lease.clone());
+        Ok(lease)
+    }
+
+    fn create_placement(
+        &mut self,
+        placement: Placement,
+        actor: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.check_available()?;
+        self.check_epoch(placement.controller_epoch, now_ms)?;
+        if self.placements.contains_key(&placement.id)
+            || self
+                .ordinals
+                .contains(&(placement.service_id.clone(), placement.replica_ordinal))
+        {
+            return Err(StoreError::AlreadyExists);
+        }
+        let port_keys: Vec<_> = placement
+            .ports
+            .values()
+            .map(|port| (placement.node_id.clone(), *port))
+            .collect();
+        if port_keys.iter().any(|key| self.ports.contains(key))
+            || port_keys.iter().collect::<BTreeSet<_>>().len() != port_keys.len()
+        {
+            return Err(StoreError::PortConflict);
+        }
+        let version = self.allocate_version()?;
+        self.commit_resource_event(
+            ResourceId(placement.id.0.clone()),
+            version,
+            "placement.created",
+            actor,
+        )?;
+        self.ordinals
+            .insert((placement.service_id.clone(), placement.replica_ordinal));
+        self.ports.extend(port_keys);
+        self.placements.insert(placement.id.clone(), placement);
+        Ok(())
+    }
+
+    fn watch(&self, after_sequence: u64, limit: usize) -> Result<WatchBatch, StoreError> {
+        self.check_available()?;
+        if limit == 0 || limit > 10_000 {
+            return Err(StoreError::InvalidInput);
+        }
+        if after_sequence.saturating_add(1) < self.oldest_retained_sequence {
+            return Ok(WatchBatch::SnapshotRequired {
+                oldest_available: self.oldest_retained_sequence,
+                current: self.next_sequence.saturating_sub(1),
+            });
+        }
+        Ok(WatchBatch::Events(
+            self.outbox
+                .iter()
+                .filter(|event| event.sequence > after_sequence)
+                .take(limit)
+                .cloned()
+                .collect(),
+        ))
+    }
+}
+
+fn valid_simple(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 /// Repository failure with distinct retry/fencing semantics.
