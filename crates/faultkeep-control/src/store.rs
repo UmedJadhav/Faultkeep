@@ -1,6 +1,10 @@
 //! Repository contracts, PostgreSQL schema operations, and a deterministic test store.
 
-use crate::model::{DeploymentStatus, Placement, ProjectId, ResourceId, ResourceVersion, Service};
+use crate::model::{
+    DeploymentStatus, Placement, Project, ProjectId, ProjectServiceQuota, ResourceId,
+    ResourceVersion, Service,
+};
+use crate::rollout::RolloutState;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -184,6 +188,30 @@ pub enum WatchBatch {
 
 /// Serializable repository operations required by controllers.
 pub trait ControlRepository {
+    /// Creates a top-level project exactly once for an idempotency key.
+    fn create_project(
+        &mut self,
+        project: Project,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Project, StoreError>;
+    /// Replaces user-authored project policy using compare-and-swap.
+    fn update_project(
+        &mut self,
+        project: Project,
+        expected: ResourceVersion,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Project, StoreError>;
+    /// Fetches one project by its canonical resource identity.
+    fn project(&self, id: &ResourceId) -> Result<Option<Project>, StoreError>;
+    /// Lists projects visible to a caller in stable resource-identity order.
+    fn list_projects(
+        &self,
+        visible: Option<&BTreeSet<ProjectId>>,
+        after: Option<&ResourceId>,
+        limit: usize,
+    ) -> Result<Vec<Project>, StoreError>;
     /// Fetches one service by its stable identity.
     fn service(&self, id: &ResourceId) -> Result<Option<Service>, StoreError>;
     /// Lists one project page in stable resource-identity order.
@@ -236,10 +264,30 @@ pub trait ControlRepository {
     fn watch(&self, after_sequence: u64, limit: usize) -> Result<WatchBatch, StoreError>;
 }
 
+/// Portable snapshot used for backup/restore and clean-environment rehearsals.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoreSnapshot {
+    projects: BTreeMap<ProjectId, Project>,
+    services: BTreeMap<ResourceId, Service>,
+    placements: BTreeMap<crate::model::PlacementId, Placement>,
+    leader: Option<LeaderLease>,
+    leader_incarnation: Option<String>,
+    cluster_incarnation: String,
+    audit: Vec<AuditRecord>,
+    outbox: Vec<OutboxEvent>,
+    next_resource_version: u64,
+    next_sequence: u64,
+    idempotency: BTreeMap<String, IdempotencyResult>,
+    oldest_retained_sequence: u64,
+    next_resource_id: u64,
+    project_idempotency: BTreeMap<String, ProjectIdempotencyResult>,
+}
+
 /// Deterministic serializable repository for controller and migration tests.
 #[derive(Clone, Debug)]
 pub struct MemoryRepository {
     bounds: StoreBounds,
+    projects: BTreeMap<ProjectId, Project>,
     services: BTreeMap<ResourceId, Service>,
     names: BTreeMap<(ProjectId, String), ResourceId>,
     placements: BTreeMap<crate::model::PlacementId, Placement>,
@@ -256,6 +304,7 @@ pub struct MemoryRepository {
     oldest_retained_sequence: u64,
     available: bool,
     next_resource_id: u64,
+    project_idempotency: BTreeMap<String, ProjectIdempotencyResult>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -264,11 +313,18 @@ struct IdempotencyResult {
     service: Service,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProjectIdempotencyResult {
+    fingerprint: String,
+    project: Project,
+}
+
 impl MemoryRepository {
     /// Creates an empty repository.
     pub fn new(bounds: StoreBounds) -> Self {
         Self {
             bounds,
+            projects: BTreeMap::new(),
             services: BTreeMap::new(),
             names: BTreeMap::new(),
             placements: BTreeMap::new(),
@@ -285,6 +341,7 @@ impl MemoryRepository {
             oldest_retained_sequence: 1,
             available: true,
             next_resource_id: 1,
+            project_idempotency: BTreeMap::new(),
         }
     }
 
@@ -314,6 +371,70 @@ impl MemoryRepository {
     pub fn compact_outbox_through(&mut self, sequence: u64) {
         self.outbox.retain(|event| event.sequence > sequence);
         self.oldest_retained_sequence = sequence.saturating_add(1).min(self.next_sequence);
+    }
+
+    /// Creates a complete backup snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> StoreSnapshot {
+        StoreSnapshot {
+            projects: self.projects.clone(),
+            services: self.services.clone(),
+            placements: self.placements.clone(),
+            leader: self.leader.clone(),
+            leader_incarnation: self.leader_incarnation.clone(),
+            cluster_incarnation: self.cluster_incarnation.clone(),
+            audit: self.audit.clone(),
+            outbox: self.outbox.clone(),
+            next_resource_version: self.next_resource_version,
+            next_sequence: self.next_sequence,
+            idempotency: self.idempotency.clone(),
+            oldest_retained_sequence: self.oldest_retained_sequence,
+            next_resource_id: self.next_resource_id,
+            project_idempotency: self.project_idempotency.clone(),
+        }
+    }
+
+    /// Restores a snapshot into an empty repository and rebuilds unique indexes.
+    pub fn restore(bounds: StoreBounds, snapshot: StoreSnapshot) -> Result<Self, StoreError> {
+        let mut restored = Self::new(bounds);
+        restored.projects = snapshot.projects;
+        restored.services = snapshot.services;
+        restored.placements = snapshot.placements;
+        restored.leader = snapshot.leader;
+        restored.leader_incarnation = snapshot.leader_incarnation;
+        restored.cluster_incarnation = snapshot.cluster_incarnation;
+        restored.audit = snapshot.audit;
+        restored.outbox = snapshot.outbox;
+        restored.next_resource_version = snapshot.next_resource_version;
+        restored.next_sequence = snapshot.next_sequence;
+        restored.idempotency = snapshot.idempotency;
+        restored.oldest_retained_sequence = snapshot.oldest_retained_sequence;
+        restored.next_resource_id = snapshot.next_resource_id;
+        restored.project_idempotency = snapshot.project_idempotency;
+        for service in restored.services.values() {
+            let key = (service.spec.project.clone(), service.metadata.name.clone());
+            if restored
+                .names
+                .insert(key, service.metadata.id.clone())
+                .is_some()
+            {
+                return Err(StoreError::CorruptSnapshot);
+            }
+        }
+        for placement in restored.placements.values() {
+            if !restored
+                .ordinals
+                .insert((placement.service_id.clone(), placement.replica_ordinal))
+            {
+                return Err(StoreError::CorruptSnapshot);
+            }
+            for port in placement.ports.values() {
+                if !restored.ports.insert((placement.node_id.clone(), *port)) {
+                    return Err(StoreError::CorruptSnapshot);
+                }
+            }
+        }
+        Ok(restored)
     }
 
     /// Returns the durable cluster incarnation used to qualify local authority.
@@ -383,6 +504,132 @@ impl MemoryRepository {
 }
 
 impl ControlRepository for MemoryRepository {
+    fn create_project(
+        &mut self,
+        mut project: Project,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Project, StoreError> {
+        self.check_available()?;
+        check_key(idempotency_key)?;
+        validate_project_create(&project)?;
+        check_actor(actor)?;
+        let fingerprint = project_fingerprint(&project)?;
+        if let Some(previous) = self.project_idempotency.get(idempotency_key) {
+            return if previous.fingerprint == fingerprint {
+                Ok(previous.project.clone())
+            } else {
+                Err(StoreError::IdempotencyMismatch)
+            };
+        }
+        let id = ProjectId(format!("project-{:016x}", self.next_resource_id));
+        self.next_resource_id = self
+            .next_resource_id
+            .checked_add(1)
+            .ok_or(StoreError::Exhausted)?;
+        project.metadata.id = ResourceId(id.0.clone());
+        project.metadata.resource_version = self.allocate_version()?;
+        project.metadata.generation = 1;
+        self.commit_resource_event(
+            project.metadata.id.clone(),
+            project.metadata.resource_version,
+            "project.created",
+            actor,
+        )?;
+        self.projects.insert(id, project.clone());
+        self.project_idempotency.insert(
+            idempotency_key.to_owned(),
+            ProjectIdempotencyResult {
+                fingerprint,
+                project: project.clone(),
+            },
+        );
+        Ok(project)
+    }
+
+    fn update_project(
+        &mut self,
+        mut project: Project,
+        expected: ResourceVersion,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Project, StoreError> {
+        self.check_available()?;
+        check_key(idempotency_key)?;
+        validate_project_update(&project)?;
+        check_actor(actor)?;
+        let fingerprint = project_fingerprint(&project)?;
+        if let Some(previous) = self.project_idempotency.get(idempotency_key) {
+            return if previous.fingerprint == fingerprint {
+                Ok(previous.project.clone())
+            } else {
+                Err(StoreError::IdempotencyMismatch)
+            };
+        }
+        let id = ProjectId(project.metadata.id.0.clone());
+        let current = self.projects.get(&id).ok_or(StoreError::NotFound)?;
+        if current.metadata.resource_version != expected {
+            return Err(StoreError::Conflict);
+        }
+        if current.metadata.name != project.metadata.name || current.status != project.status {
+            return Err(StoreError::ImmutableField);
+        }
+        enforce_service_quota(
+            &project,
+            self.services
+                .values()
+                .filter(|service| service.spec.project.0 == project.metadata.id.0),
+        )?;
+        project.metadata.generation = current
+            .metadata
+            .generation
+            .checked_add(1)
+            .ok_or(StoreError::Exhausted)?;
+        project.metadata.resource_version = self.allocate_version()?;
+        self.commit_resource_event(
+            project.metadata.id.clone(),
+            project.metadata.resource_version,
+            "project.updated",
+            actor,
+        )?;
+        self.projects.insert(id, project.clone());
+        self.project_idempotency.insert(
+            idempotency_key.to_owned(),
+            ProjectIdempotencyResult {
+                fingerprint,
+                project: project.clone(),
+            },
+        );
+        Ok(project)
+    }
+
+    fn project(&self, id: &ResourceId) -> Result<Option<Project>, StoreError> {
+        self.check_available()?;
+        Ok(self.projects.get(&ProjectId(id.0.clone())).cloned())
+    }
+
+    fn list_projects(
+        &self,
+        visible: Option<&BTreeSet<ProjectId>>,
+        after: Option<&ResourceId>,
+        limit: usize,
+    ) -> Result<Vec<Project>, StoreError> {
+        self.check_available()?;
+        if !(1..=1_000).contains(&limit) {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok(self
+            .projects
+            .iter()
+            .filter(|(id, _)| {
+                visible.is_none_or(|allowed| allowed.contains(*id))
+                    && after.is_none_or(|cursor| id.0 > cursor.0)
+            })
+            .take(limit)
+            .map(|(_, project)| project.clone())
+            .collect())
+    }
+
     fn service(&self, id: &ResourceId) -> Result<Option<Service>, StoreError> {
         self.check_available()?;
         Ok(self.services.get(id).cloned())
@@ -437,6 +684,15 @@ impl ControlRepository for MemoryRepository {
             return Err(StoreError::AlreadyExists);
         }
         service.metadata.generation = 1;
+        if let Some(project) = self.projects.get(&service.spec.project) {
+            enforce_service_quota(
+                project,
+                self.services
+                    .values()
+                    .filter(|existing| existing.spec.project == service.spec.project)
+                    .chain(std::iter::once(&service)),
+            )?;
+        }
         service.metadata.id = ResourceId(format!("service-{:016x}", self.next_resource_id));
         self.next_resource_id = self
             .next_resource_id
@@ -501,6 +757,18 @@ impl ControlRepository for MemoryRepository {
             .generation
             .checked_add(1)
             .ok_or(StoreError::Exhausted)?;
+        if let Some(project) = self.projects.get(&service.spec.project) {
+            enforce_service_quota(
+                project,
+                self.services
+                    .iter()
+                    .filter(|(id, existing)| {
+                        *id != &service.metadata.id && existing.spec.project == service.spec.project
+                    })
+                    .map(|(_, existing)| existing)
+                    .chain(std::iter::once(&service)),
+            )?;
+        }
         service.metadata.resource_version = self.allocate_version()?;
         let result = service.clone();
         self.commit_resource_event(
@@ -664,11 +932,176 @@ impl ControlRepository for MemoryRepository {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ServiceQuotaUsage {
+    services: u64,
+    replicas: u64,
+    cpu_request_millis: u64,
+    memory_request_bytes: u64,
+    ports: u64,
+    concurrent_rollouts: u64,
+}
+
+impl ServiceQuotaUsage {
+    fn for_service(service: &Service) -> Result<Self, StoreError> {
+        let replicas = u64::from(service.spec.replicas);
+        Ok(Self {
+            services: 1,
+            replicas,
+            cpu_request_millis: service
+                .spec
+                .resources
+                .cpu_request_millis
+                .checked_mul(replicas)
+                .ok_or(StoreError::Exhausted)?,
+            memory_request_bytes: service
+                .spec
+                .resources
+                .memory_request_bytes
+                .checked_mul(replicas)
+                .ok_or(StoreError::Exhausted)?,
+            ports: u64::try_from(service.spec.ports.len()).map_err(|_| StoreError::Exhausted)?,
+            concurrent_rollouts: u64::from(service_has_active_rollout(service)),
+        })
+    }
+
+    fn checked_add(self, other: Self) -> Result<Self, StoreError> {
+        Ok(Self {
+            services: self
+                .services
+                .checked_add(other.services)
+                .ok_or(StoreError::Exhausted)?,
+            replicas: self
+                .replicas
+                .checked_add(other.replicas)
+                .ok_or(StoreError::Exhausted)?,
+            cpu_request_millis: self
+                .cpu_request_millis
+                .checked_add(other.cpu_request_millis)
+                .ok_or(StoreError::Exhausted)?,
+            memory_request_bytes: self
+                .memory_request_bytes
+                .checked_add(other.memory_request_bytes)
+                .ok_or(StoreError::Exhausted)?,
+            ports: self
+                .ports
+                .checked_add(other.ports)
+                .ok_or(StoreError::Exhausted)?,
+            concurrent_rollouts: self
+                .concurrent_rollouts
+                .checked_add(other.concurrent_rollouts)
+                .ok_or(StoreError::Exhausted)?,
+        })
+    }
+
+    const fn fits(self, quota: ProjectServiceQuota) -> bool {
+        self.services <= quota.services
+            && self.replicas <= quota.replicas
+            && self.cpu_request_millis <= quota.cpu_request_millis
+            && self.memory_request_bytes <= quota.memory_request_bytes
+            && self.ports <= quota.ports
+            && self.concurrent_rollouts <= quota.concurrent_rollouts
+    }
+}
+
+fn service_has_active_rollout(service: &Service) -> bool {
+    match service
+        .status
+        .rollout
+        .as_ref()
+        .map(|rollout| &rollout.state)
+    {
+        Some(RolloutState::Stable { revision }) => revision != &service.spec.revision,
+        Some(
+            RolloutState::Updating { .. }
+            | RolloutState::RollingBack { .. }
+            | RolloutState::Paused { .. },
+        ) => true,
+        None => service.metadata.generation > service.status.observed_generation,
+    }
+}
+
+fn enforce_service_quota<'a>(
+    project: &Project,
+    services: impl IntoIterator<Item = &'a Service>,
+) -> Result<(), StoreError> {
+    let Some(quota) = project.spec.service_quota else {
+        return Ok(());
+    };
+    let usage = services
+        .into_iter()
+        .try_fold(ServiceQuotaUsage::default(), |usage, service| {
+            usage.checked_add(ServiceQuotaUsage::for_service(service)?)
+        })?;
+    if usage.fits(quota) {
+        Ok(())
+    } else {
+        Err(StoreError::QuotaExceeded)
+    }
+}
+
 fn check_key(key: &str) -> Result<(), StoreError> {
     if valid_simple(key) && key.len() <= 128 {
         Ok(())
     } else {
         Err(StoreError::InvalidInput)
+    }
+}
+
+fn check_actor(actor: &str) -> Result<(), StoreError> {
+    if valid_simple(actor) && actor.len() <= 256 {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidInput)
+    }
+}
+
+fn validate_project_create(project: &Project) -> Result<(), StoreError> {
+    if !project.metadata.id.0.is_empty()
+        || project.metadata.resource_version.0 != 0
+        || project.metadata.generation > 1
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    validate_project_common(project)
+}
+
+fn validate_project_update(project: &Project) -> Result<(), StoreError> {
+    if !valid_simple(&project.metadata.id.0) || project.metadata.resource_version.0 == 0 {
+        return Err(StoreError::InvalidInput);
+    }
+    validate_project_common(project)
+}
+
+fn validate_project_common(project: &Project) -> Result<(), StoreError> {
+    if project.api_version != crate::model::API_VERSION
+        || !valid_simple(&project.metadata.name)
+        || project.metadata.name.len() > 128
+        || project.spec.fleets.len() > 1_000
+        || project
+            .spec
+            .fleets
+            .iter()
+            .any(|fleet| !valid_simple(fleet) || fleet.len() > 128)
+        || project
+            .spec
+            .default_execution_policy_ref
+            .as_ref()
+            .is_some_and(|value| value.is_empty() || value.len() > 256)
+        || project.spec.invocation_quota.is_some_and(|quota| {
+            quota.invocations_per_window == 0
+                || quota.window_ms == 0
+                || quota.queued_limit == 0
+                || quota.in_flight_limit == 0
+        })
+        || project
+            .spec
+            .artifact_quota
+            .is_some_and(|quota| quota.artifacts == 0 || quota.cache_bytes == 0)
+    {
+        Err(StoreError::InvalidInput)
+    } else {
+        Ok(())
     }
 }
 
@@ -695,6 +1128,11 @@ fn service_fingerprint(service: &Service) -> Result<String, StoreError> {
         status: &service.status,
     })
     .map_err(|_| StoreError::InvalidInput)
+}
+
+fn project_fingerprint(project: &Project) -> Result<String, StoreError> {
+    serde_json::to_string(&(1_u8, &project.metadata.name, &project.spec, &project.status))
+        .map_err(|_| StoreError::InvalidInput)
 }
 
 /// Repository failure with distinct retry/fencing semantics.

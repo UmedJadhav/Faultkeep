@@ -1,8 +1,8 @@
-//! Stage tests: service transactions, leases and fenced placements.
+//! Stage tests: projects, service quotas, backup and restore.
 
 use faultkeep_control::model::*;
 use faultkeep_control::store::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn service(id: &str, name: &str) -> Service {
     Service {
@@ -45,6 +45,20 @@ fn service(id: &str, name: &str) -> Service {
 
 fn repository() -> MemoryRepository {
     MemoryRepository::new(StoreBounds::new(8, 2_000, 3).expect("bounds"))
+}
+
+fn project(name: &str) -> Project {
+    Project {
+        api_version: API_VERSION,
+        metadata: ObjectMeta {
+            id: ResourceId(String::new()),
+            resource_version: ResourceVersion(0),
+            generation: 1,
+            name: name.into(),
+        },
+        spec: ProjectSpec::default(),
+        status: ProjectStatus::default(),
+    }
 }
 
 #[test]
@@ -210,6 +224,109 @@ fn expired_lease_and_database_disconnect_fail_closed() {
     );
     repo.set_available(true);
     assert!(repo.acquire_leader("controller-b", 31, 20).is_ok());
+}
+
+#[test]
+fn outbox_gap_requires_snapshot_and_backup_restores_cleanly() {
+    let mut repo = repository();
+    let created = repo
+        .create_service(service("svc-1", "api"), "create-1", "operator")
+        .expect("create");
+    repo.compact_outbox_through(1);
+    assert!(matches!(
+        repo.watch(0, 10),
+        Ok(WatchBatch::SnapshotRequired { .. })
+    ));
+    let restored = MemoryRepository::restore(repo.bounds(), repo.snapshot()).expect("restore");
+    assert!(
+        restored
+            .service(&created.metadata.id)
+            .expect("service lookup")
+            .is_some()
+    );
+    assert_eq!(restored.audit(), repo.audit());
+}
+
+#[test]
+fn projects_are_idempotent_scoped_and_quota_bound_services() {
+    let mut repo = repository();
+    let project_one = repo
+        .create_project(project("one"), "project-one", "operator")
+        .expect("create project one");
+    let project_two = repo
+        .create_project(project("two"), "project-two", "operator")
+        .expect("create project two");
+    assert_eq!(
+        repo.create_project(project("one"), "project-one", "operator"),
+        Ok(project_one.clone())
+    );
+    let visible = BTreeSet::from([ProjectId(project_two.metadata.id.0.clone())]);
+    assert_eq!(
+        repo.list_projects(Some(&visible), None, 10),
+        Ok(vec![project_two])
+    );
+
+    let mut limited = project_one.clone();
+    limited.spec.service_quota = Some(ProjectServiceQuota {
+        services: 1,
+        replicas: 2,
+        cpu_request_millis: 20,
+        memory_request_bytes: 200,
+        ports: 0,
+        concurrent_rollouts: 1,
+    });
+    let limited = repo
+        .update_project(
+            limited,
+            project_one.metadata.resource_version,
+            "project-one-quota",
+            "operator",
+        )
+        .expect("set quota");
+    let project_id = ProjectId(limited.metadata.id.0.clone());
+    let mut first = service("ignored", "first");
+    first.spec.project = project_id.clone();
+    repo.create_service(first, "quota-first", "operator")
+        .expect("first service fits");
+    let mut second = service("ignored", "second");
+    second.spec.project = project_id;
+    assert_eq!(
+        repo.create_service(second, "quota-second", "operator"),
+        Err(StoreError::QuotaExceeded)
+    );
+}
+
+#[test]
+fn stored_service_quota_without_rollout_ceiling_remains_compatible() {
+    let quota: ProjectServiceQuota = serde_json::from_value(serde_json::json!({
+        "services": 2,
+        "replicas": 4,
+        "cpu_request_millis": 100,
+        "memory_request_bytes": 1024,
+        "ports": 2
+    }))
+    .expect("legacy quota");
+    assert_eq!(quota.concurrent_rollouts, u64::MAX);
+}
+
+#[test]
+fn idempotency_replay_survives_backup_serialization_boundary() {
+    let mut repo = repository();
+    let request = service("client-id-is-ignored", "api");
+    let created = repo
+        .create_service(request.clone(), "create-stable", "operator")
+        .expect("create");
+    let encoded = serde_json::to_vec(&created).expect("serialize stored resource");
+    let _: Service = serde_json::from_slice(&encoded).expect("deserialize stored resource");
+    let mut restored = MemoryRepository::restore(repo.bounds(), repo.snapshot()).expect("restore");
+    let replayed = restored
+        .create_service(request, "create-stable", "operator")
+        .expect("idempotent replay");
+    assert_eq!(replayed, created);
+    assert_ne!(
+        created.metadata.id,
+        ResourceId("client-id-is-ignored".into())
+    );
 }
 
 #[test]
