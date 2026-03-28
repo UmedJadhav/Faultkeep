@@ -2,13 +2,16 @@
 
 use crate::function_model::{Function, FunctionId, FunctionRevision, FunctionRevisionId};
 use crate::model::{
-    Capacity, DeploymentStatus, NodeId, NodeState, Placement, Project, ProjectArtifactQuota,
-    ProjectId, ProjectServiceQuota, ResourceId, ResourceVersion, Revision, RevisionId, Service,
-    ServiceId,
+    Capacity, DeploymentStatus, NodeId, NodeState, Placement, PlacementId, Project,
+    ProjectArtifactQuota, ProjectId, ProjectServiceQuota, ResourceId, ResourceVersion, Revision,
+    RevisionId, Service, ServiceId,
 };
 use crate::node_api::{
-    AuthenticatedNodePeer, NodeEnrollRequest, NodeEnrollResponse, NodeHeartbeatRequest,
-    NodeHeartbeatResponse, NodeRepository,
+    ArtifactSignature, AssignmentReportRequest, AssignmentReportResponse, AssignmentWatchMode,
+    AssignmentWatchRequest, AssignmentWatchResponse, AuthenticatedNodePeer, EndpointWatchRequest,
+    EndpointWatchResponse, ExecutableAssignment, NodeEnrollRequest, NodeEnrollResponse,
+    NodeHeartbeatRequest, NodeHeartbeatResponse, NodeProviderEndpoints, NodeRepository,
+    ReadyEndpoint, ReadyFunction, ReadyProjectQuota,
 };
 use crate::rollout::RolloutState;
 use serde::Serialize;
@@ -362,6 +365,7 @@ pub struct StoreSnapshot {
     next_resource_id: u64,
     nodes: BTreeMap<NodeId, StoredNodeSession>,
     node_requests: BTreeMap<String, StoredNodeRequest>,
+    placement_reports: BTreeMap<PlacementId, StoredPlacementReport>,
     revisions: BTreeMap<RevisionId, Revision>,
     project_idempotency: BTreeMap<String, ProjectIdempotencyResult>,
     revision_idempotency: BTreeMap<String, RevisionIdempotencyResult>,
@@ -396,6 +400,7 @@ pub struct MemoryRepository {
     next_resource_id: u64,
     nodes: BTreeMap<NodeId, StoredNodeSession>,
     node_requests: BTreeMap<String, StoredNodeRequest>,
+    placement_reports: BTreeMap<PlacementId, StoredPlacementReport>,
     revisions: BTreeMap<RevisionId, Revision>,
     project_idempotency: BTreeMap<String, ProjectIdempotencyResult>,
     revision_idempotency: BTreeMap<String, RevisionIdempotencyResult>,
@@ -435,6 +440,17 @@ struct StoredNodeRequest {
     fingerprint: String,
     response: serde_json::Value,
     cluster_incarnation: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StoredPlacementReport {
+    node_id: NodeId,
+    placement_generation: u64,
+    state: crate::node_api::AssignmentReportState,
+    detail_code: Option<String>,
+    session_epoch: u64,
+    reported_at_ms: u64,
+    ready_since_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -505,6 +521,7 @@ impl MemoryRepository {
             next_resource_id: 1,
             nodes: BTreeMap::new(),
             node_requests: BTreeMap::new(),
+            placement_reports: BTreeMap::new(),
             revisions: BTreeMap::new(),
             project_idempotency: BTreeMap::new(),
             revision_idempotency: BTreeMap::new(),
@@ -604,6 +621,7 @@ impl MemoryRepository {
             next_resource_id: self.next_resource_id,
             nodes: self.nodes.clone(),
             node_requests: self.node_requests.clone(),
+            placement_reports: self.placement_reports.clone(),
             revisions: self.revisions.clone(),
             project_idempotency: self.project_idempotency.clone(),
             revision_idempotency: self.revision_idempotency.clone(),
@@ -634,6 +652,7 @@ impl MemoryRepository {
         restored.next_resource_id = snapshot.next_resource_id;
         restored.nodes = snapshot.nodes;
         restored.node_requests = snapshot.node_requests;
+        restored.placement_reports = snapshot.placement_reports;
         restored.revisions = snapshot.revisions;
         restored.project_idempotency = snapshot.project_idempotency;
         restored.revision_idempotency = snapshot.revision_idempotency;
@@ -679,10 +698,42 @@ impl MemoryRepository {
         Ok(restored)
     }
 
+    /// Restores a snapshot under a fresh externally generated cluster incarnation.
+    ///
+    /// Every authority-bearing session from the snapshot is revoked before the
+    /// returned repository can accept work.
+    pub fn restore_with_incarnation(
+        bounds: StoreBounds,
+        snapshot: StoreSnapshot,
+        incarnation: &str,
+    ) -> Result<Self, StoreError> {
+        let mut restored = Self::restore(bounds, snapshot)?;
+        restored.rotate_cluster_incarnation(incarnation)?;
+        Ok(restored)
+    }
+
     /// Returns the durable cluster incarnation used to qualify local authority.
     #[must_use]
     pub fn cluster_incarnation(&self) -> &str {
         &self.cluster_incarnation
+    }
+
+    fn rotate_cluster_incarnation(&mut self, incarnation: &str) -> Result<(), StoreError> {
+        if !valid_simple(incarnation) || incarnation == self.cluster_incarnation {
+            return Err(StoreError::InvalidInput);
+        }
+        self.cluster_incarnation = incarnation.to_owned();
+        self.leader = None;
+        self.leader_incarnation = None;
+        for session in self.nodes.values_mut() {
+            session.state = NodeState::Deleted;
+        }
+        for report in self.placement_reports.values_mut() {
+            report.state = crate::node_api::AssignmentReportState::Stopped;
+            report.detail_code = Some("restore_reenrollment_required".to_owned());
+            report.ready_since_ms = None;
+        }
+        Ok(())
     }
 
     fn check_available(&self) -> Result<(), StoreError> {
@@ -1741,6 +1792,21 @@ impl MemoryRepository {
             .map_or(0, |event| event.sequence)
     }
 
+    fn endpoint_revision(&self) -> u64 {
+        self.outbox
+            .iter()
+            .rev()
+            .find(|event| {
+                event.kind.starts_with("placement.")
+                    || event.kind.starts_with("endpoint.")
+                    || event.kind.starts_with("project.")
+                    || event.kind.starts_with("function.")
+                    || event.kind.starts_with("function_revision.")
+                    || event.kind.starts_with("controller.")
+            })
+            .map_or(0, |event| event.sequence)
+    }
+
     fn replay_node_response<T: serde::de::DeserializeOwned>(
         &self,
         request_id: &str,
@@ -1947,6 +2013,339 @@ impl NodeRepository for MemoryRepository {
         self.remember_node_response(&request.request_id, fingerprint, &response)?;
         Ok(response)
     }
+
+    fn watch_node_assignments(
+        &mut self,
+        holder: &str,
+        peer: &AuthenticatedNodePeer,
+        request: &AssignmentWatchRequest,
+        providers: &NodeProviderEndpoints,
+        now_ms: u64,
+    ) -> Result<AssignmentWatchResponse, StoreError> {
+        self.check_available()?;
+        request.validate()?;
+        validate_peer(peer)?;
+        if self.leader_epoch(holder, now_ms)? != request.controller_epoch {
+            return Err(StoreError::Fenced);
+        }
+        self.check_node_session(
+            peer,
+            &request.node_id,
+            request.session_epoch,
+            request.controller_epoch,
+            &request.cluster_incarnation,
+        )?;
+        let revision = self.assignment_revision();
+        let changed = request.after_revision != revision;
+        let assignments = if changed {
+            self.placements
+                .values()
+                .filter(|placement| {
+                    placement.node_id == request.node_id
+                        && placement.node_session_epoch == request.session_epoch
+                        && placement.controller_epoch == request.controller_epoch
+                })
+                .take(request.limit)
+                .map(|placement| {
+                    let service = self
+                        .services
+                        .get(&ResourceId(placement.service_id.0.clone()))
+                        .ok_or(StoreError::CorruptSnapshot)?;
+                    let revision = self
+                        .revisions
+                        .get(&placement.revision_id)
+                        .ok_or(StoreError::CorruptSnapshot)?;
+                    executable_assignment(placement.clone(), service, revision.clone(), providers)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+        Ok(AssignmentWatchResponse {
+            schema_version: 1,
+            request_id: request.request_id.clone(),
+            node_id: request.node_id.clone(),
+            session_epoch: request.session_epoch,
+            controller_epoch: request.controller_epoch,
+            cluster_incarnation: self.cluster_incarnation.clone(),
+            mode: if changed {
+                AssignmentWatchMode::Snapshot
+            } else {
+                AssignmentWatchMode::Unchanged
+            },
+            revision,
+            assignments,
+        })
+    }
+
+    fn report_node_assignments(
+        &mut self,
+        holder: &str,
+        peer: &AuthenticatedNodePeer,
+        request: &AssignmentReportRequest,
+        now_ms: u64,
+    ) -> Result<AssignmentReportResponse, StoreError> {
+        self.check_available()?;
+        request.validate()?;
+        validate_peer(peer)?;
+        if self.leader_epoch(holder, now_ms)? != request.controller_epoch {
+            return Err(StoreError::Fenced);
+        }
+        let fingerprint = node_request_fingerprint("report", request)?;
+        self.check_node_session(
+            peer,
+            &request.node_id,
+            request.session_epoch,
+            request.controller_epoch,
+            &request.cluster_incarnation,
+        )?;
+        if let Some(response) = self.replay_node_response(&request.request_id, &fingerprint)? {
+            return Ok(response);
+        }
+        for report in &request.reports {
+            let placement = self
+                .placements
+                .get(&PlacementId(report.placement_id.clone()))
+                .ok_or(StoreError::NotFound)?;
+            if placement.node_id != request.node_id
+                || placement.node_session_epoch != request.session_epoch
+                || placement.controller_epoch != request.controller_epoch
+                || placement.placement_generation != report.placement_generation
+            {
+                return Err(StoreError::Fenced);
+            }
+        }
+        for report in &request.reports {
+            let ready_since_ms = if report.state == crate::node_api::AssignmentReportState::Ready {
+                self.placement_reports
+                    .get(&PlacementId(report.placement_id.clone()))
+                    .filter(|previous| {
+                        previous.state == crate::node_api::AssignmentReportState::Ready
+                            && previous.node_id == request.node_id
+                            && previous.session_epoch == request.session_epoch
+                            && previous.placement_generation == report.placement_generation
+                    })
+                    .and_then(|previous| previous.ready_since_ms)
+                    .or(Some(now_ms))
+            } else {
+                None
+            };
+            self.placement_reports.insert(
+                PlacementId(report.placement_id.clone()),
+                StoredPlacementReport {
+                    node_id: request.node_id.clone(),
+                    placement_generation: report.placement_generation,
+                    state: report.state,
+                    detail_code: report.detail_code.clone(),
+                    session_epoch: request.session_epoch,
+                    reported_at_ms: now_ms,
+                    ready_since_ms,
+                },
+            );
+            let version = self.allocate_version()?;
+            self.commit_resource_event(
+                ResourceId(report.placement_id.clone()),
+                version,
+                "endpoint.reported",
+                holder,
+            )?;
+        }
+        let response = AssignmentReportResponse {
+            schema_version: 1,
+            request_id: request.request_id.clone(),
+            node_id: request.node_id.clone(),
+            session_epoch: request.session_epoch,
+            controller_epoch: request.controller_epoch,
+            cluster_incarnation: self.cluster_incarnation.clone(),
+            accepted: request.reports.len(),
+            assignment_revision: self.assignment_revision(),
+        };
+        self.remember_node_response(&request.request_id, fingerprint, &response)?;
+        Ok(response)
+    }
+
+    fn watch_ready_endpoints(
+        &mut self,
+        holder: &str,
+        projects: &BTreeSet<ProjectId>,
+        request: &EndpointWatchRequest,
+        now_ms: u64,
+    ) -> Result<EndpointWatchResponse, StoreError> {
+        self.check_available()?;
+        request.validate()?;
+        if projects.is_empty() || projects.iter().any(|project| !valid_simple(&project.0)) {
+            return Err(StoreError::InvalidInput);
+        }
+        let controller_epoch = self.leader_epoch(holder, now_ms)?;
+        let revision = self.endpoint_revision();
+        if request
+            .snapshot_revision
+            .is_some_and(|value| value != revision)
+        {
+            return Err(StoreError::Conflict);
+        }
+        if request.snapshot_revision.is_none()
+            && request.quota_page_after.is_none()
+            && request.function_page_after.is_none()
+            && request.page_after.is_none()
+            && request.after_revision == revision
+        {
+            return Ok(EndpointWatchResponse {
+                schema_version: 1,
+                request_id: request.request_id.clone(),
+                mode: AssignmentWatchMode::Unchanged,
+                revision,
+                controller_epoch,
+                quotas: Vec::new(),
+                functions: Vec::new(),
+                endpoints: Vec::new(),
+                next_quota_page_after: None,
+                next_function_page_after: None,
+                next_page_after: None,
+            });
+        }
+        let after = request.page_after.as_deref().unwrap_or("");
+        let quota_after = request.quota_page_after.as_deref().unwrap_or("");
+        let function_after = request.function_page_after.as_deref().unwrap_or("");
+        let (quotas, next_quota_page_after) =
+            if request.function_page_after.is_none() && request.page_after.is_none() {
+                let mut project_page = projects
+                    .iter()
+                    .filter(|project_id| project_id.0.as_str() > quota_after)
+                    .filter_map(|project_id| self.projects.get(project_id).cloned())
+                    .take(request.limit.saturating_add(1))
+                    .collect::<Vec<_>>();
+                let next = if project_page.len() > request.limit {
+                    project_page.truncate(request.limit);
+                    project_page
+                        .last()
+                        .map(|project| project.metadata.id.0.clone())
+                } else {
+                    None
+                };
+                (
+                    project_page
+                        .into_iter()
+                        .filter_map(project_ready_quota)
+                        .collect(),
+                    next,
+                )
+            } else {
+                (Vec::new(), None)
+            };
+        let (functions, next_function_page_after) =
+            if next_quota_page_after.is_none() && request.page_after.is_none() {
+                let mut page = self
+                    .functions
+                    .values()
+                    .filter(|function| function.metadata.id.0.as_str() > function_after)
+                    .filter(|function| projects.contains(&function.spec.project_id))
+                    .map(|function| {
+                        let revision = self
+                            .function_revisions
+                            .get(&function.spec.revision_id)
+                            .ok_or(StoreError::CorruptSnapshot)?
+                            .clone();
+                        Ok(ReadyFunction {
+                            function: function.clone(),
+                            revision,
+                        })
+                    })
+                    .take(request.limit.saturating_add(1))
+                    .collect::<Result<Vec<_>, StoreError>>()?;
+                let next = if page.len() > request.limit {
+                    page.truncate(request.limit);
+                    page.last().map(|item| item.function.metadata.id.0.clone())
+                } else {
+                    None
+                };
+                (page, next)
+            } else {
+                (Vec::new(), None)
+            };
+        let mut endpoints = if next_quota_page_after.is_none() && next_function_page_after.is_none()
+        {
+            self.placements
+                .values()
+                .filter(|placement| placement.id.0.as_str() > after)
+                .filter(|placement| placement.controller_epoch == controller_epoch)
+                .filter(|placement| {
+                    self.services
+                        .get(&ResourceId(placement.service_id.0.clone()))
+                        .is_some_and(|service| projects.contains(&service.spec.project))
+                })
+                .filter_map(|placement| {
+                    let report = self.placement_reports.get(&placement.id)?;
+                    let session = self.nodes.get(&placement.node_id)?;
+                    (report.state == crate::node_api::AssignmentReportState::Ready
+                        && report.placement_generation == placement.placement_generation
+                        && report.session_epoch == placement.node_session_epoch
+                        && report.node_id == placement.node_id
+                        && session.state == NodeState::Ready
+                        && session.session_epoch == placement.node_session_epoch
+                        && session.controller_epoch == placement.controller_epoch)
+                        .then(|| {
+                            ready_endpoint(placement.clone(), session.advertise_address, revision)
+                        })
+                })
+                .take(request.limit.saturating_add(1))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let next_page_after = if endpoints.len() > request.limit {
+            endpoints.truncate(request.limit);
+            endpoints
+                .last()
+                .map(|endpoint| endpoint.placement_id.clone())
+        } else {
+            None
+        };
+        Ok(EndpointWatchResponse {
+            schema_version: 1,
+            request_id: request.request_id.clone(),
+            mode: AssignmentWatchMode::Snapshot,
+            revision,
+            controller_epoch,
+            quotas,
+            functions,
+            endpoints,
+            next_quota_page_after,
+            next_function_page_after,
+            next_page_after,
+        })
+    }
+}
+
+fn ready_endpoint(
+    placement: Placement,
+    address: std::net::IpAddr,
+    resource_version: u64,
+) -> ReadyEndpoint {
+    ReadyEndpoint {
+        placement_id: placement.id.0,
+        service_id: placement.service_id.0,
+        revision_id: placement.revision_id.0,
+        node_id: placement.node_id.0,
+        address,
+        ports: placement.ports,
+        controller_epoch: placement.controller_epoch,
+        node_session_epoch: placement.node_session_epoch,
+        placement_generation: placement.placement_generation,
+        resource_version,
+    }
+}
+
+fn project_ready_quota(project: Project) -> Option<ReadyProjectQuota> {
+    let quota = project.spec.invocation_quota?;
+    Some(ReadyProjectQuota {
+        project_id: ProjectId(project.metadata.id.0),
+        project_resource_version: project.metadata.resource_version.0,
+        invocations_per_window: quota.invocations_per_window,
+        window_ms: quota.window_ms,
+        queued_limit: quota.queued_limit,
+        in_flight_limit: quota.in_flight_limit,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2157,6 +2556,62 @@ fn validate_peer(peer: &AuthenticatedNodePeer) -> Result<(), StoreError> {
     } else {
         Err(StoreError::Unauthenticated)
     }
+}
+
+fn validate_provider_endpoints(providers: &NodeProviderEndpoints) -> Result<(), StoreError> {
+    for endpoint in [&providers.object_provider, &providers.secret_provider] {
+        if endpoint.len() > 2_048
+            || !endpoint.starts_with("https://")
+            || endpoint.contains(['\0', '\n', '\r'])
+        {
+            return Err(StoreError::InvalidInput);
+        }
+    }
+    if !valid_simple(&providers.artifact_signing_key_id)
+        || providers.artifact_signing_key_id.len() > 128
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    Ok(())
+}
+
+fn executable_assignment(
+    placement: Placement,
+    service: &Service,
+    revision: Revision,
+    providers: &NodeProviderEndpoints,
+) -> Result<ExecutableAssignment, StoreError> {
+    validate_provider_endpoints(providers)?;
+    validate_revision(&revision)?;
+    if service.metadata.id.0 != placement.service_id.0
+        || revision.metadata.id.0 != placement.revision_id.0
+        || revision.service_id != placement.service_id
+    {
+        return Err(StoreError::CorruptSnapshot);
+    }
+    let artifact_url = format!(
+        "{}/v1/artifacts/{}",
+        providers.object_provider.trim_end_matches('/'),
+        revision.artifact_digest
+    );
+    let signature_url = format!("{artifact_url}.sig");
+    let signed_sha256 = revision.artifact_digest.clone();
+    Ok(ExecutableAssignment {
+        placement,
+        service_generation: service.metadata.generation,
+        service_spec: service.spec.clone(),
+        revision,
+        artifact_url,
+        artifact_signature: ArtifactSignature {
+            algorithm: "ed25519".into(),
+            signature_encoding: "raw-64".into(),
+            signed_payload: "sha256-bytes".into(),
+            key_id: providers.artifact_signing_key_id.clone(),
+            signature_url,
+            signed_sha256,
+        },
+        secret_provider: providers.secret_provider.clone(),
+    })
 }
 
 fn check_key(key: &str) -> Result<(), StoreError> {

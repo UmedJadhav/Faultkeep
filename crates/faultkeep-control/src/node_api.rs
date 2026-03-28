@@ -313,6 +313,31 @@ pub trait NodeRepository {
         request: &NodeHeartbeatRequest,
         now_ms: u64,
     ) -> Result<NodeHeartbeatResponse, StoreError>;
+
+    fn watch_node_assignments(
+        &mut self,
+        holder: &str,
+        peer: &AuthenticatedNodePeer,
+        request: &AssignmentWatchRequest,
+        providers: &NodeProviderEndpoints,
+        now_ms: u64,
+    ) -> Result<AssignmentWatchResponse, StoreError>;
+
+    fn report_node_assignments(
+        &mut self,
+        holder: &str,
+        peer: &AuthenticatedNodePeer,
+        request: &AssignmentReportRequest,
+        now_ms: u64,
+    ) -> Result<AssignmentReportResponse, StoreError>;
+
+    fn watch_ready_endpoints(
+        &mut self,
+        holder: &str,
+        projects: &BTreeSet<ProjectId>,
+        request: &EndpointWatchRequest,
+        now_ms: u64,
+    ) -> Result<EndpointWatchResponse, StoreError>;
 }
 
 pub(crate) fn valid_identity(value: &str) -> bool {
@@ -406,4 +431,76 @@ fn valid_optional_version(value: &Option<String>) -> bool {
     value
         .as_deref()
         .is_none_or(|value| value.len() <= 128 && valid_identity(value))
+}
+
+impl AssignmentWatchRequest {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
+        if self.schema_version != 1
+            || !valid_identity(&self.request_id)
+            || !valid_identity(&self.node_id.0)
+            || self.session_epoch == 0
+            || self.controller_epoch == 0
+            || !valid_identity(&self.cluster_incarnation)
+            || !(1..=MAX_ASSIGNMENTS).contains(&self.limit)
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok(())
+    }
+}
+
+impl AssignmentReportRequest {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
+        if self.schema_version != 1
+            || !valid_identity(&self.request_id)
+            || !valid_identity(&self.node_id.0)
+            || self.session_epoch == 0
+            || self.controller_epoch == 0
+            || !valid_identity(&self.cluster_incarnation)
+            || self.reports.len() > MAX_REPORTS
+            || self.reports.iter().any(|report| {
+                !valid_identity(&report.placement_id)
+                    || report.placement_generation == 0
+                    || report
+                        .detail_code
+                        .as_ref()
+                        .is_some_and(|value| !valid_identity(value))
+            })
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok(())
+    }
+}
+
+impl EndpointWatchRequest {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
+        if self.schema_version != 1
+            || !valid_identity(&self.request_id)
+            || !(1..=MAX_ASSIGNMENTS).contains(&self.limit)
+            || self
+                .quota_page_after
+                .as_ref()
+                .is_some_and(|value| !valid_identity(value))
+            || self
+                .function_page_after
+                .as_ref()
+                .is_some_and(|value| !valid_identity(value))
+            || self
+                .page_after
+                .as_ref()
+                .is_some_and(|value| !valid_identity(value))
+            || usize::from(self.quota_page_after.is_some())
+                + usize::from(self.function_page_after.is_some())
+                + usize::from(self.page_after.is_some())
+                > 1
+            || ((self.quota_page_after.is_some()
+                || self.function_page_after.is_some()
+                || self.page_after.is_some())
+                && self.snapshot_revision.is_none())
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok(())
+    }
 }
