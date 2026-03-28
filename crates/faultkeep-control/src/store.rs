@@ -2,9 +2,9 @@
 
 use crate::function_model::{Function, FunctionId, FunctionRevision, FunctionRevisionId};
 use crate::model::{
-    Capacity, DeploymentStatus, NodeId, NodeState, Placement, PlacementId, Project,
-    ProjectArtifactQuota, ProjectId, ProjectServiceQuota, ResourceId, ResourceVersion, Revision,
-    RevisionId, Service, ServiceId,
+    Capacity, DeploymentStatus, Node, NodeId, NodeState, ObjectMeta, Placement, PlacementId,
+    Project, ProjectArtifactQuota, ProjectId, ProjectServiceQuota, ResourceId, ResourceVersion,
+    Revision, RevisionId, Service, ServiceId,
 };
 use crate::node_api::{
     ArtifactSignature, AssignmentReportRequest, AssignmentReportResponse, AssignmentWatchMode,
@@ -13,13 +13,21 @@ use crate::node_api::{
     NodeHeartbeatRequest, NodeHeartbeatResponse, NodeProviderEndpoints, NodeRepository,
     ReadyEndpoint, ReadyFunction, ReadyProjectQuota,
 };
-use crate::rollout::RolloutState;
+use crate::rollout::{
+    AuthenticatedReadiness, DurableRollout, ReplicaLifecycle, ReplicaObservation, RolloutAction,
+    RolloutController, RolloutPolicy, RolloutState, UpdateMode,
+};
+use crate::scheduler::{
+    NodeSnapshot, ObservedPlacement, PlacementState, ScheduleAction, ScheduleError, Scheduler,
+    SchedulerPolicy, SchedulerSnapshot,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
 const MEMORY_CLUSTER_INCARNATION: &str = "memory-cluster-incarnation-1";
+const READINESS_OBSERVATION_TTL_MS: u64 = 20_000;
 
 /// Limits every database interaction so outages cannot stall reconciliation forever.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,6 +159,15 @@ pub struct LeaderLease {
     pub fencing_epoch: u64,
     /// Store-clock expiration instant in milliseconds.
     pub expires_at_ms: u64,
+}
+
+/// Bounded result of one leader-only scheduler reconciliation transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReconcileResult {
+    /// Assignment mutations committed.
+    pub applied_actions: usize,
+    /// Replicas left pending without violating constraints.
+    pub pending_replicas: usize,
 }
 
 /// Audit entry committed atomically with a resource mutation.
@@ -370,6 +387,7 @@ pub struct StoreSnapshot {
     project_idempotency: BTreeMap<String, ProjectIdempotencyResult>,
     revision_idempotency: BTreeMap<String, RevisionIdempotencyResult>,
     bootstrap_idempotency: BTreeMap<String, BootstrapIdempotencyResult>,
+    rollout_action_keys: BTreeSet<String>,
     functions: BTreeMap<FunctionId, Function>,
     function_revisions: BTreeMap<FunctionRevisionId, FunctionRevision>,
     function_idempotency: BTreeMap<String, FunctionIdempotencyResult>,
@@ -405,6 +423,7 @@ pub struct MemoryRepository {
     project_idempotency: BTreeMap<String, ProjectIdempotencyResult>,
     revision_idempotency: BTreeMap<String, RevisionIdempotencyResult>,
     bootstrap_idempotency: BTreeMap<String, BootstrapIdempotencyResult>,
+    rollout_action_keys: BTreeSet<String>,
     functions: BTreeMap<FunctionId, Function>,
     function_names: BTreeMap<(ProjectId, String), FunctionId>,
     function_revisions: BTreeMap<FunctionRevisionId, FunctionRevision>,
@@ -526,6 +545,7 @@ impl MemoryRepository {
             project_idempotency: BTreeMap::new(),
             revision_idempotency: BTreeMap::new(),
             bootstrap_idempotency: BTreeMap::new(),
+            rollout_action_keys: BTreeSet::new(),
             functions: BTreeMap::new(),
             function_names: BTreeMap::new(),
             function_revisions: BTreeMap::new(),
@@ -626,6 +646,7 @@ impl MemoryRepository {
             project_idempotency: self.project_idempotency.clone(),
             revision_idempotency: self.revision_idempotency.clone(),
             bootstrap_idempotency: self.bootstrap_idempotency.clone(),
+            rollout_action_keys: self.rollout_action_keys.clone(),
             functions: self.functions.clone(),
             function_revisions: self.function_revisions.clone(),
             function_idempotency: self.function_idempotency.clone(),
@@ -657,6 +678,7 @@ impl MemoryRepository {
         restored.project_idempotency = snapshot.project_idempotency;
         restored.revision_idempotency = snapshot.revision_idempotency;
         restored.bootstrap_idempotency = snapshot.bootstrap_idempotency;
+        restored.rollout_action_keys = snapshot.rollout_action_keys;
         restored.functions = snapshot.functions;
         restored.function_revisions = snapshot.function_revisions;
         restored.function_idempotency = snapshot.function_idempotency;
@@ -1784,6 +1806,370 @@ impl MemoryRepository {
         Ok(())
     }
 
+    /// Runs the deterministic scheduler and commits its leader-fenced actions.
+    pub fn reconcile_once(
+        &mut self,
+        holder: &str,
+        now_ms: u64,
+    ) -> Result<ReconcileResult, StoreError> {
+        self.check_available()?;
+        let controller_epoch = self.leader_epoch(holder, now_ms)?;
+        let mut terminal = self
+            .placement_reports
+            .iter()
+            .filter_map(|(id, report)| {
+                matches!(
+                    report.state,
+                    crate::node_api::AssignmentReportState::Stopped
+                        | crate::node_api::AssignmentReportState::Failed
+                )
+                .then_some(id.clone())
+            })
+            .collect::<Vec<_>>();
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        for (node_id, session) in &self.nodes {
+            let observed_on_node = self.placements.values().filter(|placement| {
+                &placement.node_id == node_id
+                    && placement.controller_epoch == controller_epoch
+                    && placement.node_session_epoch == session.session_epoch
+                    && !self
+                        .placement_reports
+                        .get(&placement.id)
+                        .is_some_and(|report| {
+                            matches!(
+                                report.state,
+                                crate::node_api::AssignmentReportState::Stopped
+                                    | crate::node_api::AssignmentReportState::Failed
+                            )
+                        })
+            });
+            let allocated =
+                observed_on_node
+                    .clone()
+                    .try_fold(Capacity::default(), |total, placement| {
+                        let service = self
+                            .services
+                            .get(&ResourceId(placement.service_id.0.clone()))
+                            .ok_or(StoreError::CorruptSnapshot)?;
+                        checked_capacity_add(
+                            total,
+                            &ObservedPlacement {
+                                placement: placement.clone(),
+                                state: PlacementState::Assigned,
+                                node_lost_since_ms: None,
+                                requested: Capacity {
+                                    cpu_millis: service.spec.resources.cpu_request_millis,
+                                    memory_bytes: service.spec.resources.memory_request_bytes,
+                                    tasks: service.spec.resources.tasks_request,
+                                },
+                            },
+                        )
+                    })?;
+            nodes.push(NodeSnapshot {
+                node: Node {
+                    metadata: ObjectMeta {
+                        id: ResourceId(node_id.0.clone()),
+                        resource_version: ResourceVersion(0),
+                        generation: 1,
+                        name: node_id.0.clone(),
+                    },
+                    node_id: node_id.clone(),
+                    labels: session.labels.clone(),
+                    taints: BTreeSet::new(),
+                    capacity: session.capacity,
+                    allocatable: session.allocatable,
+                    state: session.state,
+                    session_epoch: session.session_epoch,
+                    protocol_major: session.protocol_major,
+                    protocol_minor: session.protocol_minor,
+                },
+                allocated,
+                reserved_ports: self
+                    .ports
+                    .iter()
+                    .filter_map(|(id, port)| (id == node_id).then_some(*port))
+                    .collect(),
+            });
+        }
+        let mut observed = Vec::with_capacity(self.placements.len());
+        for placement in self.placements.values() {
+            let service = self
+                .services
+                .get(&ResourceId(placement.service_id.0.clone()))
+                .ok_or(StoreError::CorruptSnapshot)?;
+            let current_session = self.nodes.get(&placement.node_id);
+            let state = if placement.controller_epoch != controller_epoch
+                || current_session
+                    .is_none_or(|session| session.session_epoch != placement.node_session_epoch)
+            {
+                PlacementState::Fenced
+            } else {
+                self.placement_reports
+                    .get(&placement.id)
+                    .filter(|report| {
+                        report.session_epoch == placement.node_session_epoch
+                            && report.placement_generation == placement.placement_generation
+                            && report.node_id == placement.node_id
+                    })
+                    .map_or(PlacementState::Assigned, |report| match report.state {
+                        crate::node_api::AssignmentReportState::Starting => PlacementState::Running,
+                        crate::node_api::AssignmentReportState::Ready => PlacementState::Ready,
+                        crate::node_api::AssignmentReportState::Stopped
+                        | crate::node_api::AssignmentReportState::Failed => {
+                            PlacementState::Terminal
+                        }
+                    })
+            };
+            if state == PlacementState::Fenced && !terminal.contains(&placement.id) {
+                terminal.push(placement.id.clone());
+            }
+            let node_lost_since_ms = self.nodes.get(&placement.node_id).and_then(|session| {
+                (session.state == NodeState::NotReady).then_some(session.last_heartbeat_ms)
+            });
+            observed.push(ObservedPlacement {
+                placement: placement.clone(),
+                state,
+                node_lost_since_ms,
+                requested: Capacity {
+                    cpu_millis: service.spec.resources.cpu_request_millis,
+                    memory_bytes: service.spec.resources.memory_request_bytes,
+                    tasks: service.spec.resources.tasks_request,
+                },
+            });
+        }
+        let services = self.services.values().cloned().collect::<Vec<_>>();
+        let revision_protocols = self
+            .revisions
+            .iter()
+            .map(|(id, revision)| {
+                (
+                    id.clone(),
+                    (revision.protocol_major, revision.minimum_protocol_minor),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let scheduler = Scheduler::new(
+            SchedulerPolicy::new(30_000, 20_000, 40_000).map_err(|_| StoreError::InvalidInput)?,
+        );
+        let mut rollout_observations = BTreeMap::<ServiceId, Vec<ReplicaObservation>>::new();
+        for item in &observed {
+            let node = self.nodes.get(&item.placement.node_id);
+            let report = self.placement_reports.get(&item.placement.id);
+            let report_is_current = report.is_some_and(|report| {
+                report.node_id == item.placement.node_id
+                    && report.session_epoch == item.placement.node_session_epoch
+                    && report.placement_generation == item.placement.placement_generation
+            });
+            let lifecycle = match item.state {
+                PlacementState::Assigned | PlacementState::Accepted => ReplicaLifecycle::Pending,
+                PlacementState::Running => ReplicaLifecycle::Running,
+                PlacementState::Ready => ReplicaLifecycle::Ready,
+                PlacementState::Terminal | PlacementState::Fenced => ReplicaLifecycle::Terminal,
+            };
+            let readiness = report
+                .filter(|report| {
+                    report_is_current
+                        && report.state == crate::node_api::AssignmentReportState::Ready
+                        && node.is_some_and(|node| {
+                            node.state == NodeState::Ready
+                                && node.session_epoch == item.placement.node_session_epoch
+                        })
+                })
+                .and_then(|report| {
+                    Some(AuthenticatedReadiness {
+                        placement_id: item.placement.id.clone(),
+                        node_session_epoch: item.placement.node_session_epoch,
+                        ready_since_ms: report.ready_since_ms?,
+                        valid_until_ms: report
+                            .reported_at_ms
+                            .checked_add(READINESS_OBSERVATION_TTL_MS)?,
+                    })
+                });
+            let observation = ReplicaObservation {
+                placement_id: item.placement.id.clone(),
+                replica_ordinal: item.placement.replica_ordinal,
+                placement_generation: item.placement.placement_generation,
+                revision_id: item.placement.revision_id.clone(),
+                node_session_epoch: item.placement.node_session_epoch,
+                lifecycle,
+                readiness,
+                draining: node.is_some_and(|node| node.state == NodeState::Draining),
+            };
+            rollout_observations
+                .entry(item.placement.service_id.clone())
+                .or_default()
+                .push(observation);
+        }
+        let mut reconciled_services = Vec::with_capacity(services.len());
+        let mut ordinary_services = Vec::with_capacity(services.len());
+        let mut rollout_actions = Vec::new();
+        for service in &services {
+            let service_id = ServiceId(service.metadata.id.0.clone());
+            let service_observations = rollout_observations
+                .get(&service_id)
+                .map_or(&[][..], Vec::as_slice);
+            let mut decision = reconcile_service_rollout(service, service_observations, now_ms)?;
+            if decision.changed {
+                decision.service.metadata.resource_version = self.allocate_version()?;
+                self.commit_resource_event(
+                    decision.service.metadata.id.clone(),
+                    decision.service.metadata.resource_version,
+                    "service.rollout.checkpointed",
+                    holder,
+                )?;
+                self.services.insert(
+                    decision.service.metadata.id.clone(),
+                    decision.service.clone(),
+                );
+            }
+            if !decision.active {
+                ordinary_services.push(decision.service.clone());
+            }
+            rollout_actions.extend(
+                decision
+                    .actions
+                    .into_iter()
+                    .map(|action| (decision.service.metadata.id.clone(), action)),
+            );
+            reconciled_services.push(decision.service);
+        }
+        let snapshot = SchedulerSnapshot {
+            now_ms,
+            controller_epoch,
+            services: &reconciled_services,
+            nodes: &nodes,
+            placements: &observed,
+            revision_protocols: &revision_protocols,
+        };
+        let mut rollout_schedule_action = None;
+        let mut rollout_pending = 0_usize;
+        let mut completed_actions = 0_usize;
+        for (service_id, action) in rollout_actions {
+            let service = reconciled_services
+                .iter()
+                .find(|service| service.metadata.id == service_id)
+                .ok_or(StoreError::CorruptSnapshot)?;
+            match &action {
+                RolloutAction::RecordRollback { .. } => {
+                    let key = rollout_action_key(service, &action)?;
+                    if !self.rollout_action_keys.contains(&key) {
+                        self.commit_resource_event(
+                            service.metadata.id.clone(),
+                            service.metadata.resource_version,
+                            "service.rollout.rollback",
+                            holder,
+                        )?;
+                        self.rollout_action_keys.insert(key);
+                        completed_actions = completed_actions.saturating_add(1);
+                    }
+                }
+                RolloutAction::Start { .. } | RolloutAction::Stop { .. }
+                    if rollout_schedule_action.is_none() =>
+                {
+                    match scheduler.materialize_rollout(
+                        &snapshot,
+                        service,
+                        std::slice::from_ref(&action),
+                    ) {
+                        Ok(mut plan) => {
+                            if let Some(schedule_action) = plan.actions.pop() {
+                                rollout_schedule_action =
+                                    Some((service.clone(), action, schedule_action));
+                            }
+                        }
+                        Err(ScheduleError::RolloutPlacementPending(_)) => {
+                            rollout_pending = rollout_pending.saturating_add(1);
+                        }
+                        Err(_) => return Err(StoreError::InvalidInput),
+                    }
+                }
+                RolloutAction::Start { .. } | RolloutAction::Stop { .. } => {
+                    rollout_pending = rollout_pending.saturating_add(1);
+                }
+            }
+        }
+        let plan = if rollout_schedule_action.is_none() {
+            scheduler
+                .plan(&SchedulerSnapshot {
+                    now_ms,
+                    controller_epoch,
+                    services: &ordinary_services,
+                    nodes: &nodes,
+                    placements: &observed,
+                    revision_protocols: &revision_protocols,
+                })
+                .map_err(|_| StoreError::InvalidInput)?
+        } else {
+            Default::default()
+        };
+        if plan.actions.len() > 10_000 {
+            return Err(StoreError::InvalidInput);
+        }
+        for placement_id in terminal {
+            self.remove_placement(&placement_id, "placement.completed", holder)?;
+            completed_actions = completed_actions.saturating_add(1);
+        }
+        if let Some((service, rollout_action, schedule_action)) = rollout_schedule_action {
+            let key = rollout_action_key(&service, &rollout_action)?;
+            if !self.rollout_action_keys.contains(&key) {
+                match schedule_action {
+                    ScheduleAction::Create(placement) => {
+                        self.create_placement(placement, holder, now_ms)?;
+                    }
+                    ScheduleAction::Fence { placement_id, .. }
+                    | ScheduleAction::Evict { placement_id, .. } => {
+                        self.remove_placement(&placement_id, "placement.fenced", holder)?;
+                    }
+                }
+                self.rollout_action_keys.insert(key);
+                completed_actions = completed_actions.saturating_add(1);
+            }
+        }
+        for action in &plan.actions {
+            match action {
+                ScheduleAction::Create(placement) => {
+                    self.create_placement(placement.clone(), holder, now_ms)?;
+                }
+                ScheduleAction::Fence { placement_id, .. }
+                | ScheduleAction::Evict { placement_id, .. } => {
+                    self.remove_placement(
+                        placement_id,
+                        if matches!(action, ScheduleAction::Fence { .. }) {
+                            "placement.fenced"
+                        } else {
+                            "placement.evicted"
+                        },
+                        holder,
+                    )?;
+                }
+            }
+        }
+        Ok(ReconcileResult {
+            applied_actions: completed_actions.saturating_add(plan.actions.len()),
+            pending_replicas: plan.pending.len().saturating_add(rollout_pending),
+        })
+    }
+
+    fn remove_placement(
+        &mut self,
+        placement_id: &PlacementId,
+        action: &str,
+        actor: &str,
+    ) -> Result<(), StoreError> {
+        let placement = self
+            .placements
+            .remove(placement_id)
+            .ok_or(StoreError::NotFound)?;
+        self.ordinals
+            .remove(&(placement.service_id.clone(), placement.replica_ordinal));
+        for port in placement.ports.values() {
+            self.ports.remove(&(placement.node_id.clone(), *port));
+        }
+        self.placement_reports.remove(placement_id);
+        let version = self.allocate_version()?;
+        self.commit_resource_event(ResourceId(placement_id.0.clone()), version, action, actor)
+    }
+
     fn assignment_revision(&self) -> u64 {
         self.outbox
             .iter()
@@ -2345,6 +2731,106 @@ fn project_ready_quota(project: Project) -> Option<ReadyProjectQuota> {
         window_ms: quota.window_ms,
         queued_limit: quota.queued_limit,
         in_flight_limit: quota.in_flight_limit,
+    })
+}
+
+struct RolloutDecision {
+    service: Service,
+    actions: Vec<RolloutAction>,
+    active: bool,
+    changed: bool,
+}
+
+fn reconcile_service_rollout(
+    service: &Service,
+    observations: &[ReplicaObservation],
+    now_ms: u64,
+) -> Result<RolloutDecision, StoreError> {
+    let policy =
+        RolloutPolicy::from_service(&service.spec).map_err(|_| StoreError::InvalidInput)?;
+    let previous_status = service.status.clone();
+    let mut updated = service.clone();
+    let desired_revision = service.spec.revision.clone();
+    let mut durable = service.status.rollout.clone().unwrap_or_else(|| {
+        let stable_revision = observations
+            .iter()
+            .filter(|item| item.lifecycle != ReplicaLifecycle::Terminal)
+            .map(|item| item.revision_id.clone())
+            .filter(|revision| revision != &desired_revision)
+            .min()
+            .unwrap_or_else(|| desired_revision.clone());
+        let spec_generation = if stable_revision == desired_revision {
+            service.metadata.generation
+        } else {
+            service.metadata.generation.saturating_sub(1)
+        };
+        DurableRollout::stable(stable_revision, spec_generation, now_ms)
+    });
+    if durable.spec_generation > service.metadata.generation {
+        return Err(StoreError::CorruptSnapshot);
+    }
+    while durable.spec_generation < service.metadata.generation {
+        let expected = durable.spec_generation;
+        RolloutController::update(
+            &mut durable,
+            expected,
+            desired_revision.clone(),
+            UpdateMode::Supersede,
+            now_ms,
+        )
+        .map_err(|_| StoreError::Conflict)?;
+    }
+    let actions = RolloutController::reconcile(&mut durable, policy, observations, now_ms)
+        .map_err(|_| StoreError::InvalidInput)?;
+    let availability = RolloutController::availability(policy, observations, now_ms)
+        .map_err(|_| StoreError::InvalidInput)?;
+    updated.status.observed_generation = durable.spec_generation;
+    updated.status.desired_replicas = service.spec.replicas;
+    updated.status.assigned_replicas = availability.total_replicas;
+    updated.status.ready_replicas = availability.total_available;
+    updated.status.rollout = Some(durable);
+    let active = !matches!(
+        updated
+            .status
+            .rollout
+            .as_ref()
+            .map(|rollout| &rollout.state),
+        Some(RolloutState::Stable { .. })
+    );
+    Ok(RolloutDecision {
+        changed: updated.status != previous_status,
+        service: updated,
+        actions,
+        active,
+    })
+}
+
+fn rollout_action_key(service: &Service, action: &RolloutAction) -> Result<String, StoreError> {
+    let key = match action {
+        RolloutAction::Start { key, .. }
+        | RolloutAction::Stop { key, .. }
+        | RolloutAction::RecordRollback { key, .. } => key,
+    };
+    serde_json::to_string(&(&service.metadata.id, key)).map_err(|_| StoreError::InvalidInput)
+}
+
+fn checked_capacity_add(
+    total: Capacity,
+    placement: &ObservedPlacement,
+) -> Result<Capacity, StoreError> {
+    Ok(Capacity {
+        cpu_millis: total
+            .cpu_millis
+            .checked_add(placement.requested.cpu_millis)
+            .ok_or(StoreError::Exhausted)?,
+        memory_bytes: total
+            .memory_bytes
+            .checked_add(placement.requested.memory_bytes)
+            .ok_or(StoreError::Exhausted)?,
+        tasks: total
+            .tasks
+            .checked_add(placement.requested.tasks)
+            .ok_or(StoreError::Exhausted)?,
     })
 }
 
