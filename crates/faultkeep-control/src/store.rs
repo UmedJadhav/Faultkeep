@@ -1,5 +1,6 @@
 //! Repository contracts, PostgreSQL schema operations, and a deterministic test store.
 
+use crate::function_model::{Function, FunctionId, FunctionRevision, FunctionRevisionId};
 use crate::model::{
     DeploymentStatus, Placement, Project, ProjectArtifactQuota, ProjectId, ProjectServiceQuota,
     ResourceId, ResourceVersion, Revision, RevisionId, Service, ServiceId,
@@ -188,6 +189,48 @@ pub enum WatchBatch {
 
 /// Serializable repository operations required by controllers.
 pub trait ControlRepository {
+    /// Atomically creates a function and its first immutable revision.
+    fn create_function_with_revision(
+        &mut self,
+        function: Function,
+        revision: FunctionRevision,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<(Function, FunctionRevision), StoreError>;
+    /// Creates one immutable function revision exactly once.
+    fn create_function_revision_idempotent(
+        &mut self,
+        revision: FunctionRevision,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<FunctionRevision, StoreError>;
+    /// Replaces a function specification using compare-and-swap.
+    fn update_function(
+        &mut self,
+        function: Function,
+        expected: ResourceVersion,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Function, StoreError>;
+    /// Fetches one function by stable identity.
+    fn function(&self, id: &ResourceId) -> Result<Option<Function>, StoreError>;
+    /// Lists one project page of functions in stable identity order.
+    fn list_functions(
+        &self,
+        project: &ProjectId,
+        after: Option<&ResourceId>,
+        limit: usize,
+    ) -> Result<Vec<Function>, StoreError>;
+    /// Fetches one immutable function revision.
+    fn function_revision(&self, id: &ResourceId) -> Result<Option<FunctionRevision>, StoreError>;
+    /// Lists immutable function revisions in one project.
+    fn list_function_revisions(
+        &self,
+        project: &ProjectId,
+        function: Option<&FunctionId>,
+        after: Option<&ResourceId>,
+        limit: usize,
+    ) -> Result<Vec<FunctionRevision>, StoreError>;
     /// Atomically creates an initial service and its first immutable revision.
     fn create_service_with_revision(
         &mut self,
@@ -316,6 +359,11 @@ pub struct StoreSnapshot {
     project_idempotency: BTreeMap<String, ProjectIdempotencyResult>,
     revision_idempotency: BTreeMap<String, RevisionIdempotencyResult>,
     bootstrap_idempotency: BTreeMap<String, BootstrapIdempotencyResult>,
+    functions: BTreeMap<FunctionId, Function>,
+    function_revisions: BTreeMap<FunctionRevisionId, FunctionRevision>,
+    function_idempotency: BTreeMap<String, FunctionIdempotencyResult>,
+    function_revision_idempotency: BTreeMap<String, FunctionRevisionIdempotencyResult>,
+    function_bootstrap_idempotency: BTreeMap<String, FunctionBootstrapIdempotencyResult>,
 }
 
 /// Deterministic serializable repository for controller and migration tests.
@@ -343,6 +391,12 @@ pub struct MemoryRepository {
     project_idempotency: BTreeMap<String, ProjectIdempotencyResult>,
     revision_idempotency: BTreeMap<String, RevisionIdempotencyResult>,
     bootstrap_idempotency: BTreeMap<String, BootstrapIdempotencyResult>,
+    functions: BTreeMap<FunctionId, Function>,
+    function_names: BTreeMap<(ProjectId, String), FunctionId>,
+    function_revisions: BTreeMap<FunctionRevisionId, FunctionRevision>,
+    function_idempotency: BTreeMap<String, FunctionIdempotencyResult>,
+    function_revision_idempotency: BTreeMap<String, FunctionRevisionIdempotencyResult>,
+    function_bootstrap_idempotency: BTreeMap<String, FunctionBootstrapIdempotencyResult>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -368,6 +422,25 @@ struct BootstrapIdempotencyResult {
     fingerprint: String,
     service: Service,
     revision: Revision,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FunctionIdempotencyResult {
+    fingerprint: String,
+    function: Function,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FunctionRevisionIdempotencyResult {
+    fingerprint: String,
+    revision: FunctionRevision,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FunctionBootstrapIdempotencyResult {
+    fingerprint: String,
+    function: Function,
+    revision: FunctionRevision,
 }
 
 impl MemoryRepository {
@@ -396,6 +469,12 @@ impl MemoryRepository {
             project_idempotency: BTreeMap::new(),
             revision_idempotency: BTreeMap::new(),
             bootstrap_idempotency: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            function_names: BTreeMap::new(),
+            function_revisions: BTreeMap::new(),
+            function_idempotency: BTreeMap::new(),
+            function_revision_idempotency: BTreeMap::new(),
+            function_bootstrap_idempotency: BTreeMap::new(),
         }
     }
 
@@ -487,6 +566,11 @@ impl MemoryRepository {
             project_idempotency: self.project_idempotency.clone(),
             revision_idempotency: self.revision_idempotency.clone(),
             bootstrap_idempotency: self.bootstrap_idempotency.clone(),
+            functions: self.functions.clone(),
+            function_revisions: self.function_revisions.clone(),
+            function_idempotency: self.function_idempotency.clone(),
+            function_revision_idempotency: self.function_revision_idempotency.clone(),
+            function_bootstrap_idempotency: self.function_bootstrap_idempotency.clone(),
         }
     }
 
@@ -510,6 +594,11 @@ impl MemoryRepository {
         restored.project_idempotency = snapshot.project_idempotency;
         restored.revision_idempotency = snapshot.revision_idempotency;
         restored.bootstrap_idempotency = snapshot.bootstrap_idempotency;
+        restored.functions = snapshot.functions;
+        restored.function_revisions = snapshot.function_revisions;
+        restored.function_idempotency = snapshot.function_idempotency;
+        restored.function_revision_idempotency = snapshot.function_revision_idempotency;
+        restored.function_bootstrap_idempotency = snapshot.function_bootstrap_idempotency;
         for service in restored.services.values() {
             let key = (service.spec.project.clone(), service.metadata.name.clone());
             if restored
@@ -531,6 +620,16 @@ impl MemoryRepository {
                 if !restored.ports.insert((placement.node_id.clone(), *port)) {
                     return Err(StoreError::CorruptSnapshot);
                 }
+            }
+        }
+        for function in restored.functions.values() {
+            let key = (
+                function.spec.project_id.clone(),
+                function.metadata.name.clone(),
+            );
+            let id = FunctionId(function.metadata.id.0.clone());
+            if restored.function_names.insert(key, id).is_some() {
+                return Err(StoreError::CorruptSnapshot);
             }
         }
         Ok(restored)
@@ -603,6 +702,270 @@ impl MemoryRepository {
 }
 
 impl ControlRepository for MemoryRepository {
+    fn create_function_with_revision(
+        &mut self,
+        mut function: Function,
+        mut revision: FunctionRevision,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<(Function, FunctionRevision), StoreError> {
+        self.check_available()?;
+        check_key(idempotency_key)?;
+        validate_function_bootstrap(&function, &revision)?;
+        check_actor(actor)?;
+        let fingerprint = function_bootstrap_fingerprint(&function, &revision)?;
+        if let Some(previous) = self.function_bootstrap_idempotency.get(idempotency_key) {
+            return if previous.fingerprint == fingerprint {
+                Ok((previous.function.clone(), previous.revision.clone()))
+            } else {
+                Err(StoreError::IdempotencyMismatch)
+            };
+        }
+        let project = self
+            .projects
+            .get(&function.spec.project_id)
+            .cloned()
+            .ok_or(StoreError::NotFound)?;
+        enforce_memory_artifact_quota(
+            self,
+            &project,
+            Some((&revision.release_digest, revision.artifact_size_bytes)),
+        )?;
+        let name_key = (
+            function.spec.project_id.clone(),
+            function.metadata.name.clone(),
+        );
+        if self.function_names.contains_key(&name_key) {
+            return Err(StoreError::AlreadyExists);
+        }
+        let function_id = FunctionId(format!("function-{:016x}", self.next_resource_id));
+        self.next_resource_id = self
+            .next_resource_id
+            .checked_add(1)
+            .ok_or(StoreError::Exhausted)?;
+        let revision_id =
+            FunctionRevisionId(format!("function-revision-{:016x}", self.next_resource_id));
+        self.next_resource_id = self
+            .next_resource_id
+            .checked_add(1)
+            .ok_or(StoreError::Exhausted)?;
+        function.metadata.id = ResourceId(function_id.0.clone());
+        revision.metadata.id = ResourceId(revision_id.0.clone());
+        function.spec.revision_id = revision_id.clone();
+        revision.function_id = function_id.clone();
+        function.metadata.resource_version = self.allocate_version()?;
+        revision.metadata.resource_version = self.allocate_version()?;
+        function.metadata.generation = 1;
+        revision.metadata.generation = 1;
+        self.commit_resource_event(
+            function.metadata.id.clone(),
+            function.metadata.resource_version,
+            "function.created",
+            actor,
+        )?;
+        self.commit_resource_event(
+            revision.metadata.id.clone(),
+            revision.metadata.resource_version,
+            "function_revision.created",
+            actor,
+        )?;
+        self.function_names.insert(name_key, function_id.clone());
+        self.functions.insert(function_id, function.clone());
+        self.function_revisions
+            .insert(revision_id, revision.clone());
+        self.function_bootstrap_idempotency.insert(
+            idempotency_key.to_owned(),
+            FunctionBootstrapIdempotencyResult {
+                fingerprint,
+                function: function.clone(),
+                revision: revision.clone(),
+            },
+        );
+        Ok((function, revision))
+    }
+
+    fn create_function_revision_idempotent(
+        &mut self,
+        mut revision: FunctionRevision,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<FunctionRevision, StoreError> {
+        self.check_available()?;
+        check_key(idempotency_key)?;
+        validate_function_revision_create(&revision)?;
+        check_actor(actor)?;
+        let fingerprint = function_revision_fingerprint(&revision)?;
+        if let Some(previous) = self.function_revision_idempotency.get(idempotency_key) {
+            return if previous.fingerprint == fingerprint {
+                Ok(previous.revision.clone())
+            } else {
+                Err(StoreError::IdempotencyMismatch)
+            };
+        }
+        let project_id = self
+            .functions
+            .get(&revision.function_id)
+            .ok_or(StoreError::NotFound)?
+            .spec
+            .project_id
+            .clone();
+        let project = self
+            .projects
+            .get(&project_id)
+            .cloned()
+            .ok_or(StoreError::NotFound)?;
+        enforce_memory_artifact_quota(
+            self,
+            &project,
+            Some((&revision.release_digest, revision.artifact_size_bytes)),
+        )?;
+        revision.metadata.id =
+            ResourceId(format!("function-revision-{:016x}", self.next_resource_id));
+        self.next_resource_id = self
+            .next_resource_id
+            .checked_add(1)
+            .ok_or(StoreError::Exhausted)?;
+        revision.metadata.resource_version = self.allocate_version()?;
+        revision.metadata.generation = 1;
+        self.commit_resource_event(
+            revision.metadata.id.clone(),
+            revision.metadata.resource_version,
+            "function_revision.created",
+            actor,
+        )?;
+        let id = FunctionRevisionId(revision.metadata.id.0.clone());
+        self.function_revisions.insert(id, revision.clone());
+        self.function_revision_idempotency.insert(
+            idempotency_key.to_owned(),
+            FunctionRevisionIdempotencyResult {
+                fingerprint,
+                revision: revision.clone(),
+            },
+        );
+        Ok(revision)
+    }
+
+    fn update_function(
+        &mut self,
+        mut function: Function,
+        expected: ResourceVersion,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Function, StoreError> {
+        self.check_available()?;
+        check_key(idempotency_key)?;
+        validate_function_update(&function)?;
+        check_actor(actor)?;
+        let fingerprint = function_fingerprint(&function)?;
+        if let Some(previous) = self.function_idempotency.get(idempotency_key) {
+            return if previous.fingerprint == fingerprint {
+                Ok(previous.function.clone())
+            } else {
+                Err(StoreError::IdempotencyMismatch)
+            };
+        }
+        let id = FunctionId(function.metadata.id.0.clone());
+        let current = self.functions.get(&id).ok_or(StoreError::NotFound)?;
+        if current.metadata.resource_version != expected {
+            return Err(StoreError::Conflict);
+        }
+        if current.metadata.name != function.metadata.name
+            || current.spec.project_id != function.spec.project_id
+            || current.status != function.status
+        {
+            return Err(StoreError::ImmutableField);
+        }
+        let revision = self
+            .function_revisions
+            .get(&function.spec.revision_id)
+            .ok_or(StoreError::NotFound)?;
+        if revision.function_id != id {
+            return Err(StoreError::NotFound);
+        }
+        function.metadata.generation = current
+            .metadata
+            .generation
+            .checked_add(1)
+            .ok_or(StoreError::Exhausted)?;
+        function.metadata.resource_version = self.allocate_version()?;
+        self.commit_resource_event(
+            function.metadata.id.clone(),
+            function.metadata.resource_version,
+            "function.updated",
+            actor,
+        )?;
+        self.functions.insert(id, function.clone());
+        self.function_idempotency.insert(
+            idempotency_key.to_owned(),
+            FunctionIdempotencyResult {
+                fingerprint,
+                function: function.clone(),
+            },
+        );
+        Ok(function)
+    }
+
+    fn function(&self, id: &ResourceId) -> Result<Option<Function>, StoreError> {
+        self.check_available()?;
+        Ok(self.functions.get(&FunctionId(id.0.clone())).cloned())
+    }
+
+    fn list_functions(
+        &self,
+        project: &ProjectId,
+        after: Option<&ResourceId>,
+        limit: usize,
+    ) -> Result<Vec<Function>, StoreError> {
+        self.check_available()?;
+        if !(1..=1_000).contains(&limit) {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok(self
+            .functions
+            .iter()
+            .filter(|(id, function)| {
+                function.spec.project_id == *project && after.is_none_or(|cursor| id.0 > cursor.0)
+            })
+            .take(limit)
+            .map(|(_, function)| function.clone())
+            .collect())
+    }
+
+    fn function_revision(&self, id: &ResourceId) -> Result<Option<FunctionRevision>, StoreError> {
+        self.check_available()?;
+        Ok(self
+            .function_revisions
+            .get(&FunctionRevisionId(id.0.clone()))
+            .cloned())
+    }
+
+    fn list_function_revisions(
+        &self,
+        project: &ProjectId,
+        function: Option<&FunctionId>,
+        after: Option<&ResourceId>,
+        limit: usize,
+    ) -> Result<Vec<FunctionRevision>, StoreError> {
+        self.check_available()?;
+        if !(1..=1_000).contains(&limit) {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok(self
+            .function_revisions
+            .iter()
+            .filter(|(id, revision)| {
+                after.is_none_or(|cursor| id.0 > cursor.0)
+                    && function.is_none_or(|function| revision.function_id == *function)
+                    && self
+                        .functions
+                        .get(&revision.function_id)
+                        .is_some_and(|parent| parent.spec.project_id == *project)
+            })
+            .take(limit)
+            .map(|(_, revision)| revision.clone())
+            .collect())
+    }
+
     fn create_service_with_revision(
         &mut self,
         mut service: Service,
@@ -967,6 +1330,15 @@ impl ControlRepository for MemoryRepository {
                             .get(&ResourceId(revision.service_id.0.clone()))
                     })
                     .is_some_and(|service| service.spec.project == *project)
+                || self
+                    .functions
+                    .get(&FunctionId(event.resource_id.0.clone()))
+                    .is_some_and(|function| function.spec.project_id == *project)
+                || self
+                    .function_revisions
+                    .get(&FunctionRevisionId(event.resource_id.0.clone()))
+                    .and_then(|revision| self.functions.get(&revision.function_id))
+                    .is_some_and(|function| function.spec.project_id == *project)
         });
         Ok(WatchBatch::Events(
             project_events
@@ -1389,7 +1761,25 @@ fn enforce_memory_artifact_quota(
                 )
             })
     });
-    enforce_artifact_quota(project, service_artifacts.chain(candidate))
+    let function_artifacts = repository
+        .function_revisions
+        .values()
+        .filter_map(|revision| {
+            repository
+                .functions
+                .get(&revision.function_id)
+                .filter(|function| function.spec.project_id.0 == project.metadata.id.0)
+                .map(|_| {
+                    (
+                        revision.release_digest.as_str(),
+                        revision.artifact_size_bytes,
+                    )
+                })
+        });
+    enforce_artifact_quota(
+        project,
+        service_artifacts.chain(function_artifacts).chain(candidate),
+    )
 }
 
 fn service_has_active_rollout(service: &Service) -> bool {
@@ -1605,6 +1995,104 @@ fn bootstrap_fingerprint(service: &Service, revision: &Revision) -> Result<Strin
         1_u8,
         service_fingerprint(service)?,
         revision_fingerprint(revision)?,
+    ))
+    .map_err(|_| StoreError::InvalidInput)
+}
+
+fn validate_function_bootstrap(
+    function: &Function,
+    revision: &FunctionRevision,
+) -> Result<(), StoreError> {
+    if !function.metadata.id.0.is_empty()
+        || function.metadata.resource_version.0 != 0
+        || function.metadata.generation > 1
+        || function.status != Default::default()
+        || !function.spec.revision_id.0.is_empty()
+        || !revision.metadata.id.0.is_empty()
+        || revision.metadata.resource_version.0 != 0
+        || revision.metadata.generation > 1
+        || !revision.function_id.0.is_empty()
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    validate_function_metadata_and_spec(function, false)?;
+    let mut linked = revision.clone();
+    linked.function_id = FunctionId("pending-function".into());
+    validate_function_revision_common(&linked)
+}
+
+fn validate_function_update(function: &Function) -> Result<(), StoreError> {
+    if !valid_simple(&function.metadata.id.0) || function.metadata.resource_version.0 == 0 {
+        return Err(StoreError::InvalidInput);
+    }
+    validate_function_common(function)
+}
+
+fn validate_function_common(function: &Function) -> Result<(), StoreError> {
+    validate_function_metadata_and_spec(function, true)
+}
+
+fn validate_function_metadata_and_spec(
+    function: &Function,
+    require_revision: bool,
+) -> Result<(), StoreError> {
+    if !valid_simple(&function.metadata.name)
+        || function.metadata.name.len() > 128
+        || !valid_simple(&function.spec.project_id.0)
+        || (require_revision && !valid_simple(&function.spec.revision_id.0))
+        || (!require_revision && !function.spec.revision_id.0.is_empty())
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    function
+        .spec
+        .validate()
+        .map_err(|_| StoreError::InvalidInput)
+}
+
+fn validate_function_revision_create(revision: &FunctionRevision) -> Result<(), StoreError> {
+    if !revision.metadata.id.0.is_empty()
+        || revision.metadata.resource_version.0 != 0
+        || revision.metadata.generation > 1
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    validate_function_revision_common(revision)
+}
+
+fn validate_function_revision_common(revision: &FunctionRevision) -> Result<(), StoreError> {
+    if !valid_simple(&revision.metadata.name)
+        || revision.metadata.name.len() > 128
+        || !valid_simple(&revision.function_id.0)
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    revision.validate().map_err(|_| StoreError::InvalidInput)
+}
+
+fn function_fingerprint(function: &Function) -> Result<String, StoreError> {
+    serde_json::to_string(&(
+        1_u8,
+        &function.metadata.id,
+        &function.metadata.name,
+        &function.spec,
+        &function.status,
+    ))
+    .map_err(|_| StoreError::InvalidInput)
+}
+
+fn function_revision_fingerprint(revision: &FunctionRevision) -> Result<String, StoreError> {
+    serde_json::to_string(&(1_u8, revision)).map_err(|_| StoreError::InvalidInput)
+}
+
+fn function_bootstrap_fingerprint(
+    function: &Function,
+    revision: &FunctionRevision,
+) -> Result<String, StoreError> {
+    serde_json::to_string(&(
+        1_u8,
+        function_fingerprint(function)?,
+        function_revision_fingerprint(revision)?,
     ))
     .map_err(|_| StoreError::InvalidInput)
 }

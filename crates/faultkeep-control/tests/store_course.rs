@@ -1,5 +1,6 @@
-//! Stage tests: revisions, artifact quotas and project watches.
+//! Stage tests: revisions, functions, artifact quotas and project watches.
 
+use faultkeep_control::function_model::*;
 use faultkeep_control::model::*;
 use faultkeep_control::store::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -650,4 +651,121 @@ fn migrations_are_forward_ordered_and_restore_invertible() {
         assert_eq!(path.len(), POSTGRES_MIGRATIONS.len() - current);
     }
     assert_eq!(migration_path(999), Err(StoreError::UnsupportedSchema));
+}
+
+fn function_pair(project_id: &ProjectId, name: &str) -> (Function, FunctionRevision) {
+    let function = Function {
+        metadata: ObjectMeta {
+            id: ResourceId(String::new()),
+            resource_version: ResourceVersion(0),
+            generation: 1,
+            name: name.into(),
+        },
+        spec: FunctionSpec {
+            project_id: project_id.clone(),
+            revision_id: FunctionRevisionId(String::new()),
+            min_instances: 0,
+            max_instances: 4,
+            max_concurrency_per_instance: 2,
+            queue_limit: 16,
+            in_flight_limit: 8,
+            cold_start_timeout_ms: 5_000,
+            idle_hysteresis_ms: 30_000,
+        },
+        status: FunctionStatus::default(),
+    };
+    let revision = FunctionRevision {
+        metadata: ObjectMeta {
+            id: ResourceId(String::new()),
+            resource_version: ResourceVersion(0),
+            generation: 1,
+            name: format!("{name}-v1"),
+        },
+        function_id: FunctionId(String::new()),
+        release_digest: "cd".repeat(32),
+        artifact_size_bytes: 1_024,
+        handler: "handle".into(),
+        resources: FunctionResources {
+            cpu_millis: 100,
+            memory_bytes: 1_024,
+        },
+        timeout_ms: 1_000,
+        max_concurrency: 2,
+        retry: RetryPolicy {
+            max_attempts: 3,
+            initial_backoff_ms: 100,
+            maximum_backoff_ms: 1_000,
+            jitter_ms: 25,
+        },
+        configuration_refs: Vec::new(),
+        secret_refs: Vec::new(),
+        protocol_major: 1,
+        protocol_minor: 1,
+        minimum_protocol_minor: 0,
+        max_request_bytes: 1_024,
+        max_response_bytes: 1_024,
+        maximum_age_ms: 60_000,
+        result_retention_ms: 60_000,
+    };
+    (function, revision)
+}
+
+#[test]
+fn functions_bootstrap_atomically_and_stay_project_scoped() {
+    let mut repo = repository();
+    let project = repo
+        .create_project(project("functions"), "functions-project", "operator")
+        .expect("project");
+    let project_id = ProjectId(project.metadata.id.0.clone());
+    let (function, revision) = function_pair(&project_id, "resize");
+    let (created, first) = repo
+        .create_function_with_revision(function.clone(), revision.clone(), "fn-1", "operator")
+        .expect("bootstrap");
+    assert_eq!(created.spec.revision_id.0, first.metadata.id.0);
+    assert_eq!(first.function_id.0, created.metadata.id.0);
+    assert_eq!(
+        repo.create_function_with_revision(function, revision.clone(), "fn-1", "operator"),
+        Ok((created.clone(), first.clone()))
+    );
+
+    let mut next = revision;
+    next.metadata.name = "resize-v2".into();
+    next.function_id = FunctionId(created.metadata.id.0.clone());
+    let second = repo
+        .create_function_revision_idempotent(next, "fn-rev-2", "operator")
+        .expect("second revision");
+    let mut update = created.clone();
+    update.spec.revision_id = FunctionRevisionId(second.metadata.id.0.clone());
+    let updated = repo
+        .update_function(
+            update.clone(),
+            created.metadata.resource_version,
+            "fn-update",
+            "operator",
+        )
+        .expect("switch revision");
+    assert_eq!(updated.metadata.generation, 2);
+    assert_eq!(
+        repo.update_function(
+            update,
+            created.metadata.resource_version,
+            "fn-stale",
+            "operator"
+        ),
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        repo.list_function_revisions(&project_id, None, None, 10)
+            .expect("revisions")
+            .len(),
+        2
+    );
+    assert_eq!(
+        repo.list_functions(&ProjectId("project-other".into()), None, 10),
+        Ok(Vec::new())
+    );
+    assert!(matches!(
+        repo.watch_project(&project_id, 0, 100),
+        Ok(WatchBatch::Events(events)) if events.len() == 5
+    ));
 }
