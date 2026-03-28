@@ -1,8 +1,8 @@
 //! Repository contracts, PostgreSQL schema operations, and a deterministic test store.
 
 use crate::model::{
-    DeploymentStatus, Placement, Project, ProjectId, ProjectServiceQuota, ResourceId,
-    ResourceVersion, Service,
+    DeploymentStatus, Placement, Project, ProjectArtifactQuota, ProjectId, ProjectServiceQuota,
+    ResourceId, ResourceVersion, Revision, RevisionId, Service, ServiceId,
 };
 use crate::rollout::RolloutState;
 use serde::Serialize;
@@ -188,6 +188,14 @@ pub enum WatchBatch {
 
 /// Serializable repository operations required by controllers.
 pub trait ControlRepository {
+    /// Atomically creates an initial service and its first immutable revision.
+    fn create_service_with_revision(
+        &mut self,
+        service: Service,
+        revision: Revision,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<(Service, Revision), StoreError>;
     /// Creates a top-level project exactly once for an idempotency key.
     fn create_project(
         &mut self,
@@ -212,6 +220,23 @@ pub trait ControlRepository {
         after: Option<&ResourceId>,
         limit: usize,
     ) -> Result<Vec<Project>, StoreError>;
+    /// Creates an immutable service revision exactly once.
+    fn create_revision_idempotent(
+        &mut self,
+        revision: Revision,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Revision, StoreError>;
+    /// Fetches one immutable revision.
+    fn revision(&self, id: &ResourceId) -> Result<Option<Revision>, StoreError>;
+    /// Lists project revisions, optionally restricted to one service.
+    fn list_revisions(
+        &self,
+        project: &ProjectId,
+        service: Option<&ServiceId>,
+        after: Option<&ResourceId>,
+        limit: usize,
+    ) -> Result<Vec<Revision>, StoreError>;
     /// Fetches one service by its stable identity.
     fn service(&self, id: &ResourceId) -> Result<Option<Service>, StoreError>;
     /// Lists one project page in stable resource-identity order.
@@ -221,6 +246,13 @@ pub trait ControlRepository {
         after: Option<&ResourceId>,
         limit: usize,
     ) -> Result<Vec<Service>, StoreError>;
+    /// Reads a bounded project-scoped outbox page.
+    fn watch_project(
+        &self,
+        project: &ProjectId,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<WatchBatch, StoreError>;
     /// Creates a service exactly once for an idempotency key.
     fn create_service(
         &mut self,
@@ -280,7 +312,10 @@ pub struct StoreSnapshot {
     idempotency: BTreeMap<String, IdempotencyResult>,
     oldest_retained_sequence: u64,
     next_resource_id: u64,
+    revisions: BTreeMap<RevisionId, Revision>,
     project_idempotency: BTreeMap<String, ProjectIdempotencyResult>,
+    revision_idempotency: BTreeMap<String, RevisionIdempotencyResult>,
+    bootstrap_idempotency: BTreeMap<String, BootstrapIdempotencyResult>,
 }
 
 /// Deterministic serializable repository for controller and migration tests.
@@ -304,7 +339,10 @@ pub struct MemoryRepository {
     oldest_retained_sequence: u64,
     available: bool,
     next_resource_id: u64,
+    revisions: BTreeMap<RevisionId, Revision>,
     project_idempotency: BTreeMap<String, ProjectIdempotencyResult>,
+    revision_idempotency: BTreeMap<String, RevisionIdempotencyResult>,
+    bootstrap_idempotency: BTreeMap<String, BootstrapIdempotencyResult>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -317,6 +355,19 @@ struct IdempotencyResult {
 struct ProjectIdempotencyResult {
     fingerprint: String,
     project: Project,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RevisionIdempotencyResult {
+    fingerprint: String,
+    revision: Revision,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BootstrapIdempotencyResult {
+    fingerprint: String,
+    service: Service,
+    revision: Revision,
 }
 
 impl MemoryRepository {
@@ -341,7 +392,10 @@ impl MemoryRepository {
             oldest_retained_sequence: 1,
             available: true,
             next_resource_id: 1,
+            revisions: BTreeMap::new(),
             project_idempotency: BTreeMap::new(),
+            revision_idempotency: BTreeMap::new(),
+            bootstrap_idempotency: BTreeMap::new(),
         }
     }
 
@@ -349,6 +403,45 @@ impl MemoryRepository {
     #[must_use]
     pub const fn bounds(&self) -> StoreBounds {
         self.bounds
+    }
+
+    /// Persists an immutable revision used to resolve executable assignments.
+    pub fn create_revision(
+        &mut self,
+        mut revision: Revision,
+        actor: &str,
+    ) -> Result<Revision, StoreError> {
+        self.check_available()?;
+        validate_revision(&revision)?;
+        check_actor(actor)?;
+        let project_id = self
+            .services
+            .get(&ResourceId(revision.service_id.0.clone()))
+            .ok_or(StoreError::NotFound)?
+            .spec
+            .project
+            .clone();
+        if let Some(project) = self.projects.get(&project_id).cloned() {
+            enforce_memory_artifact_quota(
+                self,
+                &project,
+                Some((&revision.artifact_digest, revision.artifact_size_bytes)),
+            )?;
+        }
+        let id = RevisionId(revision.metadata.id.0.clone());
+        if self.revisions.contains_key(&id) {
+            return Err(StoreError::AlreadyExists);
+        }
+        revision.metadata.resource_version = self.allocate_version()?;
+        revision.metadata.generation = 1;
+        self.commit_resource_event(
+            revision.metadata.id.clone(),
+            revision.metadata.resource_version,
+            "revision.created",
+            actor,
+        )?;
+        self.revisions.insert(id, revision.clone());
+        Ok(revision)
     }
 
     /// Returns committed audit entries.
@@ -390,7 +483,10 @@ impl MemoryRepository {
             idempotency: self.idempotency.clone(),
             oldest_retained_sequence: self.oldest_retained_sequence,
             next_resource_id: self.next_resource_id,
+            revisions: self.revisions.clone(),
             project_idempotency: self.project_idempotency.clone(),
+            revision_idempotency: self.revision_idempotency.clone(),
+            bootstrap_idempotency: self.bootstrap_idempotency.clone(),
         }
     }
 
@@ -410,7 +506,10 @@ impl MemoryRepository {
         restored.idempotency = snapshot.idempotency;
         restored.oldest_retained_sequence = snapshot.oldest_retained_sequence;
         restored.next_resource_id = snapshot.next_resource_id;
+        restored.revisions = snapshot.revisions;
         restored.project_idempotency = snapshot.project_idempotency;
+        restored.revision_idempotency = snapshot.revision_idempotency;
+        restored.bootstrap_idempotency = snapshot.bootstrap_idempotency;
         for service in restored.services.values() {
             let key = (service.spec.project.clone(), service.metadata.name.clone());
             if restored
@@ -504,6 +603,94 @@ impl MemoryRepository {
 }
 
 impl ControlRepository for MemoryRepository {
+    fn create_service_with_revision(
+        &mut self,
+        mut service: Service,
+        mut revision: Revision,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<(Service, Revision), StoreError> {
+        self.check_available()?;
+        check_key(idempotency_key)?;
+        validate_service_revision_bootstrap(&service, &revision)?;
+        check_actor(actor)?;
+        let fingerprint = bootstrap_fingerprint(&service, &revision)?;
+        if let Some(previous) = self.bootstrap_idempotency.get(idempotency_key) {
+            return if previous.fingerprint == fingerprint {
+                Ok((previous.service.clone(), previous.revision.clone()))
+            } else {
+                Err(StoreError::IdempotencyMismatch)
+            };
+        }
+        if !self.projects.contains_key(&service.spec.project) {
+            return Err(StoreError::NotFound);
+        }
+        let name_key = (service.spec.project.clone(), service.metadata.name.clone());
+        if self.names.contains_key(&name_key) {
+            return Err(StoreError::AlreadyExists);
+        }
+        let project = self
+            .projects
+            .get(&service.spec.project)
+            .cloned()
+            .ok_or(StoreError::NotFound)?;
+        enforce_service_quota(
+            &project,
+            self.services
+                .values()
+                .filter(|existing| existing.spec.project == service.spec.project)
+                .chain(std::iter::once(&service)),
+        )?;
+        enforce_memory_artifact_quota(
+            self,
+            &project,
+            Some((&revision.artifact_digest, revision.artifact_size_bytes)),
+        )?;
+        let service_id = ResourceId(format!("service-{:016x}", self.next_resource_id));
+        self.next_resource_id = self
+            .next_resource_id
+            .checked_add(1)
+            .ok_or(StoreError::Exhausted)?;
+        let revision_id = ResourceId(format!("revision-{:016x}", self.next_resource_id));
+        self.next_resource_id = self
+            .next_resource_id
+            .checked_add(1)
+            .ok_or(StoreError::Exhausted)?;
+        service.metadata.id = service_id.clone();
+        revision.metadata.id = revision_id.clone();
+        service.spec.revision = RevisionId(revision_id.0.clone());
+        revision.service_id = ServiceId(service_id.0.clone());
+        service.metadata.resource_version = self.allocate_version()?;
+        revision.metadata.resource_version = self.allocate_version()?;
+        service.metadata.generation = 1;
+        revision.metadata.generation = 1;
+        self.commit_resource_event(
+            service_id.clone(),
+            service.metadata.resource_version,
+            "service.created",
+            actor,
+        )?;
+        self.commit_resource_event(
+            revision_id.clone(),
+            revision.metadata.resource_version,
+            "revision.created",
+            actor,
+        )?;
+        self.names.insert(name_key, service_id.clone());
+        self.services.insert(service_id, service.clone());
+        self.revisions
+            .insert(RevisionId(revision_id.0), revision.clone());
+        self.bootstrap_idempotency.insert(
+            idempotency_key.to_owned(),
+            BootstrapIdempotencyResult {
+                fingerprint,
+                service: service.clone(),
+                revision: revision.clone(),
+            },
+        );
+        Ok((service, revision))
+    }
+
     fn create_project(
         &mut self,
         mut project: Project,
@@ -580,6 +767,7 @@ impl ControlRepository for MemoryRepository {
                 .values()
                 .filter(|service| service.spec.project.0 == project.metadata.id.0),
         )?;
+        enforce_memory_artifact_quota(self, &project, None)?;
         project.metadata.generation = current
             .metadata
             .generation
@@ -630,6 +818,97 @@ impl ControlRepository for MemoryRepository {
             .collect())
     }
 
+    fn create_revision_idempotent(
+        &mut self,
+        mut revision: Revision,
+        idempotency_key: &str,
+        actor: &str,
+    ) -> Result<Revision, StoreError> {
+        self.check_available()?;
+        check_key(idempotency_key)?;
+        validate_revision_create(&revision)?;
+        check_actor(actor)?;
+        let fingerprint = revision_fingerprint(&revision)?;
+        if let Some(previous) = self.revision_idempotency.get(idempotency_key) {
+            return if previous.fingerprint == fingerprint {
+                Ok(previous.revision.clone())
+            } else {
+                Err(StoreError::IdempotencyMismatch)
+            };
+        }
+        let project_id = self
+            .services
+            .get(&ResourceId(revision.service_id.0.clone()))
+            .ok_or(StoreError::NotFound)?
+            .spec
+            .project
+            .clone();
+        if !self.projects.is_empty() {
+            let project = self
+                .projects
+                .get(&project_id)
+                .cloned()
+                .ok_or(StoreError::NotFound)?;
+            enforce_memory_artifact_quota(
+                self,
+                &project,
+                Some((&revision.artifact_digest, revision.artifact_size_bytes)),
+            )?;
+        }
+        let version = self.allocate_version()?;
+        revision.metadata.id = ResourceId(format!("revision-{:016x}", version.0));
+        revision.metadata.resource_version = version;
+        revision.metadata.generation = 1;
+        self.commit_resource_event(
+            revision.metadata.id.clone(),
+            revision.metadata.resource_version,
+            "revision.created",
+            actor,
+        )?;
+        let id = RevisionId(revision.metadata.id.0.clone());
+        self.revisions.insert(id, revision.clone());
+        self.revision_idempotency.insert(
+            idempotency_key.to_owned(),
+            RevisionIdempotencyResult {
+                fingerprint,
+                revision: revision.clone(),
+            },
+        );
+        Ok(revision)
+    }
+
+    fn revision(&self, id: &ResourceId) -> Result<Option<Revision>, StoreError> {
+        self.check_available()?;
+        Ok(self.revisions.get(&RevisionId(id.0.clone())).cloned())
+    }
+
+    fn list_revisions(
+        &self,
+        project: &ProjectId,
+        service: Option<&ServiceId>,
+        after: Option<&ResourceId>,
+        limit: usize,
+    ) -> Result<Vec<Revision>, StoreError> {
+        self.check_available()?;
+        if !(1..=1_000).contains(&limit) {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok(self
+            .revisions
+            .values()
+            .filter(|revision| {
+                let owner = self
+                    .services
+                    .get(&ResourceId(revision.service_id.0.clone()));
+                owner.is_some_and(|owner| owner.spec.project == *project)
+                    && service.is_none_or(|id| revision.service_id == *id)
+                    && after.is_none_or(|cursor| revision.metadata.id > *cursor)
+            })
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
     fn service(&self, id: &ResourceId) -> Result<Option<Service>, StoreError> {
         self.check_available()?;
         Ok(self.services.get(id).cloned())
@@ -654,6 +933,48 @@ impl ControlRepository for MemoryRepository {
             .take(limit)
             .map(|(_, service)| service.clone())
             .collect())
+    }
+
+    fn watch_project(
+        &self,
+        project: &ProjectId,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<WatchBatch, StoreError> {
+        self.check_available()?;
+        if !(1..=1_000).contains(&limit) {
+            return Err(StoreError::InvalidInput);
+        }
+        if after_sequence.saturating_add(1) < self.oldest_retained_sequence {
+            return Ok(WatchBatch::SnapshotRequired {
+                oldest_available: self.oldest_retained_sequence,
+                current: self.next_sequence.saturating_sub(1),
+            });
+        }
+        let project_events = self.outbox.iter().filter(|event| {
+            self.projects
+                .get(&ProjectId(event.resource_id.0.clone()))
+                .is_some_and(|stored| stored.metadata.id.0 == project.0)
+                || self
+                    .services
+                    .get(&event.resource_id)
+                    .is_some_and(|service| service.spec.project == *project)
+                || self
+                    .revisions
+                    .get(&RevisionId(event.resource_id.0.clone()))
+                    .and_then(|revision| {
+                        self.services
+                            .get(&ResourceId(revision.service_id.0.clone()))
+                    })
+                    .is_some_and(|service| service.spec.project == *project)
+        });
+        Ok(WatchBatch::Events(
+            project_events
+                .filter(|event| event.sequence > after_sequence)
+                .take(limit)
+                .cloned()
+                .collect(),
+        ))
     }
 
     fn create_service(
@@ -1004,6 +1325,73 @@ impl ServiceQuotaUsage {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ArtifactQuotaUsage {
+    artifacts: u64,
+    cache_bytes: u64,
+}
+
+impl ArtifactQuotaUsage {
+    const fn fits(self, quota: ProjectArtifactQuota) -> bool {
+        self.artifacts <= quota.artifacts && self.cache_bytes <= quota.cache_bytes
+    }
+}
+
+fn enforce_artifact_quota<'a>(
+    project: &Project,
+    artifacts: impl IntoIterator<Item = (&'a str, u64)>,
+) -> Result<(), StoreError> {
+    let Some(quota) = project.spec.artifact_quota else {
+        return Ok(());
+    };
+    let mut distinct = BTreeMap::new();
+    let mut usage = ArtifactQuotaUsage::default();
+    for (digest, size) in artifacts {
+        if size == 0 || !valid_sha256(digest) {
+            return Err(StoreError::CorruptSnapshot);
+        }
+        match distinct.get(digest) {
+            Some(existing) if *existing != size => return Err(StoreError::InvalidInput),
+            Some(_) => continue,
+            None => {
+                distinct.insert(digest, size);
+                usage.artifacts = usage
+                    .artifacts
+                    .checked_add(1)
+                    .ok_or(StoreError::Exhausted)?;
+                usage.cache_bytes = usage
+                    .cache_bytes
+                    .checked_add(size)
+                    .ok_or(StoreError::Exhausted)?;
+                if !usage.fits(quota) {
+                    return Err(StoreError::QuotaExceeded);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn enforce_memory_artifact_quota(
+    repository: &MemoryRepository,
+    project: &Project,
+    candidate: Option<(&str, u64)>,
+) -> Result<(), StoreError> {
+    let service_artifacts = repository.revisions.values().filter_map(|revision| {
+        repository
+            .services
+            .get(&ResourceId(revision.service_id.0.clone()))
+            .filter(|service| service.spec.project.0 == project.metadata.id.0)
+            .map(|_| {
+                (
+                    revision.artifact_digest.as_str(),
+                    revision.artifact_size_bytes,
+                )
+            })
+    });
+    enforce_artifact_quota(project, service_artifacts.chain(candidate))
+}
+
 fn service_has_active_rollout(service: &Service) -> bool {
     match service
         .status
@@ -1066,6 +1454,31 @@ fn validate_project_create(project: &Project) -> Result<(), StoreError> {
     validate_project_common(project)
 }
 
+fn validate_service_revision_bootstrap(
+    service: &Service,
+    revision: &Revision,
+) -> Result<(), StoreError> {
+    service
+        .spec
+        .validate()
+        .map_err(|_| StoreError::InvalidInput)?;
+    if !service.metadata.id.0.is_empty()
+        || service.metadata.resource_version.0 != 0
+        || service.metadata.generation > 1
+        || service.status != DeploymentStatus::default()
+        || !service.spec.revision.0.is_empty()
+        || !revision.metadata.id.0.is_empty()
+        || revision.metadata.resource_version.0 != 0
+        || revision.metadata.generation > 1
+        || !revision.service_id.0.is_empty()
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    let mut linked = revision.clone();
+    linked.service_id = ServiceId("pending-service".into());
+    validate_revision_common(&linked)
+}
+
 fn validate_project_update(project: &Project) -> Result<(), StoreError> {
     if !valid_simple(&project.metadata.id.0) || project.metadata.resource_version.0 == 0 {
         return Err(StoreError::InvalidInput);
@@ -1105,11 +1518,50 @@ fn validate_project_common(project: &Project) -> Result<(), StoreError> {
     }
 }
 
+fn validate_revision_create(revision: &Revision) -> Result<(), StoreError> {
+    if !revision.metadata.id.0.is_empty()
+        || revision.metadata.resource_version.0 != 0
+        || revision.metadata.generation > 1
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    validate_revision_common(revision)
+}
+
+fn validate_revision(revision: &Revision) -> Result<(), StoreError> {
+    if !valid_simple(&revision.metadata.id.0) {
+        return Err(StoreError::InvalidInput);
+    }
+    validate_revision_common(revision)
+}
+
+fn validate_revision_common(revision: &Revision) -> Result<(), StoreError> {
+    if !valid_simple(&revision.metadata.name)
+        || !valid_simple(&revision.service_id.0)
+        || !valid_sha256(&revision.artifact_digest)
+        || revision.artifact_size_bytes == 0
+        || revision.config_schema.is_empty()
+        || revision.config_schema.len() > 256
+        || revision.protocol_major == 0
+    {
+        Err(StoreError::InvalidInput)
+    } else {
+        Ok(())
+    }
+}
+
 fn valid_simple(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn service_fingerprint(service: &Service) -> Result<String, StoreError> {
@@ -1133,6 +1585,28 @@ fn service_fingerprint(service: &Service) -> Result<String, StoreError> {
 fn project_fingerprint(project: &Project) -> Result<String, StoreError> {
     serde_json::to_string(&(1_u8, &project.metadata.name, &project.spec, &project.status))
         .map_err(|_| StoreError::InvalidInput)
+}
+
+fn revision_fingerprint(revision: &Revision) -> Result<String, StoreError> {
+    serde_json::to_string(&(
+        1_u8,
+        &revision.metadata.name,
+        &revision.service_id,
+        &revision.artifact_digest,
+        &revision.config_schema,
+        revision.protocol_major,
+        revision.minimum_protocol_minor,
+    ))
+    .map_err(|_| StoreError::InvalidInput)
+}
+
+fn bootstrap_fingerprint(service: &Service, revision: &Revision) -> Result<String, StoreError> {
+    serde_json::to_string(&(
+        1_u8,
+        service_fingerprint(service)?,
+        revision_fingerprint(revision)?,
+    ))
+    .map_err(|_| StoreError::InvalidInput)
 }
 
 /// Repository failure with distinct retry/fencing semantics.

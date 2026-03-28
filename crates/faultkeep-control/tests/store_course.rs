@@ -1,4 +1,4 @@
-//! Stage tests: projects, service quotas, backup and restore.
+//! Stage tests: revisions, artifact quotas and project watches.
 
 use faultkeep_control::model::*;
 use faultkeep_control::store::*;
@@ -58,6 +58,23 @@ fn project(name: &str) -> Project {
         },
         spec: ProjectSpec::default(),
         status: ProjectStatus::default(),
+    }
+}
+
+fn revision(service_id: &ResourceId, name: &str) -> Revision {
+    Revision {
+        metadata: ObjectMeta {
+            id: ResourceId(String::new()),
+            resource_version: ResourceVersion(0),
+            generation: 1,
+            name: name.into(),
+        },
+        service_id: ServiceId(service_id.0.clone()),
+        artifact_digest: "ab".repeat(32),
+        artifact_size_bytes: 1_024,
+        config_schema: "schema-v1".into(),
+        protocol_major: 1,
+        minimum_protocol_minor: 0,
     }
 }
 
@@ -248,7 +265,44 @@ fn outbox_gap_requires_snapshot_and_backup_restores_cleanly() {
 }
 
 #[test]
-fn projects_are_idempotent_scoped_and_quota_bound_services() {
+fn project_reads_are_filtered_cursor_stable_and_bounded() {
+    let mut repo = repository();
+    let first = repo
+        .create_service(service("ignored-1", "alpha"), "create-alpha", "operator")
+        .expect("create alpha");
+    let second = repo
+        .create_service(service("ignored-2", "beta"), "create-beta", "operator")
+        .expect("create beta");
+    let mut foreign = service("ignored-3", "foreign");
+    foreign.spec.project = ProjectId("project-2".into());
+    repo.create_service(foreign, "create-foreign", "operator")
+        .expect("create foreign");
+
+    assert_eq!(repo.service(&first.metadata.id), Ok(Some(first.clone())));
+    assert_eq!(
+        repo.list_services(&ProjectId("project-1".into()), None, 1),
+        Ok(vec![first.clone()])
+    );
+    assert_eq!(
+        repo.list_services(&ProjectId("project-1".into()), Some(&first.metadata.id), 10),
+        Ok(vec![second])
+    );
+    assert_eq!(
+        repo.list_services(&ProjectId("project-1".into()), None, 0),
+        Err(StoreError::InvalidInput)
+    );
+    assert!(matches!(
+        repo.watch_project(&ProjectId("project-1".into()), 0, 10),
+        Ok(WatchBatch::Events(events)) if events.len() == 2
+    ));
+    assert_eq!(
+        repo.watch_project(&ProjectId("project-1".into()), 0, 1_001),
+        Err(StoreError::InvalidInput)
+    );
+}
+
+#[test]
+fn projects_and_revisions_are_idempotent_scoped_and_immutable() {
     let mut repo = repository();
     let project_one = repo
         .create_project(project("one"), "project-one", "operator")
@@ -266,8 +320,72 @@ fn projects_are_idempotent_scoped_and_quota_bound_services() {
         Ok(vec![project_two])
     );
 
-    let mut limited = project_one.clone();
-    limited.spec.service_quota = Some(ProjectServiceQuota {
+    let mut desired_service = service("ignored", "api");
+    desired_service.spec.project = ProjectId(project_one.metadata.id.0.clone());
+    let service = repo
+        .create_service(desired_service, "create-service", "operator")
+        .expect("create service");
+    let desired_revision = revision(&service.metadata.id, "v1");
+    let created = repo
+        .create_revision_idempotent(desired_revision.clone(), "create-revision", "operator")
+        .expect("create revision");
+    assert_eq!(
+        repo.create_revision_idempotent(desired_revision, "create-revision", "operator"),
+        Ok(created.clone())
+    );
+    assert_eq!(
+        repo.revision(&created.metadata.id),
+        Ok(Some(created.clone()))
+    );
+    assert_eq!(
+        repo.list_revisions(
+            &ProjectId(project_one.metadata.id.0),
+            Some(&ServiceId(service.metadata.id.0)),
+            None,
+            10
+        ),
+        Ok(vec![created])
+    );
+}
+
+#[test]
+fn initial_service_and_revision_are_cross_linked_atomically_and_replayed() {
+    let mut repo = repository();
+    let project = repo
+        .create_project(project("bootstrap"), "project-bootstrap", "operator")
+        .expect("create project");
+    let mut desired_service = service("", "api");
+    desired_service.metadata.id = ResourceId(String::new());
+    desired_service.spec.project = ProjectId(project.metadata.id.0);
+    desired_service.spec.revision = RevisionId(String::new());
+    let mut desired_revision = revision(&ResourceId(String::new()), "v1");
+    desired_revision.service_id = ServiceId(String::new());
+    let created = repo
+        .create_service_with_revision(
+            desired_service.clone(),
+            desired_revision.clone(),
+            "bootstrap-service",
+            "operator",
+        )
+        .expect("atomic bootstrap");
+    assert_eq!(created.0.spec.revision.0, created.1.metadata.id.0);
+    assert_eq!(created.1.service_id.0, created.0.metadata.id.0);
+    assert_eq!(
+        repo.create_service_with_revision(
+            desired_service,
+            desired_revision,
+            "bootstrap-service",
+            "operator"
+        ),
+        Ok(created)
+    );
+}
+
+#[test]
+fn durable_project_quota_is_consumed_by_service_mutations() {
+    let mut repo = repository();
+    let mut desired_project = project("quota");
+    desired_project.spec.service_quota = Some(ProjectServiceQuota {
         services: 1,
         replicas: 2,
         cpu_request_millis: 20,
@@ -275,24 +393,164 @@ fn projects_are_idempotent_scoped_and_quota_bound_services() {
         ports: 0,
         concurrent_rollouts: 1,
     });
-    let limited = repo
-        .update_project(
-            limited,
-            project_one.metadata.resource_version,
-            "project-one-quota",
+    let created_project = repo
+        .create_project(desired_project, "quota-project", "operator")
+        .expect("create quota project");
+    let project_id = ProjectId(created_project.metadata.id.0.clone());
+
+    let mut first = service("", "first");
+    first.spec.project = project_id.clone();
+    first.spec.revision = RevisionId(String::new());
+    let first_revision = revision(&ResourceId(String::new()), "first-v1");
+    let (first, _) = repo
+        .create_service_with_revision(first, first_revision, "quota-first", "operator")
+        .expect("first service fits");
+
+    let mut second = service("", "second");
+    second.spec.project = project_id;
+    second.spec.revision = RevisionId(String::new());
+    let second_revision = revision(&ResourceId(String::new()), "second-v1");
+    assert_eq!(
+        repo.create_service_with_revision(second, second_revision, "quota-second", "operator"),
+        Err(StoreError::QuotaExceeded)
+    );
+
+    let mut scaled = first.clone();
+    scaled.spec.replicas = 2;
+    let scaled = repo
+        .update_service(
+            scaled,
+            first.metadata.resource_version,
+            "quota-scale",
             "operator",
         )
-        .expect("set quota");
-    let project_id = ProjectId(limited.metadata.id.0.clone());
-    let mut first = service("ignored", "first");
-    first.spec.project = project_id.clone();
-    repo.create_service(first, "quota-first", "operator")
-        .expect("first service fits");
-    let mut second = service("ignored", "second");
-    second.spec.project = project_id;
+        .expect("scale to quota ceiling");
+    let mut over = scaled.clone();
+    over.spec.replicas = 3;
     assert_eq!(
-        repo.create_service(second, "quota-second", "operator"),
+        repo.update_service(
+            over,
+            scaled.metadata.resource_version,
+            "quota-over",
+            "operator"
+        ),
         Err(StoreError::QuotaExceeded)
+    );
+
+    let mut lowered = created_project.clone();
+    lowered.spec.service_quota = Some(ProjectServiceQuota {
+        replicas: 1,
+        ..lowered.spec.service_quota.expect("quota")
+    });
+    assert_eq!(
+        repo.update_project(
+            lowered,
+            created_project.metadata.resource_version,
+            "quota-lower",
+            "operator"
+        ),
+        Err(StoreError::QuotaExceeded)
+    );
+    assert_eq!(
+        repo.service(&scaled.metadata.id)
+            .expect("lookup")
+            .expect("service")
+            .spec
+            .replicas,
+        2
+    );
+}
+
+#[test]
+fn artifact_quota_deduplicates_digests_and_survives_restore() {
+    let mut repo = repository();
+    let mut desired_project = project("artifact-quota");
+    desired_project.spec.artifact_quota = Some(ProjectArtifactQuota {
+        artifacts: 1,
+        cache_bytes: 1_024,
+    });
+    let created_project = repo
+        .create_project(desired_project, "artifact-project", "operator")
+        .expect("create artifact project");
+    let mut desired_service = service("", "artifact-service");
+    desired_service.spec.project = ProjectId(created_project.metadata.id.0.clone());
+    desired_service.spec.revision = RevisionId(String::new());
+    let mut initial = revision(&ResourceId(String::new()), "artifact-v1");
+    initial.service_id = ServiceId(String::new());
+    initial.artifact_size_bytes = 700;
+    let (created_service, _) = repo
+        .create_service_with_revision(desired_service, initial, "artifact-bootstrap", "operator")
+        .expect("first digest fits");
+
+    let mut restored = MemoryRepository::restore(repo.bounds(), repo.snapshot()).expect("restore");
+    let mut duplicate = revision(&created_service.metadata.id, "artifact-v2");
+    duplicate.artifact_size_bytes = 700;
+    restored
+        .create_revision_idempotent(duplicate, "artifact-duplicate", "operator")
+        .expect("same digest is counted once");
+
+    let mut conflicting_size = revision(&created_service.metadata.id, "artifact-conflict");
+    conflicting_size.artifact_size_bytes = 701;
+    assert_eq!(
+        restored.create_revision_idempotent(conflicting_size, "artifact-conflict", "operator"),
+        Err(StoreError::InvalidInput)
+    );
+
+    let mut second_digest = revision(&created_service.metadata.id, "artifact-v3");
+    second_digest.artifact_digest = "cd".repeat(32);
+    second_digest.artifact_size_bytes = 400;
+    assert_eq!(
+        restored.create_revision_idempotent(second_digest, "artifact-second", "operator"),
+        Err(StoreError::QuotaExceeded)
+    );
+
+    let mut lowered = created_project.clone();
+    lowered.spec.artifact_quota = Some(ProjectArtifactQuota {
+        artifacts: 1,
+        cache_bytes: 699,
+    });
+    assert_eq!(
+        restored.update_project(
+            lowered,
+            created_project.metadata.resource_version,
+            "artifact-lower",
+            "operator"
+        ),
+        Err(StoreError::QuotaExceeded)
+    );
+}
+
+#[test]
+fn artifact_quota_accounting_rejects_byte_overflow() {
+    let mut repo = repository();
+    let mut desired_project = project("artifact-overflow");
+    desired_project.spec.artifact_quota = Some(ProjectArtifactQuota {
+        artifacts: 2,
+        cache_bytes: u64::MAX,
+    });
+    let created_project = repo
+        .create_project(desired_project, "artifact-overflow-project", "operator")
+        .expect("create artifact project");
+    let mut desired_service = service("", "artifact-overflow-service");
+    desired_service.spec.project = ProjectId(created_project.metadata.id.0);
+    desired_service.spec.revision = RevisionId(String::new());
+    let mut initial = revision(&ResourceId(String::new()), "artifact-overflow-v1");
+    initial.service_id = ServiceId(String::new());
+    initial.artifact_size_bytes = u64::MAX;
+    let (created_service, _) = repo
+        .create_service_with_revision(
+            desired_service,
+            initial,
+            "artifact-overflow-bootstrap",
+            "operator",
+        )
+        .expect("first artifact fits");
+    let mut second = revision(&created_service.metadata.id, "artifact-overflow-v2");
+    second.artifact_digest = "cd".repeat(32);
+    second.artifact_size_bytes = 1;
+    assert_eq!(
+        repo.create_revision_idempotent(second, "artifact-overflow-second", "operator"),
+        Err(StoreError::Exhausted)
     );
 }
 
