@@ -1,6 +1,7 @@
 //! Fenced control-plane resources, persistence contracts, identity, and scheduling.
 
 pub mod capacity;
+pub mod desired_api;
 pub mod enrollment;
 pub mod function_model;
 pub mod model;
