@@ -1,0 +1,17 @@
+schema_version = 1
+listen = "0.0.0.0:7443"
+database_url_file = "/run/credentials/faultkeep-controller.service/database-url"
+database_ca_file = "/run/credentials/faultkeep-controller.service/database-ca"
+database_reconnect_attempts = 3
+database_reconnect_backoff_ms = 250
+tls_certificate = "/etc/faultkeep/tls/controller.crt"
+tls_private_key = "/run/credentials/faultkeep-controller.service/tls-key"
+tls_client_ca = "/etc/faultkeep/tls/ca.crt"
+operator_authorization_file = "/run/credentials/faultkeep-controller.service/operator-authorization"
+control_authorization_file = "/run/credentials/faultkeep-controller.service/control-authorization"
+edge_authorization_file = "/run/credentials/faultkeep-controller.service/edge-authorization"
+controller_id_file = "/run/credentials/faultkeep-controller.service/controller-id"
+audit_sink = "journal"
+object_provider = "https://object-provider.internal:7443"
+secret_provider = "https://secret-provider.internal:7443"
+artifact_signing_key_id = "platform-artifacts-v1"
