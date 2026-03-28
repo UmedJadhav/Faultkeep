@@ -1,0 +1,23 @@
+[package]
+name = "faultkeep-functions"
+description = "Bounded trusted-function invocation and delivery state machines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+faultkeep-control.workspace = true
+faultkeep-runtime-kernel = { version = "=0.1.0", path = "../faultkeep-runtime-kernel" }
+native-tls.workspace = true
+postgres.workspace = true
+postgres-native-tls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

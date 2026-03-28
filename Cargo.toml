@@ -4,6 +4,7 @@ members = [
     "crates/faultkeep-agent",
     "crates/faultkeep-control",
     "crates/faultkeep-core",
+    "crates/faultkeep-functions",
     "crates/faultkeep-io-uring",
     "crates/faultkeep-plugin-sdk",
     "crates/faultkeep-testkit",
@@ -23,6 +24,7 @@ crossbeam-deque = "0.8.6"
 criterion = "0.5.1"
 faultkeep-io-uring = { version = "=0.0.0", path = "crates/faultkeep-io-uring" }
 faultkeep-control = { version = "=0.0.0", path = "crates/faultkeep-control" }
+faultkeep-functions = { version = "=0.0.0", path = "crates/faultkeep-functions" }
 io-uring = "0.7.15"
 loom = "0.7.2"
 nix = { version = "0.29.0", default-features = false }

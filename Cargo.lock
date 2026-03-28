@@ -739,6 +739,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "faultkeep-functions"
+version = "0.0.0"
+dependencies = [
+ "faultkeep-control",
+ "faultkeep-runtime-kernel",
+ "native-tls",
+ "postgres",
+ "postgres-native-tls",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "faultkeep-io-uring"
 version = "0.0.0"
 dependencies = [
