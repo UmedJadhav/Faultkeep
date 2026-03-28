@@ -1,7 +1,7 @@
-//! Stage tests: revisions, functions, artifact quotas and project watches.
+//! Transaction, uniqueness, recovery, and leader-fencing tests.
 
-use faultkeep_control::function_model::*;
 use faultkeep_control::model::*;
+use faultkeep_control::rollout::DurableRollout;
 use faultkeep_control::store::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -556,6 +556,67 @@ fn artifact_quota_accounting_rejects_byte_overflow() {
 }
 
 #[test]
+fn concurrent_rollout_quota_survives_restore_and_releases_on_stable_status() {
+    let mut repo = repository();
+    let mut desired_project = project("rollout-quota");
+    desired_project.spec.service_quota = Some(ProjectServiceQuota {
+        services: 2,
+        replicas: 2,
+        cpu_request_millis: 20,
+        memory_request_bytes: 200,
+        ports: 0,
+        concurrent_rollouts: 1,
+    });
+    let created_project = repo
+        .create_project(desired_project, "rollout-project", "operator")
+        .expect("create quota project");
+    let project_id = ProjectId(created_project.metadata.id.0);
+
+    let mut first = service("", "first-rollout");
+    first.spec.project = project_id.clone();
+    let first = repo
+        .create_service(first, "rollout-first", "operator")
+        .expect("reserve first rollout");
+
+    let mut restored = MemoryRepository::restore(repo.bounds(), repo.snapshot()).expect("restore");
+    let mut second = service("", "second-rollout");
+    second.spec.project = project_id;
+    assert_eq!(
+        restored.create_service(second.clone(), "rollout-second", "operator"),
+        Err(StoreError::QuotaExceeded)
+    );
+
+    let lease = restored
+        .acquire_leader("controller", 1_000, 1_000)
+        .expect("leader");
+    let stable = DeploymentStatus {
+        observed_generation: first.metadata.generation,
+        desired_replicas: first.spec.replicas,
+        assigned_replicas: first.spec.replicas,
+        ready_replicas: first.spec.replicas,
+        conditions: Vec::new(),
+        rollout: Some(DurableRollout::stable(
+            first.spec.revision.clone(),
+            first.metadata.generation,
+            1_000,
+        )),
+    };
+    restored
+        .update_service_status(
+            &first.metadata.id,
+            stable,
+            first.metadata.resource_version,
+            lease.fencing_epoch,
+            1_000,
+            "controller",
+        )
+        .expect("release first rollout");
+    restored
+        .create_service(second, "rollout-second", "operator")
+        .expect("admit second rollout");
+}
+
+#[test]
 fn stored_service_quota_without_rollout_ceiling_remains_compatible() {
     let quota: ProjectServiceQuota = serde_json::from_value(serde_json::json!({
         "services": 2,
@@ -566,6 +627,19 @@ fn stored_service_quota_without_rollout_ceiling_remains_compatible() {
     }))
     .expect("legacy quota");
     assert_eq!(quota.concurrent_rollouts, u64::MAX);
+}
+
+#[test]
+fn tls_configuration_is_explicit_and_plaintext_is_loopback_only() {
+    assert_eq!(
+        PostgresTlsConfig::new(Vec::new(), 3, 250),
+        Err(StoreError::InvalidInput)
+    );
+    let bounds = StoreBounds::new(1, 100, 0).expect("bounds");
+    assert!(matches!(
+        PostgresRepository::connect("postgres://db.internal/faultkeep", bounds),
+        Err(StoreError::InvalidInput)
+    ));
 }
 
 #[test]
@@ -653,119 +727,333 @@ fn migrations_are_forward_ordered_and_restore_invertible() {
     assert_eq!(migration_path(999), Err(StoreError::UnsupportedSchema));
 }
 
-fn function_pair(project_id: &ProjectId, name: &str) -> (Function, FunctionRevision) {
-    let function = Function {
-        metadata: ObjectMeta {
-            id: ResourceId(String::new()),
-            resource_version: ResourceVersion(0),
-            generation: 1,
-            name: name.into(),
-        },
-        spec: FunctionSpec {
-            project_id: project_id.clone(),
-            revision_id: FunctionRevisionId(String::new()),
-            min_instances: 0,
-            max_instances: 4,
-            max_concurrency_per_instance: 2,
-            queue_limit: 16,
-            in_flight_limit: 8,
-            cold_start_timeout_ms: 5_000,
-            idle_hysteresis_ms: 30_000,
-        },
-        status: FunctionStatus::default(),
-    };
-    let revision = FunctionRevision {
-        metadata: ObjectMeta {
-            id: ResourceId(String::new()),
-            resource_version: ResourceVersion(0),
-            generation: 1,
-            name: format!("{name}-v1"),
-        },
-        function_id: FunctionId(String::new()),
-        release_digest: "cd".repeat(32),
-        artifact_size_bytes: 1_024,
-        handler: "handle".into(),
-        resources: FunctionResources {
-            cpu_millis: 100,
-            memory_bytes: 1_024,
-        },
-        timeout_ms: 1_000,
-        max_concurrency: 2,
-        retry: RetryPolicy {
-            max_attempts: 3,
-            initial_backoff_ms: 100,
-            maximum_backoff_ms: 1_000,
-            jitter_ms: 25,
-        },
-        configuration_refs: Vec::new(),
-        secret_refs: Vec::new(),
-        protocol_major: 1,
-        protocol_minor: 1,
-        minimum_protocol_minor: 0,
-        max_request_bytes: 1_024,
-        max_response_bytes: 1_024,
-        maximum_age_ms: 60_000,
-        result_retention_ms: 60_000,
-    };
-    (function, revision)
+#[test]
+fn production_adapter_has_bounded_offline_validation() {
+    let bounds = StoreBounds::new(1, 100, 0).expect("bounds");
+    assert!(matches!(
+        PostgresRepository::connect("", bounds),
+        Err(StoreError::InvalidInput)
+    ));
+    let oversized = StoreBounds::new(65, 100, 0).expect("bounds");
+    assert!(matches!(
+        PostgresRepository::connect("postgres://unused", oversized),
+        Err(StoreError::InvalidInput)
+    ));
 }
 
 #[test]
-fn functions_bootstrap_atomically_and_stay_project_scoped() {
-    let mut repo = repository();
-    let project = repo
-        .create_project(project("functions"), "functions-project", "operator")
-        .expect("project");
-    let project_id = ProjectId(project.metadata.id.0.clone());
-    let (function, revision) = function_pair(&project_id, "resize");
-    let (created, first) = repo
-        .create_function_with_revision(function.clone(), revision.clone(), "fn-1", "operator")
-        .expect("bootstrap");
-    assert_eq!(created.spec.revision_id.0, first.metadata.id.0);
-    assert_eq!(first.function_id.0, created.metadata.id.0);
+#[ignore = "requires isolated PostgreSQL; run the database CI gate"]
+fn live_postgres_contract_when_configured() {
+    let database = isolated_database();
+    let url = database.url.clone();
+    let mut repository = test_repository(&url, StoreBounds::new(2, 2_000, 3).expect("bounds"))
+        .expect("connect and migrate");
+    let unique = format!("live-{}", std::process::id());
+    let created = repository
+        .create_service(
+            service("ignored", &unique),
+            &format!("create-{unique}"),
+            "test-runner",
+        )
+        .expect("create service");
+    assert!(created.metadata.id.0.starts_with("service-"));
+    assert!(created.metadata.resource_version.0 > 0);
+
+    let second_repository = test_repository(&url, StoreBounds::new(2, 2_000, 3).expect("bounds"))
+        .expect("second controller");
+    let mut first_update = created.clone();
+    first_update.spec.replicas = 2;
+    let mut second_update = created.clone();
+    second_update.spec.replicas = 3;
+    let expected = created.metadata.resource_version;
+    let first_key = format!("writer-a-{unique}");
+    let second_key = format!("writer-b-{unique}");
+    let first = std::thread::spawn(move || {
+        repository.update_service(first_update, expected, &first_key, "test-runner")
+    });
+    let second = std::thread::spawn(move || {
+        let mut repository = second_repository;
+        repository.update_service(second_update, expected, &second_key, "test-runner")
+    });
+    let outcomes = [
+        first.join().expect("writer a"),
+        second.join().expect("writer b"),
+    ];
+    assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
     assert_eq!(
-        repo.create_function_with_revision(function, revision.clone(), "fn-1", "operator"),
-        Ok((created.clone(), first.clone()))
+        outcomes
+            .iter()
+            .filter(|result| matches!(result, Err(StoreError::Conflict)))
+            .count(),
+        1
+    );
+}
+
+#[test]
+#[ignore = "requires isolated PostgreSQL; run the database CI gate"]
+fn live_postgres_rollout_quota_serializes_competing_creates() {
+    let database = isolated_database();
+    let bounds = StoreBounds::new(2, 2_000, 3).expect("bounds");
+    let mut first_repository = test_repository(&database.url, bounds).expect("first repository");
+    let second_repository = test_repository(&database.url, bounds).expect("second repository");
+    let mut desired_project = project("quota-live");
+    desired_project.spec.service_quota = Some(ProjectServiceQuota {
+        services: 2,
+        replicas: 2,
+        cpu_request_millis: 20,
+        memory_request_bytes: 200,
+        ports: 0,
+        concurrent_rollouts: 1,
+    });
+    let created_project = first_repository
+        .create_project(desired_project, "quota-live-project", "test-runner")
+        .expect("project");
+    let project_id = ProjectId(created_project.metadata.id.0);
+    let mut first_service = service("", "quota-live-first");
+    first_service.spec.project = project_id.clone();
+    let mut second_service = service("", "quota-live-second");
+    second_service.spec.project = project_id;
+
+    let first = std::thread::spawn(move || {
+        first_repository.create_service(first_service, "quota-live-first", "test-runner")
+    });
+    let second = std::thread::spawn(move || {
+        let mut repository = second_repository;
+        repository.create_service(second_service, "quota-live-second", "test-runner")
+    });
+    let outcomes = [first.join().expect("first"), second.join().expect("second")];
+    assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Err(StoreError::QuotaExceeded)))
+            .count(),
+        1
+    );
+}
+
+#[test]
+#[ignore = "requires isolated PostgreSQL; run the database CI gate"]
+fn live_postgres_artifact_quota_serializes_distinct_digests() {
+    let database = isolated_database();
+    let bounds = StoreBounds::new(2, 2_000, 3).expect("bounds");
+    let mut first_repository = test_repository(&database.url, bounds).expect("first repository");
+    let second_repository = test_repository(&database.url, bounds).expect("second repository");
+    let mut desired_project = project("artifact-quota-live");
+    desired_project.spec.artifact_quota = Some(ProjectArtifactQuota {
+        artifacts: 1,
+        cache_bytes: 1_024,
+    });
+    let created_project = first_repository
+        .create_project(desired_project, "artifact-live-project", "test-runner")
+        .expect("project");
+    let project_id = ProjectId(created_project.metadata.id.0.clone());
+    let mut desired_service = service("", "artifact-live-service");
+    desired_service.spec.project = project_id.clone();
+    let created_service = first_repository
+        .create_service(desired_service, "artifact-live-service", "test-runner")
+        .expect("service");
+    let mut first_revision = revision(&created_service.metadata.id, "artifact-live-first");
+    first_revision.artifact_digest = "aa".repeat(32);
+    first_revision.artifact_size_bytes = 600;
+    let mut second_revision = revision(&created_service.metadata.id, "artifact-live-second");
+    second_revision.artifact_digest = "bb".repeat(32);
+    second_revision.artifact_size_bytes = 600;
+
+    let first = std::thread::spawn(move || {
+        first_repository.create_revision_idempotent(
+            first_revision,
+            "artifact-live-first",
+            "test-runner",
+        )
+    });
+    let second = std::thread::spawn(move || {
+        let mut repository = second_repository;
+        repository.create_revision_idempotent(
+            second_revision,
+            "artifact-live-second",
+            "test-runner",
+        )
+    });
+    let outcomes = [first.join().expect("first"), second.join().expect("second")];
+    assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Err(StoreError::QuotaExceeded)))
+            .count(),
+        1
     );
 
-    let mut next = revision;
-    next.metadata.name = "resize-v2".into();
-    next.function_id = FunctionId(created.metadata.id.0.clone());
-    let second = repo
-        .create_function_revision_idempotent(next, "fn-rev-2", "operator")
-        .expect("second revision");
-    let mut update = created.clone();
-    update.spec.revision_id = FunctionRevisionId(second.metadata.id.0.clone());
-    let updated = repo
-        .update_function(
-            update.clone(),
-            created.metadata.resource_version,
-            "fn-update",
-            "operator",
-        )
-        .expect("switch revision");
-    assert_eq!(updated.metadata.generation, 2);
+    let restarted = test_repository(&database.url, bounds).expect("restarted repository");
     assert_eq!(
-        repo.update_function(
-            update,
-            created.metadata.resource_version,
-            "fn-stale",
-            "operator"
-        ),
-        Err(StoreError::Conflict)
-    );
-    assert_eq!(
-        repo.list_function_revisions(&project_id, None, None, 10)
-            .expect("revisions")
+        restarted
+            .list_revisions(&project_id, None, None, 10)
+            .expect("durable revisions")
             .len(),
-        2
+        1
+    );
+}
+
+#[test]
+#[ignore = "requires isolated PostgreSQL; run the database CI gate"]
+fn live_postgres_leadership_uses_database_clock_and_monotonic_epochs() {
+    let database = isolated_database();
+    let url = database.url.clone();
+    let bounds = StoreBounds::new(1, 2_000, 3).unwrap();
+    let mut first = test_repository(&url, bounds).unwrap();
+    let mut second = test_repository(&url, bounds).unwrap();
+    let lease = first.acquire_leader("clock-test-a", 0, 100).unwrap();
+    assert!(lease.expires_at_ms > 1_000_000_000_000);
+    assert_eq!(
+        first
+            .acquire_leader("clock-test-a", 0, 100)
+            .unwrap()
+            .fencing_epoch,
+        lease.fencing_epoch
     );
     assert_eq!(
-        repo.list_functions(&ProjectId("project-other".into()), None, 10),
-        Ok(Vec::new())
+        second.acquire_leader("clock-test-b", u64::MAX, 100),
+        Err(StoreError::LeaseHeld)
     );
-    assert!(matches!(
-        repo.watch_project(&project_id, 0, 100),
-        Ok(WatchBatch::Events(events)) if events.len() == 5
-    ));
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(
+        second
+            .acquire_leader("clock-test-b", 0, 100)
+            .unwrap()
+            .fencing_epoch
+            > lease.fencing_epoch
+    );
+}
+
+#[test]
+#[ignore = "requires isolated PostgreSQL; run the database CI gate"]
+fn live_postgres_operation_retry_lookup_and_cancel_are_scoped() {
+    let database = isolated_database();
+    let mut repository = test_repository(
+        &database.url,
+        StoreBounds::new(1, 2_000, 3).expect("bounds"),
+    )
+    .expect("repository");
+    repository
+        .acquire_leader("operation-controller", 0, 30_000)
+        .expect("leader");
+    let command = DurableControlCommand::Acceptance {
+        name: "bootstrap".into(),
+        parameters: BTreeMap::from([
+            ("controller-members".into(), "controller-1".into()),
+            ("node-members".into(), "node-1".into()),
+            ("service-ids".into(), "service-1".into()),
+            ("store-target".into(), "control-primary".into()),
+        ]),
+    };
+    let accepted = repository
+        .submit_control_command(
+            "operation-controller",
+            "operator-1",
+            "operation-1",
+            &command,
+        )
+        .expect("accepted");
+    assert_eq!(accepted.state, DurableCommandState::Accepted);
+    assert_eq!(accepted.operation_id, "operation-1");
+    assert!(accepted.project_id.is_none());
+    assert_eq!(accepted.payload_fingerprint.len(), 64);
+    assert_eq!(
+        repository
+            .submit_control_command(
+                "operation-controller",
+                "operator-1",
+                "operation-1",
+                &command,
+            )
+            .expect("lost response retry"),
+        accepted
+    );
+    assert_eq!(
+        repository
+            .control_operation("operator-1", None, "operation-1")
+            .expect("lookup"),
+        accepted
+    );
+    assert_eq!(
+        repository.control_operation("operator-2", None, "operation-1"),
+        Err(StoreError::NotFound)
+    );
+    let cancelled = repository
+        .cancel_control_operation("operation-controller", "operator-1", None, "operation-1")
+        .expect("cancel");
+    assert_eq!(cancelled.state, DurableCommandState::Cancelled);
+    assert_eq!(
+        repository
+            .cancel_control_operation("operation-controller", "operator-1", None, "operation-1",)
+            .expect("idempotent cancel"),
+        cancelled
+    );
+}
+
+struct TestDatabase {
+    url: String,
+    base: String,
+    schema: String,
+}
+fn isolated_database() -> TestDatabase {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::var("FAULTKEEP_TEST_POSTGRES_URL").expect("database URL required");
+    assert!(
+        base.starts_with("postgres://") || base.starts_with("postgresql://"),
+        "test requires URL form"
+    );
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!(
+        "test_{}_{}_{}",
+        std::process::id(),
+        nonce,
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut client = test_database_client(&base);
+    client
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .expect("isolated schema");
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let url = format!("{base}{separator}options=-csearch_path%3D{schema}");
+    TestDatabase { url, base, schema }
+}
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        let result = test_database_client(&self.base)
+            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema));
+        if !std::thread::panicking() {
+            result.expect("test database cleanup");
+        }
+    }
+}
+
+fn test_database_client(url: &str) -> postgres::Client {
+    let Ok(ca_path) = std::env::var("FAULTKEEP_TEST_POSTGRES_CA") else {
+        return postgres::Client::connect(url, postgres::NoTls).expect("test database connect");
+    };
+    let ca = std::fs::read(ca_path).expect("test database CA");
+    let certificate = native_tls::Certificate::from_pem(&ca).expect("test database CA PEM");
+    let mut builder = native_tls::TlsConnector::builder();
+    builder.add_root_certificate(certificate);
+    let connector = builder.build().expect("test database TLS connector");
+    let mut config: postgres::Config = url.parse().expect("test database URL");
+    config.ssl_mode(postgres::config::SslMode::Require);
+    config
+        .connect(postgres_native_tls::MakeTlsConnector::new(connector))
+        .expect("TLS test database connect")
+}
+
+fn test_repository(url: &str, bounds: StoreBounds) -> Result<PostgresRepository, StoreError> {
+    let Ok(ca_path) = std::env::var("FAULTKEEP_TEST_POSTGRES_CA") else {
+        return PostgresRepository::connect(url, bounds);
+    };
+    let ca = std::fs::read(ca_path).expect("test database CA");
+    let tls = PostgresTlsConfig::new(ca, 3, 50).expect("test database TLS configuration");
+    PostgresRepository::connect_tls(url, bounds, tls)
 }
