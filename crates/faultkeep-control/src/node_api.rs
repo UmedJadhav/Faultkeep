@@ -313,29 +313,97 @@ pub trait NodeRepository {
         request: &NodeHeartbeatRequest,
         now_ms: u64,
     ) -> Result<NodeHeartbeatResponse, StoreError>;
+}
 
-    fn watch_node_assignments(
-        &mut self,
-        holder: &str,
-        peer: &AuthenticatedNodePeer,
-        request: &AssignmentWatchRequest,
-        providers: &NodeProviderEndpoints,
-        now_ms: u64,
-    ) -> Result<AssignmentWatchResponse, StoreError>;
+pub(crate) fn valid_identity(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
 
-    fn report_node_assignments(
-        &mut self,
-        holder: &str,
-        peer: &AuthenticatedNodePeer,
-        request: &AssignmentReportRequest,
-        now_ms: u64,
-    ) -> Result<AssignmentReportResponse, StoreError>;
+pub(crate) fn valid_labels(labels: &BTreeMap<String, String>) -> bool {
+    labels.len() <= 128
+        && labels.iter().all(|(key, value)| {
+            valid_identity(key)
+                && !value.is_empty()
+                && value.len() <= 256
+                && !value.contains(['\0', '\n', '\r'])
+        })
+}
 
-    fn watch_ready_endpoints(
-        &mut self,
-        holder: &str,
-        projects: &BTreeSet<ProjectId>,
-        request: &EndpointWatchRequest,
-        now_ms: u64,
-    ) -> Result<EndpointWatchResponse, StoreError>;
+pub(crate) fn valid_capacity(capacity: Capacity, allocatable: Capacity) -> bool {
+    capacity.cpu_millis > 0
+        && capacity.memory_bytes > 0
+        && capacity.tasks > 0
+        && allocatable.cpu_millis <= capacity.cpu_millis
+        && allocatable.memory_bytes <= capacity.memory_bytes
+        && allocatable.tasks <= capacity.tasks
+}
+
+impl NodeEnrollRequest {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
+        if self.schema_version != 1
+            || !valid_identity(&self.request_id)
+            || !valid_identity(&self.node_id.0)
+            || !valid_identity(&self.boot_id)
+            || !valid_identity(&self.agent_incarnation)
+            || !valid_advertise_address(self.advertise_address)
+            || !valid_optional_version(&self.agent_version)
+            || !valid_optional_version(&self.platform_version)
+            || self.protocol_major != NODE_PROTOCOL_MAJOR
+            || !(NODE_MINIMUM_PROTOCOL_MINOR..=NODE_PROTOCOL_MINOR).contains(&self.protocol_minor)
+            || !valid_capacity(self.capacity, self.allocatable)
+            || !valid_labels(&self.labels)
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok(())
+    }
+}
+
+impl NodeHeartbeatRequest {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
+        if self.schema_version != 1
+            || !valid_identity(&self.request_id)
+            || !valid_identity(&self.node_id.0)
+            || !valid_identity(&self.boot_id)
+            || !valid_identity(&self.agent_incarnation)
+            || !valid_advertise_address(self.advertise_address)
+            || !valid_optional_version(&self.agent_version)
+            || !valid_optional_version(&self.platform_version)
+            || self.session_epoch == 0
+            || self.controller_epoch == 0
+            || !valid_identity(&self.cluster_incarnation)
+            || !valid_capacity(self.capacity, self.allocatable)
+            || !valid_labels(&self.labels)
+            || self.observed_assignments.len() > MAX_ASSIGNMENTS
+            || self
+                .observed_assignments
+                .iter()
+                .any(|(id, generation)| !valid_identity(id) || *generation == 0)
+            || self.conditions.len() > 64
+            || self
+                .conditions
+                .iter()
+                .any(|condition| !valid_identity(condition))
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok(())
+    }
+}
+
+fn valid_advertise_address(address: IpAddr) -> bool {
+    !address.is_unspecified()
+        && !address.is_loopback()
+        && !address.is_multicast()
+        && !matches!(address, IpAddr::V4(value) if value.is_broadcast())
+}
+
+fn valid_optional_version(value: &Option<String>) -> bool {
+    value
+        .as_deref()
+        .is_none_or(|value| value.len() <= 128 && valid_identity(value))
 }

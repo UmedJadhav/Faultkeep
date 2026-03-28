@@ -2,8 +2,13 @@
 
 use crate::function_model::{Function, FunctionId, FunctionRevision, FunctionRevisionId};
 use crate::model::{
-    DeploymentStatus, Placement, Project, ProjectArtifactQuota, ProjectId, ProjectServiceQuota,
-    ResourceId, ResourceVersion, Revision, RevisionId, Service, ServiceId,
+    Capacity, DeploymentStatus, NodeId, NodeState, Placement, Project, ProjectArtifactQuota,
+    ProjectId, ProjectServiceQuota, ResourceId, ResourceVersion, Revision, RevisionId, Service,
+    ServiceId,
+};
+use crate::node_api::{
+    AuthenticatedNodePeer, NodeEnrollRequest, NodeEnrollResponse, NodeHeartbeatRequest,
+    NodeHeartbeatResponse, NodeRepository,
 };
 use crate::rollout::RolloutState;
 use serde::Serialize;
@@ -355,6 +360,8 @@ pub struct StoreSnapshot {
     idempotency: BTreeMap<String, IdempotencyResult>,
     oldest_retained_sequence: u64,
     next_resource_id: u64,
+    nodes: BTreeMap<NodeId, StoredNodeSession>,
+    node_requests: BTreeMap<String, StoredNodeRequest>,
     revisions: BTreeMap<RevisionId, Revision>,
     project_idempotency: BTreeMap<String, ProjectIdempotencyResult>,
     revision_idempotency: BTreeMap<String, RevisionIdempotencyResult>,
@@ -387,6 +394,8 @@ pub struct MemoryRepository {
     oldest_retained_sequence: u64,
     available: bool,
     next_resource_id: u64,
+    nodes: BTreeMap<NodeId, StoredNodeSession>,
+    node_requests: BTreeMap<String, StoredNodeRequest>,
     revisions: BTreeMap<RevisionId, Revision>,
     project_idempotency: BTreeMap<String, ProjectIdempotencyResult>,
     revision_idempotency: BTreeMap<String, RevisionIdempotencyResult>,
@@ -397,6 +406,35 @@ pub struct MemoryRepository {
     function_idempotency: BTreeMap<String, FunctionIdempotencyResult>,
     function_revision_idempotency: BTreeMap<String, FunctionRevisionIdempotencyResult>,
     function_bootstrap_idempotency: BTreeMap<String, FunctionBootstrapIdempotencyResult>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StoredNodeSession {
+    certificate_sha256: String,
+    session_epoch: u64,
+    controller_epoch: u64,
+    cluster_incarnation: String,
+    boot_id: String,
+    agent_incarnation: String,
+    advertise_address: std::net::IpAddr,
+    agent_version: Option<String>,
+    platform_version: Option<String>,
+    protocol_major: u16,
+    protocol_minor: u16,
+    state: NodeState,
+    last_heartbeat_ms: u64,
+    observed_revision: u64,
+    capacity: Capacity,
+    allocatable: Capacity,
+    labels: BTreeMap<String, String>,
+    conditions: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StoredNodeRequest {
+    fingerprint: String,
+    response: serde_json::Value,
+    cluster_incarnation: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -465,6 +503,8 @@ impl MemoryRepository {
             oldest_retained_sequence: 1,
             available: true,
             next_resource_id: 1,
+            nodes: BTreeMap::new(),
+            node_requests: BTreeMap::new(),
             revisions: BTreeMap::new(),
             project_idempotency: BTreeMap::new(),
             revision_idempotency: BTreeMap::new(),
@@ -562,6 +602,8 @@ impl MemoryRepository {
             idempotency: self.idempotency.clone(),
             oldest_retained_sequence: self.oldest_retained_sequence,
             next_resource_id: self.next_resource_id,
+            nodes: self.nodes.clone(),
+            node_requests: self.node_requests.clone(),
             revisions: self.revisions.clone(),
             project_idempotency: self.project_idempotency.clone(),
             revision_idempotency: self.revision_idempotency.clone(),
@@ -590,6 +632,8 @@ impl MemoryRepository {
         restored.idempotency = snapshot.idempotency;
         restored.oldest_retained_sequence = snapshot.oldest_retained_sequence;
         restored.next_resource_id = snapshot.next_resource_id;
+        restored.nodes = snapshot.nodes;
+        restored.node_requests = snapshot.node_requests;
         restored.revisions = snapshot.revisions;
         restored.project_idempotency = snapshot.project_idempotency;
         restored.revision_idempotency = snapshot.revision_idempotency;
@@ -658,6 +702,20 @@ impl MemoryRepository {
                         == Some(self.cluster_incarnation.as_str()) =>
             {
                 Ok(())
+            }
+            _ => Err(StoreError::Fenced),
+        }
+    }
+
+    fn leader_epoch(&self, holder: &str, now_ms: u64) -> Result<u64, StoreError> {
+        match &self.leader {
+            Some(lease)
+                if lease.holder == holder
+                    && lease.expires_at_ms > now_ms
+                    && self.leader_incarnation.as_deref()
+                        == Some(self.cluster_incarnation.as_str()) =>
+            {
+                Ok(lease.fencing_epoch)
             }
             _ => Err(StoreError::Fenced),
         }
@@ -1625,6 +1683,272 @@ impl ControlRepository for MemoryRepository {
     }
 }
 
+impl MemoryRepository {
+    /// Returns the durable health state for a registered node.
+    #[must_use]
+    pub fn node_state(&self, node_id: &NodeId) -> Option<NodeState> {
+        self.nodes.get(node_id).map(|session| session.state)
+    }
+
+    /// Advances persisted heartbeat health without assuming immediate workload death.
+    pub fn detect_node_health(
+        &mut self,
+        holder: &str,
+        now_ms: u64,
+        suspect_after_ms: u64,
+        not_ready_after_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.check_available()?;
+        self.leader_epoch(holder, now_ms)?;
+        if suspect_after_ms == 0 || not_ready_after_ms <= suspect_after_ms {
+            return Err(StoreError::InvalidInput);
+        }
+        let mut transitions = Vec::new();
+        for (node_id, session) in &mut self.nodes {
+            if matches!(session.state, NodeState::Draining | NodeState::Deleted) {
+                continue;
+            }
+            let elapsed = now_ms.saturating_sub(session.last_heartbeat_ms);
+            let next_state = if elapsed >= not_ready_after_ms {
+                NodeState::NotReady
+            } else if elapsed >= suspect_after_ms {
+                NodeState::Suspect
+            } else {
+                NodeState::Ready
+            };
+            if session.state != next_state {
+                session.state = next_state;
+                transitions.push((node_id.clone(), next_state));
+            }
+        }
+        for (node_id, _) in transitions {
+            let version = self.allocate_version()?;
+            self.commit_resource_event(
+                ResourceId(node_id.0),
+                version,
+                "endpoint.node_health.changed",
+                holder,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn assignment_revision(&self) -> u64 {
+        self.outbox
+            .iter()
+            .rev()
+            .find(|event| event.kind.starts_with("placement."))
+            .map_or(0, |event| event.sequence)
+    }
+
+    fn replay_node_response<T: serde::de::DeserializeOwned>(
+        &self,
+        request_id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<T>, StoreError> {
+        let Some(stored) = self.node_requests.get(request_id) else {
+            return Ok(None);
+        };
+        if stored.cluster_incarnation != self.cluster_incarnation {
+            return Ok(None);
+        }
+        if stored.fingerprint != fingerprint {
+            return Err(StoreError::IdempotencyMismatch);
+        }
+        serde_json::from_value(stored.response.clone())
+            .map(Some)
+            .map_err(|_| StoreError::CorruptSnapshot)
+    }
+
+    fn remember_node_response<T: Serialize>(
+        &mut self,
+        request_id: &str,
+        fingerprint: String,
+        response: &T,
+    ) -> Result<(), StoreError> {
+        let response = serde_json::to_value(response).map_err(|_| StoreError::InvalidInput)?;
+        self.node_requests.insert(
+            request_id.to_owned(),
+            StoredNodeRequest {
+                fingerprint,
+                response,
+                cluster_incarnation: self.cluster_incarnation.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    fn check_node_session(
+        &self,
+        peer: &AuthenticatedNodePeer,
+        node_id: &NodeId,
+        session_epoch: u64,
+        controller_epoch: u64,
+        cluster_incarnation: &str,
+    ) -> Result<&StoredNodeSession, StoreError> {
+        let session = self.nodes.get(node_id).ok_or(StoreError::NotFound)?;
+        if session.certificate_sha256 != peer.certificate_sha256 {
+            return Err(StoreError::Unauthenticated);
+        }
+        if session.session_epoch != session_epoch
+            || session.controller_epoch != controller_epoch
+            || session.cluster_incarnation != self.cluster_incarnation
+            || cluster_incarnation != self.cluster_incarnation
+        {
+            return Err(StoreError::Fenced);
+        }
+        Ok(session)
+    }
+}
+
+impl NodeRepository for MemoryRepository {
+    fn enroll_node(
+        &mut self,
+        holder: &str,
+        peer: &AuthenticatedNodePeer,
+        request: &NodeEnrollRequest,
+        now_ms: u64,
+    ) -> Result<NodeEnrollResponse, StoreError> {
+        self.check_available()?;
+        request.validate()?;
+        validate_peer(peer)?;
+        let controller_epoch = self.leader_epoch(holder, now_ms)?;
+        let fingerprint = node_request_fingerprint("enroll", request)?;
+        if self
+            .nodes
+            .get(&request.node_id)
+            .is_some_and(|session| session.certificate_sha256 != peer.certificate_sha256)
+        {
+            return Err(StoreError::Unauthenticated);
+        }
+        if let Some(response) = self.replay_node_response(&request.request_id, &fingerprint)? {
+            return Ok(response);
+        }
+        let session_epoch = match self.nodes.get(&request.node_id) {
+            Some(session) if session.certificate_sha256 != peer.certificate_sha256 => {
+                return Err(StoreError::Unauthenticated);
+            }
+            Some(session) => session
+                .session_epoch
+                .checked_add(1)
+                .ok_or(StoreError::Exhausted)?,
+            None => 1,
+        };
+        self.nodes.insert(
+            request.node_id.clone(),
+            StoredNodeSession {
+                certificate_sha256: peer.certificate_sha256.clone(),
+                session_epoch,
+                controller_epoch,
+                cluster_incarnation: self.cluster_incarnation.clone(),
+                boot_id: request.boot_id.clone(),
+                agent_incarnation: request.agent_incarnation.clone(),
+                advertise_address: request.advertise_address,
+                agent_version: request.agent_version.clone(),
+                platform_version: request.platform_version.clone(),
+                protocol_major: request.protocol_major,
+                protocol_minor: request.protocol_minor,
+                state: NodeState::Ready,
+                last_heartbeat_ms: now_ms,
+                observed_revision: 0,
+                capacity: request.capacity,
+                allocatable: request.allocatable,
+                labels: request.labels.clone(),
+                conditions: BTreeSet::new(),
+            },
+        );
+        let response = NodeEnrollResponse {
+            schema_version: 1,
+            request_id: request.request_id.clone(),
+            node_id: request.node_id.clone(),
+            session_epoch,
+            controller_epoch,
+            cluster_incarnation: self.cluster_incarnation.clone(),
+            heartbeat_interval_ms: 5_000,
+            assignment_revision: self.assignment_revision(),
+        };
+        self.remember_node_response(&request.request_id, fingerprint, &response)?;
+        Ok(response)
+    }
+
+    fn heartbeat_node(
+        &mut self,
+        holder: &str,
+        peer: &AuthenticatedNodePeer,
+        request: &NodeHeartbeatRequest,
+        now_ms: u64,
+    ) -> Result<NodeHeartbeatResponse, StoreError> {
+        self.check_available()?;
+        request.validate()?;
+        validate_peer(peer)?;
+        let current_epoch = self.leader_epoch(holder, now_ms)?;
+        if current_epoch != request.controller_epoch {
+            return Err(StoreError::Fenced);
+        }
+        let fingerprint = node_request_fingerprint("heartbeat", request)?;
+        let assignment_revision = self.assignment_revision();
+        let session = self.check_node_session(
+            peer,
+            &request.node_id,
+            request.session_epoch,
+            request.controller_epoch,
+            &request.cluster_incarnation,
+        )?;
+        if session.boot_id != request.boot_id
+            || session.agent_incarnation != request.agent_incarnation
+        {
+            return Err(StoreError::Fenced);
+        }
+        if let Some(response) = self.replay_node_response(&request.request_id, &fingerprint)? {
+            return Ok(response);
+        }
+        let state = {
+            let session = self
+                .nodes
+                .get_mut(&request.node_id)
+                .ok_or(StoreError::NotFound)?;
+            session.last_heartbeat_ms = now_ms;
+            session.observed_revision = request.observed_revision;
+            session.advertise_address = request.advertise_address;
+            if request.agent_version.is_some() {
+                session.agent_version.clone_from(&request.agent_version);
+            }
+            if request.platform_version.is_some() {
+                session
+                    .platform_version
+                    .clone_from(&request.platform_version);
+            }
+            session.capacity = request.capacity;
+            session.allocatable = request.allocatable;
+            session.labels.clone_from(&request.labels);
+            session.conditions.clone_from(&request.conditions);
+            if !matches!(session.state, NodeState::Draining | NodeState::Deleted) {
+                session.state = NodeState::Ready;
+            }
+            session.state
+        };
+        let version = self.allocate_version()?;
+        self.commit_resource_event(
+            ResourceId(request.node_id.0.clone()),
+            version,
+            "endpoint.heartbeat",
+            holder,
+        )?;
+        let response = NodeHeartbeatResponse {
+            schema_version: 1,
+            request_id: request.request_id.clone(),
+            node_id: request.node_id.clone(),
+            session_epoch: request.session_epoch,
+            controller_epoch: request.controller_epoch,
+            cluster_incarnation: self.cluster_incarnation.clone(),
+            state,
+            assignment_revision,
+        };
+        self.remember_node_response(&request.request_id, fingerprint, &response)?;
+        Ok(response)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct ServiceQuotaUsage {
     services: u64,
@@ -1815,6 +2139,23 @@ fn enforce_service_quota<'a>(
         Ok(())
     } else {
         Err(StoreError::QuotaExceeded)
+    }
+}
+
+fn node_request_fingerprint<T: Serialize>(kind: &str, request: &T) -> Result<String, StoreError> {
+    serde_json::to_string(&(1_u8, kind, request)).map_err(|_| StoreError::InvalidInput)
+}
+
+fn validate_peer(peer: &AuthenticatedNodePeer) -> Result<(), StoreError> {
+    if peer.certificate_sha256.len() == 64
+        && peer
+            .certificate_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        Ok(())
+    } else {
+        Err(StoreError::Unauthenticated)
     }
 }
 
