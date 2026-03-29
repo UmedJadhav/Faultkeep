@@ -1,0 +1,27 @@
+[package]
+name = "faultkeep-services"
+description = "Deployment, configuration, discovery, and access control for Faultkeep"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+faultkeep-control.workspace = true
+faultkeep-functions = { version = "=0.0.0", path = "../faultkeep-functions" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17.14"
+signal-hook = "0.3.18"
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "json"] }
+
+[dev-dependencies]
+faultkeep-agent = { version = "=0.0.0", path = "../faultkeep-agent" }
+tempfile = "3.23.0"
+
+[lints]
+workspace = true
