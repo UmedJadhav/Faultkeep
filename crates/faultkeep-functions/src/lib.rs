@@ -6,3 +6,4 @@ pub mod gateway;
 pub mod model;
 pub mod postgres_store;
 pub mod protocol;
+pub mod sdk;
