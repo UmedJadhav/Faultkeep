@@ -2,3 +2,4 @@
 
 pub mod access;
 pub mod configuration;
+pub mod endpoints;
