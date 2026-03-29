@@ -1,0 +1,19 @@
+[package]
+name = "faultkeep-acceptance"
+description = "Deterministic datacenter acceptance and compatibility gates for Faultkeep"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "faultkeep-acceptance"
+path = "src/bin/faultkeep-acceptance.rs"

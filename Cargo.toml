@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/faultkeep-acceptance",
     "crates/faultkeep-agent",
     "crates/faultkeep-cli",
     "crates/faultkeep-control",
@@ -24,6 +25,7 @@ base64 = "0.22.1"
 crossbeam-channel = "0.5.15"
 crossbeam-deque = "0.8.6"
 criterion = "0.5.1"
+faultkeep-acceptance = { version = "=0.0.0", path = "crates/faultkeep-acceptance" }
 faultkeep-io-uring = { version = "=0.0.0", path = "crates/faultkeep-io-uring" }
 faultkeep-control = { version = "=0.0.0", path = "crates/faultkeep-control" }
 faultkeep-functions = { version = "=0.0.0", path = "crates/faultkeep-functions" }
