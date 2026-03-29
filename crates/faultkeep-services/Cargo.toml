@@ -25,3 +25,11 @@ tempfile = "3.23.0"
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "faultkeep-router"
+path = "src/bin/faultkeep-router.rs"
+
+[[bin]]
+name = "faultkeep-gateway"
+path = "src/bin/faultkeep-gateway.rs"
