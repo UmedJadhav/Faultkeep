@@ -708,6 +708,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "faultkeep-cli"
+version = "0.0.0"
+dependencies = [
+ "faultkeep-agent",
+ "faultkeep-control",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "faultkeep-control"
 version = "0.0.0"
 dependencies = [

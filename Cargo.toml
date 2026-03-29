@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/faultkeep-agent",
+    "crates/faultkeep-cli",
     "crates/faultkeep-control",
     "crates/faultkeep-core",
     "crates/faultkeep-functions",

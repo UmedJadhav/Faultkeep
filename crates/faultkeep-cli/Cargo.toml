@@ -1,0 +1,25 @@
+[package]
+name = "faultkeep-cli"
+description = "Operator command planning and local validation for Faultkeep"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "faultkeepctl"
+path = "src/main.rs"
+
+[dependencies]
+faultkeep-agent = { version = "=0.0.0", path = "../faultkeep-agent" }
+faultkeep-control.workspace = true
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile = "3.23.0"
+
+[lints]
+workspace = true
