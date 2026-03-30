@@ -1,0 +1,37 @@
+[Unit]
+Description=Faultkeep controller
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=faultkeep-controller
+Group=faultkeep
+ExecStart=/usr/bin/faultkeep-controller --config /etc/faultkeep/controller.toml
+LoadCredential=database-url:/etc/faultkeep/credentials/database-url
+LoadCredential=database-ca:/etc/faultkeep/tls/database-ca.crt
+LoadCredential=tls-key:/etc/faultkeep/credentials/controller-tls-key
+LoadCredential=operator-authorization:/etc/faultkeep/credentials/operator-authorization.json
+LoadCredential=control-authorization:/etc/faultkeep/credentials/control-authorization.json
+LoadCredential=edge-authorization:/etc/faultkeep/credentials/edge-authorization.json
+LoadCredential=controller-id:/etc/machine-id
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+UMask=0027
+TasksMax=4096
+MemoryMax=2G
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/faultkeep/controller /run/faultkeep
+RuntimeDirectory=faultkeep
+StateDirectory=faultkeep/controller
+
+[Install]
+WantedBy=multi-user.target

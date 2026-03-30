@@ -1,0 +1,32 @@
+schema_version = 1
+id = "sample-worker"
+executable = "bin/sample-worker"
+arguments = []
+environment = {}
+[integration]
+kind = "exec_only"
+
+[identity]
+uid = 61234
+gid = 61234
+supplementary_groups = []
+allow_root = false
+
+[resources]
+memory_mib = 256
+tasks = 64
+cpu_quota_micros = 100000
+cpu_period_micros = 100000
+
+[health]
+kind = "process"
+timeout_ms = 2000
+
+[ipc]
+kind = "disabled"
+
+[restart]
+max_attempts = 5
+window_ms = 300000
+initial_backoff_ms = 1000
+maximum_backoff_ms = 30000

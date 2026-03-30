@@ -1,0 +1,32 @@
+[Unit]
+Description=Faultkeep authenticated encrypted database backup
+After=network-online.target postgresql.service
+Requires=postgresql.service
+
+[Service]
+Type=oneshot
+User=faultkeep-backup
+Group=faultkeep
+ExecStart=/usr/libexec/faultkeep-backup --config /etc/faultkeep/backup.toml
+LoadCredential=pgpass:/etc/faultkeep/credentials/pgpass
+LoadCredential=backup-recipient:/etc/faultkeep/credentials/backup-recipient
+LoadCredential=backup-signing-key:/etc/faultkeep/credentials/backup-signing-key.pem
+LoadCredential=cluster-incarnation:/etc/faultkeep/cluster-incarnation
+LoadCredential=release-version:/etc/faultkeep/release-version
+Environment=PGPASSFILE=%d/pgpass
+Environment=FAULTKEEP_DATABASE_NAME=faultkeep
+Environment=FAULTKEEP_BACKUP_RECIPIENT_FILE=%d/backup-recipient
+Environment=FAULTKEEP_BACKUP_SIGNING_KEY=%d/backup-signing-key
+Environment=FAULTKEEP_CLUSTER_INCARNATION_FILE=%d/cluster-incarnation
+Environment=FAULTKEEP_RELEASE_VERSION_FILE=%d/release-version
+Environment=FAULTKEEP_SCHEMA_VERSION=13
+TasksMax=256
+MemoryMax=1G
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/var/backups/faultkeep

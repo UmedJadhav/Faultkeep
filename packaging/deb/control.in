@@ -1,0 +1,8 @@
+Package: faultkeep
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Faultkeep Operations
+Depends: systemd, ca-certificates, postgresql-client, age, openssl, tar, coreutils, cosign
+Section: admin
+Priority: optional
+Description: Private-cloud execution plane services

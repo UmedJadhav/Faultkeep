@@ -1,0 +1,6 @@
+schema_version = 1
+endpoint = "https://controller.internal:7443"
+certificate_authority = "/etc/faultkeep/tls/ca.crt"
+client_certificate = "/etc/faultkeep/tls/operator.crt"
+client_private_key = "/etc/faultkeep/tls/operator.key"
+deadline_ms = 300000

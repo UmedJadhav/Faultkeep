@@ -1,0 +1,11 @@
+schema_version = 1
+program = "/usr/bin/pg_dump"
+verify_program = "/usr/libexec/faultkeep-verify-backup"
+restore_program = "/usr/libexec/faultkeep-restore"
+destination = "/var/backups/faultkeep"
+bundle_format = 1
+encryption_recipient_file = "/run/credentials/faultkeep-backup.service/backup-recipient"
+signing_key_file = "/run/credentials/faultkeep-backup.service/backup-signing-key"
+verification_key_file = "/etc/faultkeep/credentials/backup-verify-key.pem"
+cluster_incarnation_file = "/run/credentials/faultkeep-backup.service/cluster-incarnation"
+maximum_age_seconds = 7200

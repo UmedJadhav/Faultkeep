@@ -1,0 +1,33 @@
+[Unit]
+Description=Faultkeep node agent
+After=network-online.target faultkeep-syncer.service
+Wants=network-online.target
+Requires=faultkeep-syncer.service
+
+[Service]
+Type=simple
+User=root
+Group=faultkeep
+ExecStart=/usr/bin/faultkeep-agent --config /etc/faultkeep/agent.toml --node-id %H --tls-ca /etc/faultkeep/tls/ca.crt --tls-cert /etc/faultkeep/tls/agent.crt --tls-key %d/tls-key
+LoadCredential=tls-key:/etc/faultkeep/credentials/agent-tls-key
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+UMask=0027
+TasksMax=32768
+MemoryMax=4G
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=false
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_RESOURCE CAP_KILL
+AmbientCapabilities=
+ReadWritePaths=/var/lib/faultkeep /run/faultkeep /sys/fs/cgroup
+RuntimeDirectory=faultkeep
+StateDirectory=faultkeep
+StateDirectoryMode=0550
+
+[Install]
+WantedBy=multi-user.target

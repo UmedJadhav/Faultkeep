@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule Faultkeep database backups
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=5m
+Unit=faultkeep-backup.service
+
+[Install]
+WantedBy=timers.target

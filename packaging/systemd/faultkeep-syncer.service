@@ -1,0 +1,29 @@
+[Unit]
+Description=Faultkeep artifact synchronizer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=faultkeep-sync
+Group=faultkeep
+ExecStart=/usr/bin/faultkeep-syncer --config /etc/faultkeep/syncer.toml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+UMask=0027
+TasksMax=1024
+MemoryMax=2G
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/faultkeep/artifacts /var/lib/faultkeep/plugins
+StateDirectory=faultkeep/artifacts faultkeep/plugins
+StateDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target

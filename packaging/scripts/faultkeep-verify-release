@@ -1,0 +1,148 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    echo "$1" >&2
+    exit "${2:-1}"
+}
+
+sha256_file() {
+    if digest_output=$(sha256sum "$1"); then :; else
+        child_status=$?
+        echo "digest failed with status $child_status" >&2
+        return "$child_status"
+    fi
+    digest=${digest_output%% *}
+    case "$digest" in *[!0-9A-Fa-f]*|'') return 1 ;; esac
+    test "${#digest}" -eq 64 || return 1
+    printf '%s\n' "$digest"
+}
+
+test "$#" -eq 2 || fail "usage: faultkeep-verify-release --bundle DIRECTORY | --installed DIRECTORY" 2
+mode=$1
+release=$2
+case "$release" in /*) ;; *) fail "release path must be absolute" 2 ;; esac
+test -d "$release" && test ! -L "$release" || fail "release directory is unavailable or unsafe" 2
+inventory=${FAULTKEEP_RELEASE_INVENTORY:-/usr/share/faultkeep/runtime-binaries.list}
+test -f "$inventory" && test ! -L "$inventory" || fail "release inventory is unavailable or unsafe" 2
+test -r "${FAULTKEEP_RELEASE_VERIFY_KEY:-}" || fail "FAULTKEEP_RELEASE_VERIFY_KEY is required" 2
+command -v cosign >/dev/null 2>&1 || fail "cosign is required" 2
+command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required" 2
+
+validate_inventory() {
+    seen="$1"
+    : > "$seen"
+    while IFS= read -r binary; do
+        case "$binary" in *[!a-z0-9-]*|'') fail "release inventory contains an invalid binary name" 2 ;; esac
+        grep -Fqx "$binary" "$seen" && fail "release inventory contains a duplicate binary" 2
+        printf '%s\n' "$binary" >> "$seen"
+    done < "$inventory"
+    test -s "$seen" || fail "release inventory is empty" 2
+}
+
+verify_signed_manifest() {
+    manifest=$1
+    signature=$2
+    test -f "$manifest" && test ! -L "$manifest" || fail "signed digest manifest is unavailable or unsafe" 2
+    test -f "$signature" && test ! -L "$signature" || fail "digest manifest signature is unavailable or unsafe" 2
+    if cosign verify-blob --key "$FAULTKEEP_RELEASE_VERIFY_KEY" --bundle "$signature" "$manifest" >/dev/null; then :; else
+        child_status=$?
+        fail "release signature verification failed with status $child_status" "$child_status"
+    fi
+}
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/faultkeep-release-verify.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+validate_inventory "$work/inventory.seen"
+
+case "$mode" in
+    --bundle)
+        manifest="$release/SHA256SUMS"
+        signature="$release/SHA256SUMS.sig"
+        verify_signed_manifest "$manifest" "$signature"
+        manifest_names="$work/manifest.names"
+        : > "$manifest_names"
+        while IFS= read -r manifest_line; do
+            digest=${manifest_line%% *}
+            manifest_remainder=${manifest_line#"$digest"}
+            case "$manifest_remainder" in '  '*) name=${manifest_remainder#'  '} ;; *) fail "digest manifest separator is malformed" ;; esac
+            case "$digest" in *[!0-9A-Fa-f]*|'') fail "digest manifest contains an invalid digest" ;; esac
+            test "${#digest}" -eq 64 || fail "digest manifest contains an invalid digest"
+            case "$name" in *[!A-Za-z0-9._+-]*|'') fail "digest manifest contains an unsafe file name" ;; esac
+            grep -Fqx "$name" "$manifest_names" && fail "digest manifest contains a duplicate file"
+            printf '%s\n' "$name" >> "$manifest_names"
+            test -f "$release/$name" && test ! -L "$release/$name" || fail "signed release member is unavailable or unsafe"
+        done < "$manifest"
+        grep -Fqx provenance.json "$manifest_names" || fail "signed provenance is missing"
+        grep -Fqx sbom.cdx.json "$manifest_names" || fail "signed SBOM is missing"
+        while IFS= read -r binary; do
+            grep -Fqx "$binary" "$manifest_names" || fail "signed runtime binary is missing: $binary"
+            test -x "$release/$binary" || fail "signed runtime binary is not executable: $binary"
+        done < "$inventory"
+        if (cd "$release" && sha256sum --strict -c SHA256SUMS >/dev/null); then :; else
+            child_status=$?
+            fail "release digest verification failed with status $child_status" "$child_status"
+        fi
+        if release_id=$(sha256_file "$manifest"); then :; else fail "release identity digest failed"; fi
+        printf 'release_id=%s\n' "$release_id"
+        ;;
+    --installed)
+        receipt="$release/release.receipt"
+        test -f "$receipt" && test ! -L "$receipt" || fail "installed release receipt is unavailable or unsafe" 2
+        set -- $(wc -l < "$receipt")
+        test "$1" -eq 5 || fail "installed release receipt field count is invalid"
+        grep -Fqx 'format_version=1' "$receipt" || fail "installed release receipt format is invalid"
+        release_id=$(sed -n 's/^release_id=//p' "$receipt")
+        authentication=$(sed -n 's/^authentication=//p' "$receipt")
+        manifest_sha256=$(sed -n 's/^manifest_sha256=//p' "$receipt")
+        provenance_sha256=$(sed -n 's/^provenance_sha256=//p' "$receipt")
+        case "$release_id$manifest_sha256$provenance_sha256" in *[!0-9A-Fa-f]*) fail "installed release receipt digest is invalid" ;; esac
+        test "${#release_id}" -eq 64 && test "${#manifest_sha256}" -eq 64 && test "${#provenance_sha256}" -eq 64 \
+            || fail "installed release receipt digest length is invalid"
+        test "$(basename "$release")" = "$release_id" || fail "installed release directory identity is invalid"
+        case "$authentication" in
+            signed-manifest)
+                manifest="$release/SHA256SUMS"
+                signature="$release/SHA256SUMS.sig"
+                verify_signed_manifest "$manifest" "$signature"
+                if actual_manifest_sha256=$(sha256_file "$manifest"); then :; else fail "installed manifest digest failed"; fi
+                if actual_provenance_sha256=$(sha256_file "$release/provenance.json"); then :; else fail "installed provenance digest failed"; fi
+                test "$actual_manifest_sha256" = "$manifest_sha256" && test "$actual_manifest_sha256" = "$release_id" \
+                    || fail "installed release manifest binding is invalid"
+                test "$actual_provenance_sha256" = "$provenance_sha256" || fail "installed provenance binding is invalid"
+                signed_provenance_line=$(sed -n '\|  provenance.json$|p' "$manifest")
+                set -- $signed_provenance_line
+                test "$#" -eq 2 && test "$2" = provenance.json && test "$1" = "$actual_provenance_sha256" \
+                    || fail "installed provenance does not match the signed manifest"
+                test -f "$release/sbom.cdx.json" && test ! -L "$release/sbom.cdx.json" || fail "installed SBOM is unavailable or unsafe"
+                if actual_sbom_sha256=$(sha256_file "$release/sbom.cdx.json"); then :; else fail "installed SBOM digest failed"; fi
+                signed_sbom_line=$(sed -n '\|  sbom.cdx.json$|p' "$manifest")
+                set -- $signed_sbom_line
+                test "$#" -eq 2 && test "$2" = sbom.cdx.json && test "$1" = "$actual_sbom_sha256" \
+                    || fail "installed SBOM does not match the signed manifest"
+                while IFS= read -r binary; do
+                    signed_line=$(sed -n "\\|  $binary\$|p" "$manifest")
+                    set -- $signed_line
+                    test "$#" -eq 2 && test "$2" = "$binary" || fail "installed binary is absent from the signed manifest"
+                    if installed_sha256=$(sha256_file "$release/bin/$binary"); then :; else fail "installed binary digest failed"; fi
+                    test "$installed_sha256" = "$1" || fail "installed binary digest does not match the signed manifest"
+                    test -x "$release/bin/$binary" && test ! -L "$release/bin/$binary" || fail "installed binary mode or type is invalid"
+                done < "$inventory"
+                ;;
+            package-manager)
+                files_manifest="$release/files.sha256"
+                test -f "$files_manifest" && test ! -L "$files_manifest" || fail "packaged release file receipt is missing"
+                if actual_manifest_sha256=$(sha256_file "$files_manifest"); then :; else fail "packaged release receipt digest failed"; fi
+                test "$actual_manifest_sha256" = "$manifest_sha256" && test "$release_id" = "$manifest_sha256" \
+                    || fail "packaged release receipt binding is invalid"
+                if (cd "$release/bin" && sha256sum --strict -c ../files.sha256 >/dev/null); then :; else
+                    child_status=$?
+                    fail "packaged release file verification failed with status $child_status" "$child_status"
+                fi
+                ;;
+            *) fail "installed release authentication mode is unsupported" ;;
+        esac
+        printf 'release_id=%s\n' "$release_id"
+        ;;
+    *) fail "unsupported release verification mode" 2 ;;
+esac

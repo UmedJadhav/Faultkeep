@@ -1,0 +1,21 @@
+[Unit]
+Description=Faultkeep database migration
+After=network-online.target postgresql.service
+Requires=postgresql.service
+Before=faultkeep-controller.service
+
+[Service]
+Type=oneshot
+User=faultkeep-migrate
+Group=faultkeep
+ExecStart=/usr/bin/faultkeepctl --connection-config /etc/faultkeep/migrate-connection.toml migrate --config /etc/faultkeep/controller.toml
+LoadCredential=tls-key:/etc/faultkeep/credentials/migrate-tls-key
+TasksMax=128
+MemoryMax=512M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=

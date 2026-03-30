@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "object_store": {
+    "kind": "s3-compatible",
+    "endpoint": "https://objects.internal",
+    "credential_file": "/run/credentials/faultkeep.object-store"
+  },
+  "secret_provider": {
+    "kind": "vault-compatible",
+    "endpoint": "https://secrets.internal",
+    "identity_socket": "/run/faultkeep/identity.sock"
+  },
+  "router": {
+    "kind": "native",
+    "endpoint_watch": "https://controller.internal:7443/v1/endpoints",
+    "fail_closed_after_seconds": 30
+  },
+  "queue": {
+    "kind": "postgres",
+    "migration_program": "/usr/bin/faultkeepctl",
+    "dead_letter_replay_command": [
+      "dlq",
+      "--action",
+      "replay",
+      "--invocation",
+      "${invocation_id}"
+    ]
+  }
+}

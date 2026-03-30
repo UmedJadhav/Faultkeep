@@ -1,0 +1,143 @@
+#!/bin/sh
+set -eu
+
+umask 077
+
+fail() {
+    echo "$1" >&2
+    exit "${2:-1}"
+}
+
+run_child() {
+    description=$1
+    shift
+    if "$@"; then
+        return 0
+    else
+        child_status=$?
+        echo "$description failed with status $child_status" >&2
+        return "$child_status"
+    fi
+}
+
+extract_to=
+case "${1:-}" in
+    --extract-to)
+        test "$#" -eq 3 || fail "usage: faultkeep-verify-backup [--extract-to ABSOLUTE_DIRECTORY] BACKUP" 2
+        extract_to=$2
+        backup=$3
+        ;;
+    '') fail "encrypted backup is required" 2 ;;
+    *)
+        test "$#" -eq 1 || fail "usage: faultkeep-verify-backup [--extract-to ABSOLUTE_DIRECTORY] BACKUP" 2
+        backup=$1
+        ;;
+esac
+
+test -f "$backup" && test ! -L "$backup" || fail "backup is not a safe regular file" 2
+test -r "${FAULTKEEP_BACKUP_IDENTITY:-}" || fail "FAULTKEEP_BACKUP_IDENTITY is required" 2
+test -r "${FAULTKEEP_BACKUP_VERIFY_KEY:-}" || fail "FAULTKEEP_BACKUP_VERIFY_KEY is required" 2
+for required_program in age openssl pg_restore tar; do
+    command -v "$required_program" >/dev/null 2>&1 || fail "$required_program is required" 2
+done
+
+if test -n "$extract_to"; then
+    case "$extract_to" in /*) ;; *) fail "extraction directory must be absolute" 2 ;; esac
+    test ! -e "$extract_to" && test ! -L "$extract_to" || fail "extraction directory already exists" 2
+    extract_parent=$(dirname "$extract_to")
+    test -d "$extract_parent" && test ! -L "$extract_parent" || fail "extraction parent is unavailable or unsafe" 2
+fi
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/faultkeep-backup-verify.XXXXXX")
+published_directory=
+cleanup() {
+    rm -rf "$work"
+    test -z "$published_directory" || rm -rf "$published_directory"
+}
+trap cleanup EXIT HUP INT TERM
+payload="$work/payload.tar"
+archive_list="$work/archive.list"
+expected_list="$work/archive.expected"
+extracted="$work/extracted"
+mkdir "$extracted"
+
+run_child "backup decryption" age -d -i "$FAULTKEEP_BACKUP_IDENTITY" -o "$payload" "$backup"
+test -s "$payload" || fail "decrypted backup is empty"
+run_child "backup member inspection" tar -tf "$payload" > "$archive_list"
+printf 'database.dump\nmanifest\nmanifest.sig\n' > "$expected_list"
+cmp -s "$expected_list" "$archive_list" || fail "backup archive members are invalid"
+run_child "backup extraction" tar -xf "$payload" -C "$extracted" database.dump manifest manifest.sig
+
+dump="$extracted/database.dump"
+manifest="$extracted/manifest"
+signature="$extracted/manifest.sig"
+for extracted_file in "$dump" "$manifest" "$signature"; do
+    test -f "$extracted_file" && test ! -L "$extracted_file" || fail "backup archive contains a non-regular member"
+done
+extracted_list="$work/extracted.list"
+run_child "extracted member enumeration" find "$extracted" -mindepth 1 -print > "$extracted_list"
+set -- $(wc -l < "$extracted_list")
+test "$1" -eq 3 || fail "backup extraction contains unexpected entries"
+test -s "$dump" && test -s "$manifest" && test -s "$signature" || fail "backup archive is incomplete"
+run_child "manifest authentication" openssl dgst -sha256 -verify "$FAULTKEEP_BACKUP_VERIFY_KEY" -signature "$signature" "$manifest" >/dev/null
+
+set -- $(wc -l < "$manifest")
+test "$1" -eq 10 || fail "backup manifest field count is invalid"
+manifest_field() {
+    field_line=$(sed -n "${2}p" "$manifest")
+    case "$field_line" in
+        "$1="*) printf '%s\n' "${field_line#*=}" ;;
+        *) fail "backup manifest field order is invalid" ;;
+    esac
+}
+
+format_version=$(manifest_field format_version 1)
+backup_id=$(manifest_field backup_id 2)
+cluster_incarnation=$(manifest_field cluster_incarnation 3)
+schema_version=$(manifest_field schema_version 4)
+release_version=$(manifest_field release_version 5)
+started_at=$(manifest_field started_at 6)
+completed_at=$(manifest_field completed_at 7)
+recovery_target=$(manifest_field recovery_target 8)
+expected_sha256=$(manifest_field dump_sha256 9)
+expected_size=$(manifest_field dump_size_bytes 10)
+
+test "$format_version" = 1 || fail "unsupported backup manifest format"
+for token in "$backup_id" "$cluster_incarnation" "$schema_version" "$release_version" "$started_at" "$completed_at" "$recovery_target"; do
+    test -n "$token" && case "$token" in *[!A-Za-z0-9._:+-]*) fail "backup manifest contains an invalid token" ;; esac
+done
+test "${#backup_id}" -eq 32 || fail "backup identifier is invalid"
+case "$backup_id" in *[!0-9A-Fa-f]*) fail "backup identifier is invalid" ;; esac
+test "$started_at" \< "$completed_at" || test "$started_at" = "$completed_at" || fail "backup time range is invalid"
+case "$expected_sha256" in *[!0-9A-Fa-f]*|'') fail "backup digest is invalid" ;; esac
+test "${#expected_sha256}" -eq 64 || fail "backup digest length is invalid"
+case "$expected_size" in *[!0-9]*|'') fail "backup size is invalid" ;; esac
+
+if digest_output=$(openssl dgst -sha256 "$dump"); then :; else
+    child_status=$?
+    fail "database digest failed with status $child_status" "$child_status"
+fi
+actual_sha256=${digest_output##* }
+test "$actual_sha256" = "$expected_sha256" || fail "database digest does not match the authenticated manifest"
+set -- $(wc -c < "$dump")
+test "$1" = "$expected_size" || fail "database size does not match the authenticated manifest"
+run_child "database archive inspection" pg_restore --list "$dump" >/dev/null
+
+if test -n "$extract_to"; then
+    if mkdir -m 0700 "$extract_to"; then :; else
+        child_status=$?
+        fail "verified extraction directory creation failed with status $child_status" "$child_status"
+    fi
+    published_directory=$extract_to
+    run_child "verified dump copy" cp "$dump" "$extract_to/.database.dump.pending"
+    run_child "verified manifest copy" cp "$manifest" "$extract_to/.manifest.pending"
+    chmod 0600 "$extract_to/.database.dump.pending" "$extract_to/.manifest.pending"
+    run_child "verified dump publication" mv "$extract_to/.database.dump.pending" "$extract_to/database.dump"
+    run_child "verified manifest publication" mv "$extract_to/.manifest.pending" "$extract_to/manifest"
+    printf 'verified\n' > "$extract_to/.complete"
+    chmod 0600 "$extract_to/.complete"
+    published_directory=
+fi
+
+printf 'verified backup_id=%s schema_version=%s release_version=%s recovery_target=%s\n' \
+    "$backup_id" "$schema_version" "$release_version" "$recovery_target"

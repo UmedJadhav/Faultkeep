@@ -1,0 +1,141 @@
+#!/bin/sh
+set -eu
+
+umask 077
+
+fail() {
+    echo "$1" >&2
+    exit "${2:-1}"
+}
+
+valid_token() {
+    test -n "$1" && test "${#1}" -le "$2" && case "$1" in
+        *[!A-Za-z0-9._:+-]*) false ;;
+        *) true ;;
+    esac
+}
+
+run_child() {
+    description=$1
+    shift
+    if "$@"; then
+        return 0
+    else
+        child_status=$?
+        echo "$description failed with status $child_status" >&2
+        return "$child_status"
+    fi
+}
+
+config=${2:-/etc/faultkeep/backup.toml}
+test "${1:-}" = --config || fail "usage: faultkeep-backup --config PATH" 2
+test -r "$config" || fail "backup config is unreadable" 2
+test -n "${FAULTKEEP_DATABASE_NAME:-}" || fail "FAULTKEEP_DATABASE_NAME is required" 2
+valid_token "$FAULTKEEP_DATABASE_NAME" 63 || fail "FAULTKEEP_DATABASE_NAME is invalid" 2
+test -r "${PGPASSFILE:-}" || fail "PGPASSFILE credential is required" 2
+test -r "${FAULTKEEP_BACKUP_SIGNING_KEY:-}" || fail "FAULTKEEP_BACKUP_SIGNING_KEY is required" 2
+test -r "${FAULTKEEP_CLUSTER_INCARNATION_FILE:-}" || fail "FAULTKEEP_CLUSTER_INCARNATION_FILE is required" 2
+test -n "${FAULTKEEP_SCHEMA_VERSION:-}" || fail "FAULTKEEP_SCHEMA_VERSION is required" 2
+valid_token "$FAULTKEEP_SCHEMA_VERSION" 32 || fail "FAULTKEEP_SCHEMA_VERSION is invalid" 2
+if test -n "${FAULTKEEP_RELEASE_VERSION_FILE:-}"; then
+    test -r "$FAULTKEEP_RELEASE_VERSION_FILE" || fail "release version credential is unreadable" 2
+    release_version=$(sed -n '1p' "$FAULTKEEP_RELEASE_VERSION_FILE")
+else
+    release_version=${FAULTKEEP_RELEASE_VERSION:-}
+fi
+valid_token "$release_version" 128 || fail "release version is invalid" 2
+
+if test -n "${FAULTKEEP_BACKUP_RECIPIENT_FILE:-}"; then
+    test -r "$FAULTKEEP_BACKUP_RECIPIENT_FILE" || fail "backup recipient credential is unreadable" 2
+    backup_recipient=$(sed -n '1p' "$FAULTKEEP_BACKUP_RECIPIENT_FILE")
+else
+    backup_recipient=${FAULTKEEP_BACKUP_RECIPIENT:-}
+fi
+valid_token "$backup_recipient" 512 || fail "backup recipient is invalid" 2
+
+cluster_incarnation=$(sed -n '1p' "$FAULTKEEP_CLUSTER_INCARNATION_FILE")
+valid_token "$cluster_incarnation" 128 || fail "cluster incarnation is invalid" 2
+
+backup_directory=${FAULTKEEP_BACKUP_DIRECTORY:-/var/backups/faultkeep}
+case "$backup_directory" in /*) ;; *) fail "backup directory must be absolute" 2 ;; esac
+test -d "$backup_directory" && test ! -L "$backup_directory" || fail "backup directory is unavailable or unsafe" 2
+scratch_directory=${FAULTKEEP_BACKUP_SCRATCH_DIRECTORY:-${TMPDIR:-/tmp}}
+case "$scratch_directory" in /*) ;; *) fail "backup scratch directory must be absolute" 2 ;; esac
+test -d "$scratch_directory" && test ! -L "$scratch_directory" || fail "backup scratch directory is unavailable or unsafe" 2
+
+for required_program in pg_dump age openssl tar; do
+    command -v "$required_program" >/dev/null 2>&1 || fail "$required_program is required" 2
+done
+
+started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+filename_time=$(date -u +%Y%m%dT%H%M%SZ)
+if backup_id=$(openssl rand -hex 16); then :; else
+    child_status=$?
+    fail "backup identifier generation failed with status $child_status" "$child_status"
+fi
+valid_token "$backup_id" 32 || fail "generated backup identifier is invalid"
+
+work=
+encrypted=
+cleanup() {
+    test -z "$work" || rm -rf "$work"
+    test -z "$encrypted" || rm -f "$encrypted"
+}
+trap cleanup EXIT HUP INT TERM
+work=$(mktemp -d "$scratch_directory/faultkeep-backup.XXXXXX")
+dump="$work/database.dump"
+manifest="$work/manifest"
+signature="$work/manifest.sig"
+payload="$work/payload.tar"
+
+run_child "database export" pg_dump --format=custom --dbname "$FAULTKEEP_DATABASE_NAME" --file "$dump"
+test -s "$dump" || fail "database export is empty"
+
+if digest_output=$(openssl dgst -sha256 "$dump"); then :; else
+    child_status=$?
+    fail "database digest failed with status $child_status" "$child_status"
+fi
+dump_sha256=${digest_output##* }
+case "$dump_sha256" in *[!0-9A-Fa-f]*|'') fail "database digest output is invalid" ;; esac
+test "${#dump_sha256}" -eq 64 || fail "database digest length is invalid"
+set -- $(wc -c < "$dump")
+dump_size=$1
+case "$dump_size" in *[!0-9]*|'') fail "database size is invalid" ;; esac
+
+completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+recovery_target=${FAULTKEEP_RECOVERY_TARGET:-logical-export:$completed_at}
+valid_token "$recovery_target" 128 || fail "recovery target metadata is invalid" 2
+
+{
+    printf 'format_version=1\n'
+    printf 'backup_id=%s\n' "$backup_id"
+    printf 'cluster_incarnation=%s\n' "$cluster_incarnation"
+    printf 'schema_version=%s\n' "$FAULTKEEP_SCHEMA_VERSION"
+    printf 'release_version=%s\n' "$release_version"
+    printf 'started_at=%s\n' "$started_at"
+    printf 'completed_at=%s\n' "$completed_at"
+    printf 'recovery_target=%s\n' "$recovery_target"
+    printf 'dump_sha256=%s\n' "$dump_sha256"
+    printf 'dump_size_bytes=%s\n' "$dump_size"
+} > "$manifest"
+
+run_child "manifest signature" openssl dgst -sha256 -sign "$FAULTKEEP_BACKUP_SIGNING_KEY" -out "$signature" "$manifest"
+test -s "$signature" || fail "manifest signature is empty"
+run_child "backup archive creation" tar -cf "$payload" -C "$work" database.dump manifest manifest.sig
+test -s "$payload" || fail "backup archive is empty"
+
+encrypted=$(mktemp "$backup_directory/.backup.XXXXXX")
+run_child "backup encryption" age -r "$backup_recipient" -o "$encrypted" "$payload"
+test -s "$encrypted" || fail "encrypted backup is empty"
+
+destination="$backup_directory/database-$filename_time-$backup_id.tar.age"
+if ln "$encrypted" "$destination"; then :; else
+    child_status=$?
+    fail "backup publication failed with status $child_status" "$child_status"
+fi
+rm -f "$encrypted"
+encrypted=
+rm -rf "$work"
+work=
+trap - EXIT HUP INT TERM
+echo "$destination"

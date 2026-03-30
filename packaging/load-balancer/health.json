@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "endpoint": "https://controller.internal:7443/ready",
+  "expected_status": 200,
+  "interval_seconds": 10,
+  "timeout_seconds": 3,
+  "failure_threshold": 3
+}
