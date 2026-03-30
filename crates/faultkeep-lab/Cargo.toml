@@ -1,0 +1,53 @@
+[package]
+name = "faultkeep-lab"
+description = "Bounded real-lab services and authenticated evidence tooling for Faultkeep"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+crossbeam-channel.workspace = true
+faultkeep-acceptance.workspace = true
+faultkeep-agent = { path = "../faultkeep-agent", version = "=0.0.0" }
+faultkeep-runtime-kernel.workspace = true
+rustls = { version = "0.23.32", default-features = false, features = ["ring", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+signal-hook = "0.3.18"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "faultkeep-lab-evidence"
+path = "src/bin/faultkeep-lab-evidence.rs"
+
+[[bin]]
+name = "faultkeep-object-provider"
+path = "src/bin/faultkeep-object-provider.rs"
+
+[[bin]]
+name = "faultkeep-secret-provider"
+path = "src/bin/faultkeep-secret-provider.rs"
+
+[[bin]]
+name = "faultkeep-observability-sink"
+path = "src/bin/faultkeep-observability-sink.rs"
+
+[[bin]]
+name = "sample-http"
+path = "src/bin/sample-http.rs"
+
+[[bin]]
+name = "sample-background"
+path = "src/bin/sample-background.rs"
+
+[[bin]]
+name = "sample-plugin"
+path = "src/bin/sample-plugin.rs"
+
+[[bin]]
+name = "faultkeep-kernel-conformance"
+path = "src/bin/faultkeep-kernel-conformance.rs"

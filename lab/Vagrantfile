@@ -1,0 +1,150 @@
+# frozen_string_literal: true
+
+require "json"
+
+lab_root = File.expand_path(__dir__)
+topology = JSON.parse(File.read(File.join(lab_root, "topology.json")))
+state_root = File.join(lab_root, ".state")
+validate_only = ENV["FAULTKEEP_LAB_VALIDATE_ONLY"] == "1"
+bundle = ENV["FAULTKEEP_BUNDLE"]
+signature = ENV["FAULTKEEP_BUNDLE_SIGNATURE"]
+public_key = ENV["FAULTKEEP_BUNDLE_PUBLIC_KEY"]
+box = ENV.fetch("FAULTKEEP_VAGRANT_BOX", topology.fetch("box"))
+box_version = ENV.fetch("FAULTKEEP_VAGRANT_BOX_VERSION", topology.fetch("box_version"))
+qemu_requested = ENV["FAULTKEEP_VAGRANT_PROVIDER"] == "qemu" ||
+                 ENV["VAGRANT_DEFAULT_PROVIDER"] == "qemu"
+raise "invalid Vagrant box name" unless box.match?(%r{\A[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._-]{0,63}\z})
+raise "invalid Vagrant box version" unless box_version.match?(/\A[0-9]+(?:\.[0-9]+){2,3}\z/)
+
+if validate_only
+  bundle = File.join(lab_root, "topology.json")
+  signature = bundle
+  public_key = bundle
+end
+
+unless validate_only
+  required = {
+    "FAULTKEEP_BUNDLE" => bundle,
+    "FAULTKEEP_BUNDLE_SIGNATURE" => signature,
+    "FAULTKEEP_BUNDLE_PUBLIC_KEY" => public_key
+  }
+  missing = required.select { |_name, path| path.nil? || !File.file?(path) }.keys
+  raise "missing signed bundle inputs: #{missing.join(', ')}" unless missing.empty?
+  topology.fetch("nodes").each do |node|
+    key = File.join(state_root, "keys", "#{node.fetch('name')}.key")
+    raise "missing prepared evidence key for #{node.fetch('name')}" unless File.file?(key)
+  end
+  %w[database.password replication.password artifact-signing.pub secret-authorizations.json gateway-callers.json operator-authorizations.json control-authorizations.json edge-authorizations.json].each do |credential|
+    path = File.join(state_root, credential)
+    raise "missing prepared #{credential}" unless File.file?(path)
+  end
+  gateway_spki = File.join(state_root, "gateway-spki.sha256")
+  raise "missing prepared gateway SPKI trust" unless File.file?(gateway_spki)
+  topology.fetch("nodes").each do |node|
+    %W[ca.pem #{node.fetch('name')}.pem #{node.fetch('name')}.key].each do |file|
+      raise "missing prepared TLS identity #{file}" unless File.file?(File.join(state_root, "tls", file))
+    end
+  end
+end
+
+Vagrant.configure("2") do |config|
+  config.vm.box = box
+  config.vm.box_version = box_version
+  config.ssh.insert_key = true
+  config.ssh.connect_timeout = 60
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  topology.fetch("nodes").each_with_index do |node, index|
+    config.vm.define node.fetch("name") do |machine|
+      machine.vm.hostname = node.fetch("name")
+      machine.vm.network "private_network", ip: node.fetch("ip")
+      machine.vm.provider "virtualbox" do |provider|
+        provider.memory = node.fetch("memory")
+        provider.cpus = node.fetch("cpus")
+      end
+      if qemu_requested
+        raise "vagrant-qemu plugin is required for the qemu provider" unless Vagrant.has_plugin?("vagrant-qemu")
+        machine.vm.provider "qemu" do |provider|
+          provider.memory = "#{node.fetch('memory')}M"
+          provider.smp = "cpus=#{node.fetch('cpus')},sockets=1,cores=#{node.fetch('cpus')},threads=1"
+          provider.ssh_port = 50_022 + index
+          provider.advanced_network = ENV.fetch("FAULTKEEP_QEMU_ADVANCED_NETWORK", "1") == "1"
+          provider.net_mode = ENV.fetch("FAULTKEEP_QEMU_NETWORK_MODE", "socket_vmnet").to_sym
+        end
+      end
+      if ENV["FAULTKEEP_LAB_BINARY_ONLY"] == "1"
+        machine.vm.provision "shell",
+                             path: File.join(lab_root, "provision", "private-network.sh"),
+                             args: [node.fetch("ip")]
+        machine.vm.provision "file", source: bundle, destination: "/tmp/faultkeep-bundle.tar"
+        machine.vm.provision "file", source: signature, destination: "/tmp/faultkeep-bundle.sig"
+        machine.vm.provision "file", source: public_key, destination: "/tmp/faultkeep-bundle.pub"
+        machine.vm.provision "file",
+                             source: File.join(lab_root, "binaries.list"),
+                             destination: "/tmp/faultkeep-binaries.list"
+        machine.vm.provision "file",
+                             source: File.join(state_root, "artifact-signing.pub"),
+                             destination: "/tmp/faultkeep-artifact-signing.pub"
+        machine.vm.provision "shell", path: File.join(lab_root, "provision", "binaries.sh")
+        next
+      end
+      machine.vm.provision "file", source: bundle, destination: "/tmp/faultkeep-bundle.tar"
+      machine.vm.provision "file", source: signature, destination: "/tmp/faultkeep-bundle.sig"
+      machine.vm.provision "file", source: public_key, destination: "/tmp/faultkeep-bundle.pub"
+      machine.vm.provision "file",
+                           source: File.join(lab_root, "binaries.list"),
+                           destination: "/tmp/faultkeep-binaries.list"
+      machine.vm.provision "file",
+                           source: validate_only ? File.join(lab_root, "topology.json") : File.join(state_root, "artifact-signing.pub"),
+                           destination: "/tmp/faultkeep-artifact-signing.pub"
+      machine.vm.provision "file",
+                           source: File.join(lab_root, "scripts", "database_failover_probe.sh"),
+                           destination: "/tmp/faultkeep-database-failover-probe"
+      machine.vm.provision "file",
+                           source: File.join(lab_root, "scripts", "function_acceptance_probe.sh"),
+                           destination: "/tmp/faultkeep-function-acceptance-probe"
+      machine.vm.provision "file",
+                           source: validate_only ? File.join(lab_root, "topology.json") : File.join(state_root, "keys", "#{node.fetch('name')}.key"),
+                           destination: "/tmp/faultkeep-evidence.key"
+      machine.vm.provision "file",
+                           source: validate_only ? File.join(lab_root, "topology.json") : File.join(state_root, "database.password"),
+                           destination: "/tmp/faultkeep-database.password"
+      machine.vm.provision "file",
+                           source: validate_only ? File.join(lab_root, "topology.json") : File.join(state_root, "replication.password"),
+                           destination: "/tmp/faultkeep-replication.password"
+      machine.vm.provision "file",
+                           source: validate_only ? File.join(lab_root, "topology.json") : File.join(state_root, "secret-authorizations.json"),
+                           destination: "/tmp/faultkeep-secret-authorizations.json"
+      machine.vm.provision "file",
+                           source: validate_only ? File.join(lab_root, "topology.json") : File.join(state_root, "gateway-callers.json"),
+                           destination: "/tmp/faultkeep-gateway-callers.json"
+      machine.vm.provision "file",
+                           source: validate_only ? File.join(lab_root, "topology.json") : File.join(state_root, "operator-authorizations.json"),
+                           destination: "/tmp/faultkeep-operator-authorizations.json"
+      machine.vm.provision "file",
+                           source: validate_only ? File.join(lab_root, "topology.json") : File.join(state_root, "control-authorizations.json"),
+                           destination: "/tmp/faultkeep-control-authorizations.json"
+      machine.vm.provision "file",
+                           source: validate_only ? File.join(lab_root, "topology.json") : File.join(state_root, "edge-authorizations.json"),
+                           destination: "/tmp/faultkeep-edge-authorizations.json"
+      machine.vm.provision "file",
+                           source: validate_only ? File.join(lab_root, "topology.json") : File.join(state_root, "tls", "ca.pem"),
+                           destination: "/tmp/faultkeep-ca.pem"
+      machine.vm.provision "file",
+                           source: validate_only ? File.join(lab_root, "topology.json") : File.join(state_root, "tls", "#{node.fetch('name')}.pem"),
+                           destination: "/tmp/faultkeep-node.pem"
+      machine.vm.provision "file",
+                           source: validate_only ? File.join(lab_root, "topology.json") : File.join(state_root, "tls", "#{node.fetch('name')}.key"),
+                           destination: "/tmp/faultkeep-node.key"
+      machine.vm.provision "file",
+                           source: validate_only ? File.join(lab_root, "topology.json") : File.join(state_root, "gateway-spki.sha256"),
+                           destination: "/tmp/faultkeep-gateway-spki.sha256"
+      machine.vm.provision "shell",
+                           path: File.join(lab_root, "provision", "common.sh"),
+                           args: [node.fetch("name")]
+      machine.vm.provision "shell",
+                           path: File.join(lab_root, "provision", "role.sh"),
+                           args: [node.fetch("role"), node.fetch("name"), node.fetch("ip")]
+    end
+  end
+end

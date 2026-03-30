@@ -785,6 +785,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "faultkeep-lab"
+version = "0.0.0"
+dependencies = [
+ "crossbeam-channel",
+ "faultkeep-acceptance",
+ "faultkeep-agent",
+ "faultkeep-runtime-kernel",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "signal-hook",
+]
+
+[[package]]
 name = "faultkeep-plugin-sdk"
 version = "0.0.0"
 dependencies = [

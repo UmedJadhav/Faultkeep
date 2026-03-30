@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "box": "generic/debian12",
+  "box_version": "4.3.12",
+  "network": "192.168.56",
+  "nodes": [
+    { "name": "load-balancer", "role": "load-balancer", "ip": "192.168.56.10", "memory": 768, "cpus": 1 },
+    { "name": "database-1", "role": "database-primary", "ip": "192.168.56.11", "memory": 1024, "cpus": 1 },
+    { "name": "database-2", "role": "database-standby", "ip": "192.168.56.12", "memory": 1024, "cpus": 1 },
+    { "name": "controller-1", "role": "controller", "ip": "192.168.56.21", "memory": 1024, "cpus": 1 },
+    { "name": "controller-2", "role": "controller", "ip": "192.168.56.22", "memory": 1024, "cpus": 1 },
+    { "name": "controller-3", "role": "controller", "ip": "192.168.56.23", "memory": 1024, "cpus": 1 },
+    { "name": "worker-1", "role": "worker", "ip": "192.168.56.31", "memory": 1536, "cpus": 2 },
+    { "name": "worker-2", "role": "worker", "ip": "192.168.56.32", "memory": 1536, "cpus": 2 },
+    { "name": "worker-3", "role": "worker", "ip": "192.168.56.33", "memory": 1536, "cpus": 2 },
+    { "name": "object-provider", "role": "object-provider", "ip": "192.168.56.41", "memory": 768, "cpus": 1 },
+    { "name": "secret-provider", "role": "secret-provider", "ip": "192.168.56.42", "memory": 768, "cpus": 1 },
+    { "name": "router", "role": "router", "ip": "192.168.56.43", "memory": 768, "cpus": 1 },
+    { "name": "observability", "role": "observability", "ip": "192.168.56.44", "memory": 768, "cpus": 1 }
+  ],
+  "workloads": ["http-service", "background-worker", "actor-plugin"]
+}
