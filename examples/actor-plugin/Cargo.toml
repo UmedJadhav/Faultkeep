@@ -1,0 +1,15 @@
+[package]
+name = "faultkeep-actor-plugin"
+description = "Typed actor-backed plugin example for Faultkeep"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+faultkeep-agent = { version = "=0.0.0", path = "../../crates/faultkeep-agent" }
+faultkeep-plugin-sdk = { version = "=0.0.0", path = "../../crates/faultkeep-plugin-sdk" }
+faultkeep-runtime-kernel = { version = "=0.1.0", path = "../../crates/faultkeep-runtime-kernel" }
+
+[lints]
+workspace = true
