@@ -7,14 +7,19 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   quality:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2
       - name: Run workspace quality gate
         run: make ci
       - name: Check dependency policy
@@ -23,10 +28,22 @@ jobs:
   msrv:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
       - name: Check minimum supported Rust version
         run: cargo check --workspace --all-targets --all-features
+
+  linux-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Linux runtime and agent verification suites
+        run: |
+          make linux-runtime-verify
+          make linux-agent-verify
 
   postgres-contract:
     runs-on: ubuntu-latest
@@ -42,8 +59,9 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
       - name: Execute real database contracts (missing database fails)
         env:
           FAULTKEEP_TEST_POSTGRES_URL: postgres://postgres:ephemeral-ci-only@localhost:5432/faultkeep_test
@@ -52,8 +70,9 @@ jobs:
   release-behavior:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
       - name: Build actual release panic probe
         run: cargo build --locked --release -p faultkeep-runtime-kernel --example release_panic_smoke
       - name: Require release process to survive task panic
@@ -62,8 +81,9 @@ jobs:
   security:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
       - name: Install RustSec audit client
         run: cargo install --locked cargo-audit
       - name: Scan repository and locked dependencies
@@ -74,10 +94,11 @@ jobs:
   concurrency-safety:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri,rust-src
+      - uses: Swatinem/rust-cache@v2
       - name: Check unsafe I/O helpers under Miri
         run: make miri-verify
       - name: Exhaustively model scheduler interleavings
@@ -86,8 +107,9 @@ jobs:
   fuzz:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
       - name: Install fuzz runner
         run: cargo install --locked cargo-fuzz
       - name: Execute every parser and wire target
@@ -98,9 +120,10 @@ jobs:
   sanitizer:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
+      - uses: Swatinem/rust-cache@v2
       - name: Run runtime tests under AddressSanitizer
         run: make sanitizer-verify

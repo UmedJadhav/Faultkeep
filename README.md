@@ -179,7 +179,26 @@ The [Makefile](Makefile) organizes verification into fast local checks and envir
 
 ---
 
-## Further Reading & Contributing
+## Releases & CI/CD
 
+GitHub Actions workflows under [.github/workflows](.github/workflows) automate continuous verification and signed release builds:
+
+- **[.github/workflows/ci.yml](.github/workflows/ci.yml):** Runs `make ci`, `cargo-deny`, Linux runtime/agent suites, live PostgreSQL contracts, release `panic = "unwind"` supervision checks, Miri, Loom, AddressSanitizer, and libFuzzer targets.
+- **[.github/workflows/security.yml](.github/workflows/security.yml):** Scheduled and per-PR dependency audit, secret scan, fuzz build, and memory/concurrency verification.
+- **[.github/workflows/release.yml](.github/workflows/release.yml):** Triggered on `v*.*.*` tags (or manually via `workflow_dispatch` for dry-run builds). It runs preflight gates, builds signed `x86_64` (`amd64`) and `aarch64` (`arm64`) Linux release bundles, CycloneDX SBOMs, provenance manifests, and Debian packages via [scripts/release-artifacts.sh](scripts/release-artifacts.sh) and [packaging/scripts/build-deb.sh](packaging/scripts/build-deb.sh), verifies every bundle with [packaging/scripts/faultkeep-verify-release](packaging/scripts/faultkeep-verify-release), attaches GitHub build provenance attestations, and publishes the GitHub Release.
+
+Published releases require the following repository secrets:
+
+| Secret | Purpose |
+| --- | --- |
+| `FAULTKEEP_COSIGN_PRIVATE_KEY` | Cosign private key used to sign binaries, `SHA256SUMS`, SBOM, provenance, and `.deb` packages |
+| `FAULTKEEP_COSIGN_PASSWORD` | Passphrase for `FAULTKEEP_COSIGN_PRIVATE_KEY` (optional if key is unencrypted) |
+| `FAULTKEEP_BUNDLE_SIGNING_KEY` | OpenSSL private key used to sign `faultkeep-bundle.tar` |
+
+Manual `workflow_dispatch` runs with `publish_release: false` fall back to ephemeral keys so the full build, packaging, and signature-verification pipeline can be tested without production signing secrets.
+
+---
+
+## Further Reading & Contributing
 - Read [ARCHITECTURE.md](ARCHITECTURE.md) for the crate dependency graph, module-by-module design, fencing protocols, I/O ownership model, and a contributor guide for adding features or fixing bugs.
 - Inspect [Cargo.toml](Cargo.toml), [Makefile](Makefile), and [.github/workflows/ci.yml](.github/workflows/ci.yml) for workspace lints, toolchain pinning, and CI gate definitions.
