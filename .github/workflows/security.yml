@@ -1,0 +1,63 @@
+name: Security qualification
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-and-secret-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Install locked audit tool
+        run: cargo install --locked cargo-audit
+      - name: Audit Rust dependencies
+        run: cargo audit --deny warnings
+      - name: Scan committed content for credential shapes
+        run: ./scripts/secret-scan.sh
+      - name: Enforce dependency source and license policy
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  parser-fuzz-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install locked fuzz driver
+        run: cargo install --locked cargo-fuzz
+      - name: Compile every fuzz target
+        run: cargo fuzz build --fuzz-dir fuzz
+
+  synchronization-models:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Explore custom synchronization schedules
+        run: cargo test -p faultkeep-runtime-kernel --test multi_executor_loom
+
+  unsafe-interpreter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Interpret owned unsafe library tests
+        run: cargo miri test -p faultkeep-io-uring --lib
+
+  address-sanitizer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Run memory safety instrumentation
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: cargo test --target x86_64-unknown-linux-gnu -p faultkeep-agent -p faultkeep-control -p faultkeep-services

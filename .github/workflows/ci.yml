@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy,rustfmt
+      - name: Run workspace quality gate
+        run: make ci
+      - name: Check dependency policy
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Check minimum supported Rust version
+        run: cargo check --workspace --all-targets --all-features
+
+  postgres-contract:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: ephemeral-ci-only
+          POSTGRES_DB: faultkeep_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Execute real database contracts (missing database fails)
+        env:
+          FAULTKEEP_TEST_POSTGRES_URL: postgres://postgres:ephemeral-ci-only@localhost:5432/faultkeep_test
+        run: cargo test --locked -p faultkeep-control -p faultkeep-functions live_postgres -- --ignored --test-threads=1
+
+  release-behavior:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Build actual release panic probe
+        run: cargo build --locked --release -p faultkeep-runtime-kernel --example release_panic_smoke
+      - name: Require release process to survive task panic
+        run: timeout 20s target/release/examples/release_panic_smoke
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Install RustSec audit client
+        run: cargo install --locked cargo-audit
+      - name: Scan repository and locked dependencies
+        run: |
+          ./scripts/secret-scan.sh
+          cargo audit --deny warnings
+
+  concurrency-safety:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri,rust-src
+      - name: Check unsafe I/O helpers under Miri
+        run: make miri-verify
+      - name: Exhaustively model scheduler interleavings
+        run: make loom-verify
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install fuzz runner
+        run: cargo install --locked cargo-fuzz
+      - name: Execute every parser and wire target
+        env:
+          FUZZ_SECONDS: 30
+        run: make fuzz-verify
+
+  sanitizer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Run runtime tests under AddressSanitizer
+        run: make sanitizer-verify
