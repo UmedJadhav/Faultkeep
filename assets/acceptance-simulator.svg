@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1020" height="576" viewBox="0 0 1020 576">
+  <defs>
+    <style>
+      text {
+        font-family: "SFMono-Regular", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+        font-size: 12.5px;
+      }
+      .title {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+        font-size: 12.5px;
+        font-weight: 600;
+        fill: #8b949e;
+      }
+    </style>
+  </defs>
+  <rect x="0.5" y="0.5" width="1019" height="575" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <path d="M1 10 Q1 1 10 1 L1010 1 Q1019 1 1019 10 L1019 40 L1 40 Z" fill="#161b22"/>
+  <line x1="1" y1="40" x2="1019" y2="40" stroke="#30363d"/>
+  <circle cx="20" cy="20" r="6" fill="#ff5f56"/>
+  <circle cx="40" cy="20" r="6" fill="#ffbd2e"/>
+  <circle cx="60" cy="20" r="6" fill="#27c93f"/>
+  <text x="510" y="24" text-anchor="middle" class="title">faultkeep-acceptance — deterministic datacenter failure simulation</text>
+  <text x="22" y="74" xml:space="preserve"><tspan fill="#7ee787">$</tspan><tspan fill="#e6edf3"> cargo run --quiet --locked -p faultkeep-acceptance --bin faultkeep-acceptance</tspan></text>
+  <text x="22" y="94" xml:space="preserve"><tspan fill="#c9d1d9">Faultkeep acceptance 1.0 (datacenter-v1)</tspan></text>
+  <text x="22" y="114" xml:space="preserve"><tspan fill="#c9d1d9">mode: model-only; release-eligible=false</tspan></text>
+  <text x="22" y="134" xml:space="preserve"><tspan fill="#c9d1d9">environment: 3 controllers, 3 workers, load-balancer=true, systemd-cgroup-v2=true, db-failover=true, providers=true, router=true, observability=true</tspan></text>
+  <text x="22" y="154" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">criterion-01</tspan> <tspan fill="#d29922">500ms</tspan> <tspan fill="#8b949e">[controllers=3,workers=3,identity=authenticated]</tspan></text>
+  <text x="22" y="174" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">criterion-02</tspan> <tspan fill="#d29922">4000ms</tspan> <tspan fill="#8b949e">[replicas=3,ssh=false,desired-state=durable]</tspan></text>
+  <text x="22" y="194" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">criterion-03</tspan> <tspan fill="#d29922">1000ms</tspan> <tspan fill="#8b949e">[router=healthy-only,logs=observed,metrics=observed,audit=observed]</tspan></text>
+  <text x="22" y="214" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">criterion-04</tspan> <tspan fill="#d29922">18000ms</tspan> <tspan fill="#8b949e">[generation=fenced,replacement=ready]</tspan></text>
+  <text x="22" y="234" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">criterion-05</tspan> <tspan fill="#d29922">80000ms</tspan> <tspan fill="#8b949e">[endpoint-withdrawal-ms=10000,replacement-ms=80000,owners=unique]</tspan></text>
+  <text x="22" y="254" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">criterion-06</tspan> <tspan fill="#d29922">15000ms</tspan> <tspan fill="#8b949e">[bad-canary=isolated,rollback=A,max-unavailable=0]</tspan></text>
+  <text x="22" y="274" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">criterion-07</tspan> <tspan fill="#d29922">9000ms</tspan> <tspan fill="#8b949e">[minimum-ready=2,drain=complete]</tspan></text>
+  <text x="22" y="294" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">criterion-08</tspan> <tspan fill="#d29922">700ms</tspan> <tspan fill="#8b949e">[cpu=enforced,memory=enforced,tasks=enforced,port=reserved,identity=scoped,quota=transactional]</tspan></text>
+  <text x="22" y="314" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">criterion-09</tspan> <tspan fill="#d29922">6000ms</tspan> <tspan fill="#8b949e">[generation=rotated,control-secret-bytes=false,logs-redacted=true]</tspan></text>
+  <text x="22" y="334" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">criterion-10</tspan> <tspan fill="#d29922">12000ms</tspan> <tspan fill="#8b949e">[leader-epoch=advanced,assignments=uncorrupted]</tspan></text>
+  <text x="22" y="354" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">criterion-11</tspan> <tspan fill="#d29922">35000ms</tspan> <tspan fill="#8b949e">[rpo-ms=0,rto-ms=35000,owners=unique]</tspan></text>
+  <text x="22" y="374" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">criterion-12</tspan> <tspan fill="#d29922">20000ms</tspan> <tspan fill="#8b949e">[upgrade=rolling,rollback=compatible,manual-edit=false]</tspan></text>
+  <text x="22" y="394" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">failure-db-primary</tspan> <tspan fill="#d29922">8000ms</tspan> <tspan fill="#8b949e">[retry=bounded,assignment-corruption=false]</tspan></text>
+  <text x="22" y="414" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">failure-network-partition</tspan> <tspan fill="#d29922">25000ms</tspan> <tspan fill="#8b949e">[suspect-window=bounded,stale-placement=fenced]</tspan></text>
+  <text x="22" y="434" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">failure-object-provider</tspan> <tspan fill="#d29922">2000ms</tspan> <tspan fill="#8b949e">[existing=running,new-rollout=paused]</tspan></text>
+  <text x="22" y="454" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">failure-secret-provider</tspan> <tspan fill="#d29922">2000ms</tspan> <tspan fill="#8b949e">[existing-policy=retain-generation,new-replica=fail-closed]</tspan></text>
+  <text x="22" y="474" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">failure-router-restart</tspan> <tspan fill="#d29922">1000ms</tspan> <tspan fill="#8b949e">[watch=relisted,healthy-set=reconstructed]</tspan></text>
+  <text x="22" y="494" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">failure-control-outage</tspan> <tspan fill="#d29922">40000ms</tspan> <tspan fill="#8b949e">[data-plane=continues,local-supervision=bounded,mutations=unavailable]</tspan></text>
+  <text x="22" y="514" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">failure-controller-upgrade</tspan> <tspan fill="#d29922">15000ms</tspan> <tspan fill="#8b949e">[quorum=retained,rollback=qualified]</tspan></text>
+  <text x="22" y="534" xml:space="preserve"><tspan fill="#3fb950" font-weight="600">PASS</tspan> <tspan fill="#79c0ff">failure-stale-assignment</tspan> <tspan fill="#d29922">300001ms</tspan> <tspan fill="#8b949e">[expired=rejected,old-session=rejected]</tspan></text>
+  <text x="22" y="554" xml:space="preserve"><tspan fill="#3fb950" font-weight="700">result: PASS</tspan></text>
+</svg>

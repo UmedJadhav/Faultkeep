@@ -71,6 +71,30 @@ For a deep dive into crate layering, module responsibilities, concurrency/I/O mo
 
 ---
 
+## Faultkeep in Action
+
+Faultkeep is a native Rust daemon and CLI platform (with no separate web frontend). Below are real terminal captures from the workspace's deterministic datacenter acceptance simulator, Loom concurrency models, bounded actor/foundations labs, and operator tooling.
+
+### Deterministic Datacenter Acceptance Simulation
+
+Runs 20 criteria and fault-injection scenarios — canary rollback, leader failover, database primary loss, network partition fencing, secret rotation, and stale-assignment rejection:
+
+![Faultkeep acceptance simulator output](assets/acceptance-simulator.svg)
+
+### Runtime Kernel, Loom Models & Bounded Backpressure
+
+Exhaustive Loom scheduler interleaving tests alongside the bounded actor counter and OS systems labs:
+
+![Faultkeep runtime kernel and Loom output](assets/runtime-loom-labs.svg)
+
+### Operator CLI Prechecks & Deterministic Workload Generator
+
+Machine-readable local `faultkeepctl doctor` validation and seeded `faultkeep-workload` invocation generation:
+
+![Faultkeep CLI doctor and workload generator output](assets/cli-doctor-workload.svg)
+
+---
+
 ## Workspace Layout
 
 | Path | Crate / Artifact | Role |
