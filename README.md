@@ -79,19 +79,19 @@ Faultkeep is a native Rust daemon and CLI platform (with no separate web fronten
 
 Runs 20 criteria and fault-injection scenarios — canary rollback, leader failover, database primary loss, network partition fencing, secret rotation, and stale-assignment rejection:
 
-![Faultkeep acceptance simulator output](assets/acceptance-simulator.svg)
+![Faultkeep acceptance simulator output](assets/acceptance-simulator.png)
 
 ### Runtime Kernel, Loom Models & Bounded Backpressure
 
 Exhaustive Loom scheduler interleaving tests alongside the bounded actor counter and OS systems labs:
 
-![Faultkeep runtime kernel and Loom output](assets/runtime-loom-labs.svg)
+![Faultkeep runtime kernel and Loom output](assets/runtime-loom-labs.png)
 
 ### Operator CLI Prechecks & Deterministic Workload Generator
 
 Machine-readable local `faultkeepctl doctor` validation and seeded `faultkeep-workload` invocation generation:
 
-![Faultkeep CLI doctor and workload generator output](assets/cli-doctor-workload.svg)
+![Faultkeep CLI doctor and workload generator output](assets/cli-doctor-workload.png)
 
 ---
 
