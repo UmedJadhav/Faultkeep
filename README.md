@@ -73,7 +73,29 @@ For a deep dive into crate layering, module responsibilities, concurrency/I/O mo
 
 ## Faultkeep in Action
 
-Faultkeep is a native Rust daemon and CLI platform (with no separate web frontend). Below are real terminal captures from the workspace's deterministic datacenter acceptance simulator, Loom concurrency models, bounded actor/foundations labs, and operator tooling.
+Faultkeep ships both native Rust daemons/CLI tooling and a read-only React/TypeScript operator companion console ([companion/](companion/README.md)). Below are screenshots from the operator UI alongside terminal captures from the deterministic datacenter acceptance simulator, Loom concurrency models, and CLI prechecks.
+
+### Operator Companion UI
+
+The read-only operator console ([companion/frontend](companion/frontend/package.json)) is built with React 19, TypeScript, D3, and Zod schema validation. It separates synthetic scenario observations from real measured telemetry, enforces strict CSP/origin boundaries, and never acts as a shadow control plane.
+
+**Fleet Overview & Regional Rack Inspection** — Inspect per-region node readiness, CPU utilization, generation alignment, and rack-level health across assets, processes, and plugins:
+
+![Faultkeep operator UI fleet overview and rack inspection](assets/ui-fleet-overview.png)
+
+**Global Command Palette Search** — Keyboard-driven jump across assets, supervised processes, PIDs, and plugins (`↑`/`↓`, `Enter`, `Esc`):
+
+![Faultkeep operator UI command palette search](assets/ui-command-palette.png)
+
+**Measured Rolling Traffic History** — Bounded 120-sample D3 time-series with keyboard sample inspection (`Left`/`Right`, `Home`/`End`), explicit line breaks on missing values or instance restarts, and opt-in live follow:
+
+![Faultkeep operator UI measured rolling traffic history](assets/ui-measured-history.png)
+
+**Live Request & Fault-Injection Workbench** — Exercise real local catalogue reads and SQLite-backed demo orders against supervised processes while observing active fault profiles and instance boundaries:
+
+![Faultkeep operator UI request workbench](assets/ui-request-workbench.png)
+
+To run the companion UI locally, see [companion/README.md](companion/README.md).
 
 ### Deterministic Datacenter Acceptance Simulation
 
@@ -117,6 +139,7 @@ Machine-readable local `faultkeepctl doctor` validation and seeded `faultkeep-wo
 | `lab/` | Vagrant & shell probes | Multi-host Vagrant topology, provisioning scripts, and live failover/acceptance probes |
 | `fuzz/` | `faultkeep-fuzz` | Standalone `cargo-fuzz` targets for `manifest`, `protocol`, `archive`, and `api_wire` |
 | `demo/` | Optional demo adapters | Python/Podman orchestration wrappers for running `service-journey` locally |
+| `companion/` | Operator companion UI | Read-only React/TypeScript/D3 inspection console and local Python collector/demo server |
 
 ---
 

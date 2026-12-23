@@ -1,0 +1,591 @@
+{
+  "mode": "demo",
+  "served_at": 1790676000,
+  "assets": [
+    {
+      "schema_version": 1,
+      "observed_at": 1790675988,
+      "source": "Deterministic demo fixture / companion/model.py (synthetic)",
+      "asset": {
+        "name": "atlas-bm-01",
+        "address": "192.0.2.10",
+        "zone": "blr / rack-04",
+        "os": "Ubuntu 24.04 LTS \u00b7 fixture",
+        "agent_version": "0.1.0 \u00b7 fixture",
+        "health": "ready",
+        "id": "atlas-bm-01",
+        "kind": "bm",
+        "cpu_count": 32,
+        "memory_bytes": 137438953472,
+        "cpu_percent": 28.4,
+        "memory_used_bytes": 40802189312,
+        "uptime_seconds": 84212
+      },
+      "processes": [
+        {
+          "name": "faultkeep-agent",
+          "state": "running",
+          "started_at": "2026-09-28 10:30:00 UTC",
+          "id": "atlas-bm-01:100:boot-demo",
+          "ownership": "Demo fixture: agent root",
+          "pid": 100,
+          "ppid": 1,
+          "cpu_percent": 0.8,
+          "rss_bytes": 42000000,
+          "uptime_seconds": 84200,
+          "parent_id": null,
+          "plugin_ids": []
+        },
+        {
+          "name": "receipt-api",
+          "state": "ready",
+          "started_at": "2026-09-28 11:00:00 UTC",
+          "id": "atlas-bm-01:200:boot-demo",
+          "ownership": "Demo fixture: explicit supervisor child and plugin binding",
+          "pid": 200,
+          "ppid": 100,
+          "cpu_percent": 13.2,
+          "rss_bytes": 180000000,
+          "uptime_seconds": 82100,
+          "parent_id": "atlas-bm-01:100:boot-demo",
+          "plugin_ids": ["receipt-api"]
+        },
+        {
+          "name": "event-consumer",
+          "state": "ready",
+          "started_at": "2026-09-28 11:00:00 UTC",
+          "id": "atlas-bm-01:201:boot-demo",
+          "ownership": "Demo fixture: explicit supervisor child and plugin binding",
+          "pid": 201,
+          "ppid": 100,
+          "cpu_percent": 14.2,
+          "rss_bytes": 230000000,
+          "uptime_seconds": 82100,
+          "parent_id": "atlas-bm-01:100:boot-demo",
+          "plugin_ids": ["event-consumer"]
+        }
+      ],
+      "plugins": [
+        {
+          "id": "receipt-api",
+          "state": "ready",
+          "desired_generation": 8,
+          "current_generation": 8
+        },
+        {
+          "id": "event-consumer",
+          "state": "ready",
+          "desired_generation": 3,
+          "current_generation": 3
+        }
+      ],
+      "metrics": [
+        {
+          "name": "faultkeep_runtime_runnable",
+          "value": 18,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_runtime_mailbox_depth",
+          "value": 0,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_ipc_connections",
+          "value": 2,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_plugin_restarts_total",
+          "value": 0,
+          "labels": "plugin=\"receipt-api\""
+        }
+      ],
+      "events": [
+        {
+          "at": 1790675968,
+          "level": "info",
+          "message": "Reconciliation completed. Desired state observed."
+        },
+        {
+          "at": 1790675868,
+          "level": "info",
+          "message": "Plugin event-consumer authenticated at generation 3."
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "observed_at": 1790675987,
+      "source": "Deterministic demo fixture / companion/model.py (synthetic)",
+      "asset": {
+        "name": "atlas-bm-02",
+        "address": "192.0.2.11",
+        "zone": "blr / rack-04",
+        "os": "Ubuntu 24.04 LTS \u00b7 fixture",
+        "agent_version": "0.1.0 \u00b7 fixture",
+        "health": "degraded",
+        "id": "atlas-bm-02",
+        "kind": "bm",
+        "cpu_count": 32,
+        "memory_bytes": 137438953472,
+        "cpu_percent": 67.2,
+        "memory_used_bytes": 40802189312,
+        "uptime_seconds": 93412
+      },
+      "processes": [
+        {
+          "name": "faultkeep-agent",
+          "state": "running",
+          "started_at": "2026-09-28 10:30:00 UTC",
+          "id": "atlas-bm-02:100:boot-demo",
+          "ownership": "Demo fixture: agent root",
+          "pid": 100,
+          "ppid": 1,
+          "cpu_percent": 0.8,
+          "rss_bytes": 42000000,
+          "uptime_seconds": 84200,
+          "parent_id": null,
+          "plugin_ids": []
+        },
+        {
+          "name": "receipt-api",
+          "state": "starting",
+          "started_at": "2026-09-28 11:00:00 UTC",
+          "id": "atlas-bm-02:200:boot-demo",
+          "ownership": "Demo fixture: explicit supervisor child and plugin binding",
+          "pid": 200,
+          "ppid": 100,
+          "cpu_percent": 17.2,
+          "rss_bytes": 180000000,
+          "uptime_seconds": 82100,
+          "parent_id": "atlas-bm-02:100:boot-demo",
+          "plugin_ids": ["receipt-api"]
+        },
+        {
+          "name": "event-consumer",
+          "state": "ready",
+          "started_at": "2026-09-28 11:00:00 UTC",
+          "id": "atlas-bm-02:201:boot-demo",
+          "ownership": "Demo fixture: explicit supervisor child and plugin binding",
+          "pid": 201,
+          "ppid": 100,
+          "cpu_percent": 18.2,
+          "rss_bytes": 230000000,
+          "uptime_seconds": 82100,
+          "parent_id": "atlas-bm-02:100:boot-demo",
+          "plugin_ids": ["event-consumer"]
+        }
+      ],
+      "plugins": [
+        {
+          "id": "receipt-api",
+          "state": "starting",
+          "desired_generation": 8,
+          "current_generation": 7
+        },
+        {
+          "id": "event-consumer",
+          "state": "ready",
+          "desired_generation": 3,
+          "current_generation": 3
+        }
+      ],
+      "metrics": [
+        {
+          "name": "faultkeep_runtime_runnable",
+          "value": 25,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_runtime_mailbox_depth",
+          "value": 3,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_ipc_connections",
+          "value": 2,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_plugin_restarts_total",
+          "value": 2,
+          "labels": "plugin=\"receipt-api\""
+        }
+      ],
+      "events": [
+        {
+          "at": 1790675967,
+          "level": "warning",
+          "message": "Generation 8 awaiting readiness; current generation is 7."
+        },
+        {
+          "at": 1790675867,
+          "level": "info",
+          "message": "Plugin event-consumer authenticated at generation 3."
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "observed_at": 1790675986,
+      "source": "Deterministic demo fixture / companion/model.py (synthetic)",
+      "asset": {
+        "name": "nebula-vm-01",
+        "address": "192.0.2.12",
+        "zone": "blr / zone-a",
+        "os": "Ubuntu 24.04 LTS \u00b7 fixture",
+        "agent_version": "0.1.0 \u00b7 fixture",
+        "health": "ready",
+        "id": "nebula-vm-01",
+        "kind": "vm",
+        "cpu_count": 8,
+        "memory_bytes": 17179869184,
+        "cpu_percent": 16.8,
+        "memory_used_bytes": 5368709120,
+        "uptime_seconds": 102612
+      },
+      "processes": [
+        {
+          "name": "faultkeep-agent",
+          "state": "running",
+          "started_at": "2026-09-28 10:30:00 UTC",
+          "id": "nebula-vm-01:100:boot-demo",
+          "ownership": "Demo fixture: agent root",
+          "pid": 100,
+          "ppid": 1,
+          "cpu_percent": 0.8,
+          "rss_bytes": 42000000,
+          "uptime_seconds": 84200,
+          "parent_id": null,
+          "plugin_ids": []
+        },
+        {
+          "name": "receipt-api",
+          "state": "ready",
+          "started_at": "2026-09-28 11:00:00 UTC",
+          "id": "nebula-vm-01:200:boot-demo",
+          "ownership": "Demo fixture: explicit supervisor child and plugin binding",
+          "pid": 200,
+          "ppid": 100,
+          "cpu_percent": null,
+          "rss_bytes": 180000000,
+          "uptime_seconds": 82100,
+          "parent_id": "nebula-vm-01:100:boot-demo",
+          "plugin_ids": ["receipt-api"]
+        },
+        {
+          "name": "event-consumer",
+          "state": "ready",
+          "started_at": "2026-09-28 11:00:00 UTC",
+          "id": "nebula-vm-01:201:boot-demo",
+          "ownership": "Demo fixture: explicit supervisor child and plugin binding",
+          "pid": 201,
+          "ppid": 100,
+          "cpu_percent": null,
+          "rss_bytes": 230000000,
+          "uptime_seconds": 82100,
+          "parent_id": "nebula-vm-01:100:boot-demo",
+          "plugin_ids": ["event-consumer"]
+        }
+      ],
+      "plugins": [
+        {
+          "id": "receipt-api",
+          "state": "ready",
+          "desired_generation": 8,
+          "current_generation": 8
+        },
+        {
+          "id": "event-consumer",
+          "state": "ready",
+          "desired_generation": 3,
+          "current_generation": 3
+        }
+      ],
+      "metrics": [
+        {
+          "name": "faultkeep_runtime_runnable",
+          "value": 32,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_runtime_mailbox_depth",
+          "value": 6,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_ipc_connections",
+          "value": 2,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_plugin_restarts_total",
+          "value": 4,
+          "labels": "plugin=\"receipt-api\""
+        }
+      ],
+      "events": [
+        {
+          "at": 1790675966,
+          "level": "info",
+          "message": "Reconciliation completed. Desired state observed."
+        },
+        {
+          "at": 1790675866,
+          "level": "info",
+          "message": "Plugin event-consumer authenticated at generation 3."
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "observed_at": 1790675514,
+      "source": "Deterministic demo fixture / companion/model.py (synthetic)",
+      "asset": {
+        "name": "nebula-vm-02",
+        "address": "192.0.2.13",
+        "zone": "blr / zone-b",
+        "os": "Ubuntu 24.04 LTS \u00b7 fixture",
+        "agent_version": "0.1.0 \u00b7 fixture",
+        "health": "ready",
+        "id": "nebula-vm-02",
+        "kind": "vm",
+        "cpu_count": 8,
+        "memory_bytes": 17179869184,
+        "cpu_percent": 41.3,
+        "memory_used_bytes": 5368709120,
+        "uptime_seconds": 111812
+      },
+      "processes": [
+        {
+          "name": "faultkeep-agent",
+          "state": "running",
+          "started_at": "2026-09-28 10:30:00 UTC",
+          "id": "nebula-vm-02:100:boot-demo",
+          "ownership": "Demo fixture: agent root",
+          "pid": 100,
+          "ppid": 1,
+          "cpu_percent": 0.8,
+          "rss_bytes": 42000000,
+          "uptime_seconds": 84200,
+          "parent_id": null,
+          "plugin_ids": []
+        },
+        {
+          "name": "receipt-api",
+          "state": "ready",
+          "started_at": "2026-09-28 11:00:00 UTC",
+          "id": "nebula-vm-02:200:boot-demo",
+          "ownership": "Demo fixture: explicit supervisor child and plugin binding",
+          "pid": 200,
+          "ppid": 100,
+          "cpu_percent": 25.2,
+          "rss_bytes": 180000000,
+          "uptime_seconds": 82100,
+          "parent_id": "nebula-vm-02:100:boot-demo",
+          "plugin_ids": ["receipt-api"]
+        },
+        {
+          "name": "event-consumer",
+          "state": "ready",
+          "started_at": "2026-09-28 11:00:00 UTC",
+          "id": "nebula-vm-02:201:boot-demo",
+          "ownership": "Demo fixture: explicit supervisor child and plugin binding",
+          "pid": 201,
+          "ppid": 100,
+          "cpu_percent": 26.2,
+          "rss_bytes": 230000000,
+          "uptime_seconds": 82100,
+          "parent_id": "nebula-vm-02:100:boot-demo",
+          "plugin_ids": ["event-consumer"]
+        }
+      ],
+      "plugins": [
+        {
+          "id": "receipt-api",
+          "state": "ready",
+          "desired_generation": 8,
+          "current_generation": 8
+        },
+        {
+          "id": "event-consumer",
+          "state": "ready",
+          "desired_generation": 3,
+          "current_generation": 3
+        }
+      ],
+      "metrics": [
+        {
+          "name": "faultkeep_runtime_runnable",
+          "value": 39,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_runtime_mailbox_depth",
+          "value": 9,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_ipc_connections",
+          "value": 2,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_plugin_restarts_total",
+          "value": 6,
+          "labels": "plugin=\"receipt-api\""
+        }
+      ],
+      "events": [
+        {
+          "at": 1790675494,
+          "level": "info",
+          "message": "Reconciliation completed. Desired state observed."
+        },
+        {
+          "at": 1790675394,
+          "level": "info",
+          "message": "Plugin event-consumer authenticated at generation 3."
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "observed_at": 1790675984,
+      "source": "Deterministic demo fixture / companion/model.py (synthetic)",
+      "asset": {
+        "name": "orion-bm-01",
+        "address": "192.0.2.14",
+        "zone": "bom / rack-02",
+        "os": "Ubuntu 24.04 LTS \u00b7 fixture",
+        "agent_version": "0.1.0 \u00b7 fixture",
+        "health": "ready",
+        "id": "orion-bm-01",
+        "kind": "bm",
+        "cpu_count": 32,
+        "memory_bytes": 137438953472,
+        "cpu_percent": 35.1,
+        "memory_used_bytes": 40802189312,
+        "uptime_seconds": 121012
+      },
+      "processes": [
+        {
+          "name": "faultkeep-agent",
+          "state": "running",
+          "started_at": "2026-09-28 10:30:00 UTC",
+          "id": "orion-bm-01:100:boot-demo",
+          "ownership": "Demo fixture: agent root",
+          "pid": 100,
+          "ppid": 1,
+          "cpu_percent": 0.8,
+          "rss_bytes": 42000000,
+          "uptime_seconds": 84200,
+          "parent_id": null,
+          "plugin_ids": []
+        },
+        {
+          "name": "receipt-api",
+          "state": "ready",
+          "started_at": "2026-09-28 11:00:00 UTC",
+          "id": "orion-bm-01:200:boot-demo",
+          "ownership": "Demo fixture: explicit supervisor child and plugin binding",
+          "pid": 200,
+          "ppid": 100,
+          "cpu_percent": 29.2,
+          "rss_bytes": 180000000,
+          "uptime_seconds": 82100,
+          "parent_id": "orion-bm-01:100:boot-demo",
+          "plugin_ids": ["receipt-api"]
+        },
+        {
+          "name": "event-consumer",
+          "state": "ready",
+          "started_at": "2026-09-28 11:00:00 UTC",
+          "id": "orion-bm-01:201:boot-demo",
+          "ownership": "Demo fixture: explicit supervisor child and plugin binding",
+          "pid": 201,
+          "ppid": 100,
+          "cpu_percent": 30.2,
+          "rss_bytes": 230000000,
+          "uptime_seconds": 82100,
+          "parent_id": "orion-bm-01:100:boot-demo",
+          "plugin_ids": ["event-consumer"]
+        }
+      ],
+      "plugins": [
+        {
+          "id": "receipt-api",
+          "state": "ready",
+          "desired_generation": 8,
+          "current_generation": 8
+        },
+        {
+          "id": "event-consumer",
+          "state": "ready",
+          "desired_generation": 3,
+          "current_generation": 3
+        }
+      ],
+      "metrics": [
+        {
+          "name": "faultkeep_runtime_runnable",
+          "value": 46,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_runtime_mailbox_depth",
+          "value": 12,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_ipc_connections",
+          "value": 2,
+          "labels": ""
+        },
+        {
+          "name": "faultkeep_plugin_restarts_total",
+          "value": 8,
+          "labels": "plugin=\"receipt-api\""
+        }
+      ],
+      "events": [
+        {
+          "at": 1790675964,
+          "level": "info",
+          "message": "Reconciliation completed. Desired state observed."
+        },
+        {
+          "at": 1790675864,
+          "level": "info",
+          "message": "Plugin event-consumer authenticated at generation 3."
+        }
+      ]
+    },
+    {
+      "schema_version": 1,
+      "observed_at": 1790675983,
+      "source": "Deterministic demo fixture / companion/model.py (synthetic)",
+      "asset": {
+        "name": "orion-vm-01",
+        "address": "192.0.2.15",
+        "zone": "bom / zone-a",
+        "os": "Ubuntu 24.04 LTS \u00b7 fixture",
+        "agent_version": "0.1.0 \u00b7 fixture",
+        "health": "unknown",
+        "id": "orion-vm-01",
+        "kind": "vm",
+        "cpu_count": 8,
+        "memory_bytes": 17179869184,
+        "cpu_percent": null,
+        "memory_used_bytes": null,
+        "uptime_seconds": null
+      },
+      "processes": [],
+      "plugins": [],
+      "metrics": [],
+      "events": []
+    }
+  ],
+  "errors": []
+}

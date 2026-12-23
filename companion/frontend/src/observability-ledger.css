@@ -1,0 +1,173 @@
+.observability-ledger {
+  --ledger-ink: var(--fk-ink);
+  --ledger-muted: var(--fk-muted, var(--fk-ink));
+  --ledger-surface: var(--fk-surface, #fff);
+  --ledger-canvas: var(--fk-canvas);
+  --ledger-action: var(--fk-action, var(--fk-secondary));
+  --ledger-warning: var(--fk-warning, #89540d);
+  --ledger-critical: var(--fk-critical, #a23642);
+  --ledger-border: var(--fk-border);
+  --ledger-focus: var(--fk-action, var(--fk-secondary));
+  --ledger-fast: var(--fk-fast, 140ms);
+  color: var(--ledger-ink);
+}
+.observability-ledger .chart-workspace {
+  gap: var(--space-3, 12px);
+  padding: var(--space-4, 16px) var(--space-5, 24px);
+  background: var(--ledger-canvas);
+  border: 1px solid var(--ledger-border);
+  border-radius: var(--fk-radius-panel, 12px);
+}
+.observability-ledger .chart-workspace > div {
+  color: var(--ledger-action);
+}
+.observability-ledger .chart-workspace b,
+.observability-ledger .chart-caption,
+.observability-ledger .chart-detail strong {
+  color: var(--ledger-ink);
+}
+.observability-ledger .chart-workspace small,
+.observability-ledger .chart-controls label,
+.observability-ledger .chart-hint,
+.observability-ledger .chart-axis text,
+.observability-ledger .asset-axis,
+.observability-ledger .axis-title,
+.observability-ledger .mark-value,
+.observability-ledger .chart-footnote {
+  color: var(--ledger-muted);
+  fill: var(--ledger-muted);
+}
+.observability-ledger .chart-controls {
+  gap: var(--space-3, 12px);
+}
+.observability-ledger .d3-chart {
+  min-width: 0;
+  color: var(--ledger-muted);
+}
+.observability-ledger .chart-axis line {
+  stroke: var(--ledger-border);
+}
+.observability-ledger .zero-axis {
+  stroke: var(--fk-ink);
+  stroke-width: 1.5;
+}
+.observability-ledger .metric-bar,
+.observability-ledger .event-dot,
+.observability-ledger .resource-dot {
+  fill: var(--ledger-action);
+  transition: none;
+}
+.observability-ledger .chart-mark text {
+  transition: none;
+}
+.observability-ledger .pointer-origin .chart-mark .metric-bar,
+.observability-ledger .pointer-origin .chart-mark .event-dot,
+.observability-ledger .pointer-origin .chart-mark .resource-dot,
+.observability-ledger .pointer-origin .chart-mark text {
+  transition:
+    fill var(--ledger-fast) ease,
+    opacity var(--ledger-fast) ease;
+}
+.observability-ledger .stale-mark .metric-bar,
+.observability-ledger .stale-mark .event-dot,
+.observability-ledger .stale-mark .resource-dot {
+  fill: var(--ledger-warning);
+}
+.observability-ledger .critical-mark .event-dot {
+  fill: var(--ledger-critical);
+}
+.observability-ledger .chart-mark[aria-pressed="true"] .metric-bar,
+.observability-ledger .chart-mark:focus-visible .metric-bar {
+  fill: var(--fk-ink);
+}
+.observability-ledger .chart-mark.stale-mark[aria-pressed="true"] .metric-bar {
+  fill: #70430a;
+}
+.observability-ledger .chart-mark[aria-pressed="true"] .mark-hit,
+.observability-ledger .chart-mark:hover .mark-hit,
+.observability-ledger .chart-mark:focus-visible .mark-hit {
+  fill: var(--fk-canvas);
+}
+.observability-ledger .chart-mark:focus-visible .mark-hit {
+  stroke: var(--ledger-focus);
+  stroke-width: 1.5;
+}
+.observability-ledger .chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  padding: 8px 20px;
+  color: var(--ledger-muted);
+  font-size: 12px;
+}
+.observability-ledger .chart-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.observability-ledger .legend-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--ledger-action);
+}
+.observability-ledger .legend-swatch.stale {
+  background: var(--ledger-warning);
+}
+.observability-ledger .legend-swatch.critical {
+  background: var(--ledger-critical);
+}
+.observability-ledger .legend-zero {
+  width: 2px;
+  height: 13px;
+  background: var(--ledger-muted);
+}
+.observability-ledger .chart-detail {
+  background: var(--ledger-surface);
+  border-color: var(--ledger-border);
+}
+.observability-ledger .chart-detail a {
+  color: var(--ledger-action);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.observability-ledger .chart-footnote {
+  border-color: var(--ledger-border);
+}
+.observability-ledger .chart-mark text {
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 520px) {
+  .observability-ledger .chart-workspace {
+    padding: 12px;
+  }
+  .observability-ledger .chart-legend {
+    padding-inline: 12px;
+  }
+  .observability-ledger .chart-detail {
+    align-items: flex-start;
+  }
+}
+@media (prefers-contrast: more) {
+  .observability-ledger .chart-axis line {
+    stroke: var(--ledger-muted);
+    stroke-width: 1.5;
+  }
+  .observability-ledger .chart-mark[aria-pressed="true"] .mark-hit {
+    fill: var(--fk-border);
+  }
+  .observability-ledger .chart-legend {
+    color: var(--ledger-ink);
+  }
+  .observability-ledger .chart-mark:focus-visible .mark-hit {
+    stroke-width: 2;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .observability-ledger .pointer-origin .chart-mark .metric-bar,
+  .observability-ledger .pointer-origin .chart-mark .event-dot,
+  .observability-ledger .pointer-origin .chart-mark .resource-dot,
+  .observability-ledger .pointer-origin .chart-mark text {
+    transition: opacity var(--ledger-fast) linear;
+  }
+}

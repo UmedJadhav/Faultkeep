@@ -1,0 +1,260 @@
+:root {
+  color-scheme: light;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --control-height: 40px;
+  --control-radius: 8px;
+  --fk-canvas: #f6f7f8;
+  --fk-surface: #ffffff;
+  --fk-ink: #252a32;
+  --fk-secondary: #505965;
+  --fk-muted: #646d79;
+  --fk-nav: #191d25;
+  --fk-action: #5c4bb7;
+  --fk-ready: #176d60;
+  --fk-warning: #89540d;
+  --fk-critical: #a23642;
+  --fk-border: #e0e3e7;
+  --fk-radius-control: 8px;
+  --fk-radius-panel: 12px;
+  --fk-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --fk-ease-in-out: var(--fk-ease-out);
+  --fk-fast: 140ms;
+  --fk-standard: 180ms;
+  --fk-panel: 250ms;
+
+  --control-border: var(--fk-border);
+  --control-focus: var(--fk-action);
+}
+.select-trigger.select-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+  min-width: 0;
+  min-height: var(--control-height);
+  padding: var(--space-2) var(--space-3);
+  margin: 0;
+  border: 1px solid var(--control-border);
+  border-radius: var(--fk-radius-control);
+  background: var(--fk-surface);
+  color: var(--fk-ink);
+  font-size: 12px;
+  line-height: 1.5;
+  font-weight: 500;
+  text-align: left;
+  box-shadow: 0 1px 2px #2630440a;
+  transition:
+    background-color var(--fk-fast) ease,
+    border-color var(--fk-fast) ease,
+    color var(--fk-fast) ease,
+    box-shadow var(--fk-fast) ease,
+    transform var(--fk-fast) var(--fk-ease-out);
+}
+.select-trigger > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.select-trigger > svg {
+  flex: 0 0 16px;
+  color: var(--fk-muted);
+}
+.select-trigger[aria-expanded="true"] {
+  border-color: var(--fk-action);
+  box-shadow: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .select-trigger:hover:not(:disabled) {
+    border-color: var(--fk-action);
+    background: var(--fk-canvas);
+  }
+}
+.select-trigger:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.select-trigger:focus-visible {
+  outline: 3px solid var(--fk-action);
+  outline-offset: 3px;
+}
+.select-trigger:disabled {
+  cursor: not-allowed;
+  background: var(--fk-canvas);
+  opacity: 0.6;
+}
+.select-menu {
+  position: fixed;
+  z-index: 1000;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 8px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--fk-radius-control);
+  background: var(--fk-surface);
+  box-shadow: 0 12px 32px #191d2520;
+}
+.select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: 40px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: 6px;
+  color: var(--fk-ink);
+  font:
+    500 12px/1.5 Inter,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
+  cursor: pointer;
+  transition:
+    background-color var(--fk-fast) ease,
+    color var(--fk-fast) ease,
+    opacity var(--fk-fast) ease;
+}
+.select-option > span {
+  overflow-wrap: anywhere;
+}
+.select-option > svg {
+  flex-shrink: 0;
+}
+.select-option[data-active="true"] {
+  background: var(--fk-canvas);
+  color: var(--fk-action);
+}
+.select-option[aria-selected="true"] {
+  color: var(--fk-action);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--fk-border);
+}
+.select-option[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+@media (prefers-reduced-motion: reduce) {
+  .select-trigger:active:not(:disabled) {
+    transform: none;
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .select-menu {
+    background: var(--fk-surface);
+    box-shadow: 0 8px 24px #17203330;
+  }
+}
+
+/* One spacing scale for both workspaces, charts, forms and search. */
+.app .page-heading {
+  gap: var(--space-4);
+  margin-block: var(--space-5);
+}
+.app .stats,
+.app .two-col,
+.app .overview-grid {
+  gap: var(--space-5);
+}
+.app .panel-head {
+  padding: var(--space-4) var(--space-5);
+  gap: var(--space-4);
+}
+.app .filters,
+.app .chart-controls,
+.app .chart-workspace,
+.app .studio-header,
+.app .workload-actions,
+.controller-workspace .controller-controls {
+  gap: var(--space-3);
+}
+.app .filters > label,
+.app .chart-controls label,
+.app .india-chart-controls label,
+.app .workload-actions label,
+.controller-workspace label {
+  gap: var(--space-2);
+}
+.app .india-chart-controls label {
+  display: grid;
+}
+.app .search,
+.app .command-trigger {
+  min-height: var(--control-height);
+  border: 1px solid var(--control-border);
+  border-radius: var(--control-radius);
+  background: #fff;
+}
+.app .search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+}
+.app .search input {
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 0;
+  min-height: 22px;
+  width: 100%;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.app .search:focus-within,
+.command-input:focus-within {
+  outline: 2px solid var(--control-focus);
+  outline-offset: 2px;
+}
+.app .search input:focus-visible,
+.command-input input:focus-visible {
+  outline: none;
+}
+.app .command-input {
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+.app .command-results button {
+  padding: var(--space-3) var(--space-4);
+  gap: var(--space-3);
+}
+.app .command-footer {
+  padding: var(--space-3) var(--space-4);
+}
+.controller-workspace {
+  padding: var(--space-6);
+}
+.controller-workspace label {
+  margin-block: var(--space-4);
+}
+.controller-workspace .controller-login {
+  padding: var(--space-5);
+}
+.controller-workspace input {
+  min-height: var(--control-height);
+  border-radius: var(--control-radius);
+  padding: var(--space-2) var(--space-3);
+}
+.select-trigger.select-trigger:active {
+  transform: none;
+}
+@media (max-width: 760px) {
+  .app .stats,
+  .app .two-col,
+  .app .overview-grid {
+    gap: var(--space-4);
+  }
+  .app .panel-head,
+  .controller-workspace,
+  .controller-workspace .controller-login {
+    padding: var(--space-4);
+  }
+  .app .page-heading {
+    margin-block: var(--space-4);
+  }
+}
