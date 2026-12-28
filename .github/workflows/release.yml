@@ -91,15 +91,15 @@ jobs:
           command -v ruby >/dev/null || (sudo apt-get update && sudo apt-get install -y ruby)
 
       - name: Run workspace CI gate
-        run: make ci
+        run: ./scripts/ci-run-with-annotations.sh "preflight (make ci)" make ci
 
       - name: Run Linux runtime and agent gates
         run: |
-          make linux-runtime-verify
-          make linux-agent-verify
+          ./scripts/ci-run-with-annotations.sh "preflight (make linux-runtime-verify)" make linux-runtime-verify
+          ./scripts/ci-run-with-annotations.sh "preflight (make linux-agent-verify)" make linux-agent-verify
 
       - name: Verify release panic=unwind supervision
-        run: make release-panic-verify
+        run: ./scripts/ci-run-with-annotations.sh "preflight (make release-panic-verify)" make release-panic-verify
 
       - name: Scan repository for secrets
         run: ./scripts/secret-scan.sh
@@ -196,7 +196,19 @@ jobs:
             (sudo apt-get update && sudo apt-get install -y ruby file dpkg openssl)
 
       - name: Install Syft (SBOM generator)
+        id: syft
         uses: anchore/sbom-action/download-syft@v0
+
+      - name: Ensure Syft is on PATH
+        shell: bash
+        env:
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: |
+          set -euo pipefail
+          if ! command -v syft >/dev/null 2>&1 && [[ -n "${SYFT_CMD}" && -x "${SYFT_CMD}" ]]; then
+            sudo ln -sf "${SYFT_CMD}" /usr/local/bin/syft
+          fi
+          syft --version
 
       - name: Install Cosign (artifact signer)
         uses: sigstore/cosign-installer@v4.1.4

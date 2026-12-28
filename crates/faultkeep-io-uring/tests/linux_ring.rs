@@ -196,7 +196,9 @@ fn connect_retains_socket_and_address_until_terminal_cqe() {
 
 #[test]
 fn multishot_accept_keeps_listener_until_terminal_cqe() {
-    let Some(mut driver) = driver(8, 2) else {
+    // maximum_operations is shared across the 1 active multishot accept and the 2 concurrently
+    // queued nonterminal accept CQEs before pop_completion drains them.
+    let Some(mut driver) = driver(8, 4) else {
         return;
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -54,7 +54,7 @@ if [ "$status" -eq 0 ]; then
   exit 0
 fi
 
-highlights="$(grep -nE 'FAILED|panicked at|error|Error' "$tmp_log" | tail -n 40 || true)"
+highlights="$(grep -nE 'FAILED|panicked at|^error(\[|:)|make: \*\*\*' "$tmp_log" | tail -n 40 || true)"
 tail_output="$(tail -n 60 "$tmp_log" || true)"
 
 summary="Command exited with status ${status}."
