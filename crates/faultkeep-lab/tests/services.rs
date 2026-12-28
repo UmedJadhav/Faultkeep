@@ -9,9 +9,22 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+fn create_private_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .expect("private dir");
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path).expect("private dir");
+}
 
 fn root(name: &str) -> PathBuf {
     let nonce = SystemTime::now()
@@ -22,7 +35,7 @@ fn root(name: &str) -> PathBuf {
         "faultkeep-lab-{name}-{}-{nonce}",
         std::process::id()
     ));
-    fs::create_dir(&path).expect("root");
+    create_private_dir(&path);
     path
 }
 
@@ -133,7 +146,7 @@ fn object_and_secret_symlinks_do_not_escape_roots() {
         200
     );
     let secret_root = root.join("secrets");
-    fs::create_dir(&secret_root).expect("secret root");
+    create_private_dir(&secret_root);
     let secrets = SecretProvider::new(secret_root).expect("secrets");
     let response = secrets.handle(request("GET", "/v1/secrets/team/name/v1", Vec::new()));
     assert_eq!(response.status(), 403);

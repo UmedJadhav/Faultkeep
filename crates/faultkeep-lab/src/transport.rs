@@ -400,6 +400,16 @@ pub fn prepare_root(path: &Path) -> Result<(), TransportError> {
     if !path.is_absolute() {
         return Err(TransportError::UnsafePath);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .map_err(TransportError::Io)?;
+    }
+    #[cfg(not(unix))]
     fs::create_dir_all(path).map_err(TransportError::Io)?;
     let metadata = fs::symlink_metadata(path).map_err(TransportError::Io)?;
     if !metadata.file_type().is_dir() || peer_writable(&metadata) {

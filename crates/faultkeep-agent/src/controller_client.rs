@@ -987,7 +987,7 @@ fn prepare_artifact(
         request.signature_key_id,
         request.trust_root,
     )?;
-    fs::create_dir_all(request.artifact_root.join("objects")).map_err(ControllerError::Io)?;
+    create_private_dir_all(&request.artifact_root.join("objects")).map_err(ControllerError::Io)?;
     let object = request
         .artifact_root
         .join("objects")
@@ -1192,11 +1192,7 @@ fn download_verified(
         NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)
-            .map_err(ControllerError::Io)?;
+        let mut file = create_private_file(&temporary).map_err(ControllerError::Io)?;
         let mut hasher = sha2::Sha256::new();
         let mut written = 0_u64;
         write_artifact_chunk(&mut file, &mut hasher, &initial, &mut written, length)?;
@@ -1372,18 +1368,14 @@ fn refresh_desired_state(path: &Path) -> Result<(), ControllerError> {
 
 fn persist_json(path: &Path, value: &impl Serialize) -> Result<(), ControllerError> {
     let parent = path.parent().ok_or(ControllerError::InvalidConfig)?;
-    fs::create_dir_all(parent).map_err(ControllerError::Io)?;
+    create_private_dir_all(parent).map_err(ControllerError::Io)?;
     let bytes = serde_json::to_vec(value).map_err(|_| ControllerError::Protocol)?;
     let temporary = path.with_extension(format!(
         "tmp-{}-{}",
         std::process::id(),
         NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)
-        .map_err(ControllerError::Io)?;
+    let mut file = create_private_file(&temporary).map_err(ControllerError::Io)?;
     file.write_all(&bytes)
         .and_then(|()| file.sync_all())
         .map_err(ControllerError::Io)?;
@@ -1391,6 +1383,32 @@ fn persist_json(path: &Path, value: &impl Serialize) -> Result<(), ControllerErr
     File::open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(ControllerError::Io)
+}
+
+fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o750)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
+    }
+}
+
+fn create_private_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o640);
+    }
+    options.open(path)
 }
 
 fn request_id(prefix: &str) -> String {

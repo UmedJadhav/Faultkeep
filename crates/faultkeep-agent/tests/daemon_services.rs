@@ -7,10 +7,10 @@ use faultkeep_agent::daemon::{
 use faultkeep_agent::sync_handshake::{HandshakeStore, SyncPreparationStep};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -28,13 +28,41 @@ fn temporary_directory(name: &str) -> PathBuf {
         .as_nanos();
     let path =
         std::env::temp_dir().join(format!("faultkeep-{name}-{}-{nonce}", std::process::id()));
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("temporary directory must be created");
+    }
+    #[cfg(not(unix))]
     fs::create_dir(&path).expect("temporary directory must be created");
     path
 }
 
-fn write_config(root: &std::path::Path, name: &str, body: &str) -> PathBuf {
+fn create_private_dir_all(path: &Path) {
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o750)
+            .create(path)
+            .expect("private directory must be created");
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(path).expect("private directory must be created");
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) {
+    fs::write(path, contents).expect("fixture file must be written");
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o640))
+        .expect("fixture file permissions must be set");
+}
+
+fn write_config(root: &Path, name: &str, body: &str) -> PathBuf {
     let path = root.join(name);
-    fs::write(&path, body).expect("configuration fixture must be written");
+    write_private_file(&path, body.as_bytes());
     path
 }
 
@@ -210,14 +238,14 @@ fn synchronizer_publishes_verified_intent_and_rejects_tampering() {
     let agent_progress = root.join("agent-progress");
     let release = artifacts.join("releases/release-a");
     let objects = artifacts.join("objects");
-    fs::create_dir_all(artifacts.join("releases")).expect("release root must be created");
-    fs::create_dir_all(&objects).expect("object root must be created");
-    fs::create_dir_all(handoff.join("objects")).expect("handoff root must be created");
-    fs::create_dir(&plugins).expect("plugin root must be created");
-    fs::create_dir(&agent_progress).expect("agent progress root must be created");
+    create_private_dir_all(&artifacts.join("releases"));
+    create_private_dir_all(&objects);
+    create_private_dir_all(&handoff.join("objects"));
+    create_private_dir_all(&plugins);
+    create_private_dir_all(&agent_progress);
     let content = tar_archive("manifest.toml", b"placeholder");
     let digest = format!("{:x}", Sha256::digest(&content));
-    fs::write(handoff.join("objects").join(&digest), &content).expect("object must be handed off");
+    write_private_file(&handoff.join("objects").join(&digest), &content);
     let issued = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("test clock must be valid")
@@ -236,11 +264,10 @@ fn synchronizer_publishes_verified_intent_and_rejects_tampering() {
             "disabled": false
         }]
     });
-    fs::write(
-        handoff.join("desired-state.json"),
-        serde_json::to_vec(&desired).expect("desired state must encode"),
-    )
-    .expect("desired state must be written");
+    write_private_file(
+        &handoff.join("desired-state.json"),
+        &serde_json::to_vec(&desired).expect("desired state must encode"),
+    );
     let config = SyncerConfig {
         schema_version: 1,
         artifact_root: artifacts.clone(),
@@ -296,16 +323,14 @@ fn synchronizer_publishes_verified_intent_and_rejects_tampering() {
     assert!(transaction.intent.is_some());
 
     let bad_digest = "0".repeat(64);
-    fs::write(handoff.join("objects").join(&bad_digest), b"tampered")
-        .expect("tampered object must be handed off");
+    write_private_file(&handoff.join("objects").join(&bad_digest), b"tampered");
     let mut tampered = desired;
     tampered["revision"] = serde_json::json!(2);
     tampered["plugins"][0]["sha256"] = serde_json::json!(bad_digest);
-    fs::write(
-        handoff.join("desired-state.json"),
-        serde_json::to_vec(&tampered).expect("desired state must encode"),
-    )
-    .expect("desired state must be written");
+    write_private_file(
+        &handoff.join("desired-state.json"),
+        &serde_json::to_vec(&tampered).expect("desired state must encode"),
+    );
     assert!(matches!(
         reconcile_syncer_once(config),
         Err(DaemonError::DigestMismatch)

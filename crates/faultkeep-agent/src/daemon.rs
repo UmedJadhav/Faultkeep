@@ -1859,6 +1859,16 @@ fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, DaemonError> {
 }
 
 fn prepare_owned_directory(path: &Path) -> Result<(), DaemonError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o750)
+            .create(path)
+            .map_err(DaemonError::Io)?;
+    }
+    #[cfg(not(unix))]
     fs::create_dir_all(path).map_err(DaemonError::Io)?;
     let metadata = fs::symlink_metadata(path).map_err(DaemonError::Io)?;
     if !metadata.file_type().is_dir() || peer_writable(&metadata) {

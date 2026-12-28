@@ -128,10 +128,42 @@ mod tests {
         ffi::OsString,
         fs,
         net::IpAddr,
+        path::{Path, PathBuf},
         time::{SystemTime, UNIX_EPOCH},
     };
 
     const PACKAGED_CONFIG: &str = include_str!("../../../../packaging/config/agent.toml");
+
+    fn create_private_temp_dir(prefix: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("test clock must be valid")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .expect("temporary directory must be created");
+        }
+        #[cfg(not(unix))]
+        fs::create_dir(&root).expect("temporary directory must be created");
+        root
+    }
+
+    fn write_fixture_file(path: &Path, contents: &str, mode: u32) {
+        fs::write(path, contents).expect("fixture must be written");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                .expect("fixture permissions must be set");
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+    }
 
     #[test]
     fn configuration_values_cannot_be_overridden() {
@@ -162,27 +194,13 @@ mod tests {
 
     #[test]
     fn authenticated_direct_mode_accepts_exact_required_flags() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("test clock must be valid")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "faultkeep-agent-cli-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir(&root).expect("temporary directory must be created");
+        let root = create_private_temp_dir("faultkeep-agent-cli");
         let ca = root.join("ca.pem");
         let certificate = root.join("node.pem");
         let key = root.join("node.key");
-        for path in [&ca, &certificate, &key] {
-            fs::write(path, "credential").expect("credential fixture must be written");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&key, fs::Permissions::from_mode(0o440))
-                .expect("private key permissions must be set");
-        }
+        write_fixture_file(&ca, "credential", 0o640);
+        write_fixture_file(&certificate, "credential", 0o640);
+        write_fixture_file(&key, "credential", 0o440);
         let arguments = [
             OsString::from("--controller"),
             OsString::from("https://controller.invalid:7443"),
@@ -219,27 +237,13 @@ mod tests {
 
     #[test]
     fn direct_mode_accepts_exact_worker_trust_policy() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("test clock must be valid")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "faultkeep-agent-worker-cli-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir(&root).expect("temporary directory must be created");
+        let root = create_private_temp_dir("faultkeep-agent-worker-cli");
         let ca = root.join("ca.pem");
         let certificate = root.join("node.pem");
         let key = root.join("node.key");
-        for path in [&ca, &certificate, &key] {
-            fs::write(path, "credential").expect("credential fixture must be written");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&key, fs::Permissions::from_mode(0o440))
-                .expect("private key permissions must be set");
-        }
+        write_fixture_file(&ca, "credential", 0o640);
+        write_fixture_file(&certificate, "credential", 0o640);
+        write_fixture_file(&key, "credential", 0o440);
         let digest = "a".repeat(64);
         let arguments = [
             OsString::from("--controller"),
@@ -276,29 +280,15 @@ mod tests {
 
     #[test]
     fn packaged_worker_policy_accepts_an_identity_overlay() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("test clock must be valid")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "faultkeep-agent-config-cli-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir(&root).expect("temporary directory must be created");
+        let root = create_private_temp_dir("faultkeep-agent-config-cli");
         let config_path = root.join("agent.toml");
         let ca = root.join("ca.pem");
         let certificate = root.join("node.pem");
         let key = root.join("node.key");
-        fs::write(&config_path, PACKAGED_CONFIG).expect("config fixture must be written");
-        for path in [&ca, &certificate, &key] {
-            fs::write(path, "credential").expect("credential fixture must be written");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&key, fs::Permissions::from_mode(0o440))
-                .expect("private key permissions must be set");
-        }
+        write_fixture_file(&config_path, PACKAGED_CONFIG, 0o640);
+        write_fixture_file(&ca, "credential", 0o640);
+        write_fixture_file(&certificate, "credential", 0o640);
+        write_fixture_file(&key, "credential", 0o440);
         let arguments = [
             OsString::from("--config"),
             config_path.into_os_string(),
