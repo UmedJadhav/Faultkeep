@@ -20,6 +20,11 @@ jobs:
         with:
           components: clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Ensure Ruby is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v ruby >/dev/null || (sudo apt-get update && sudo apt-get install -y ruby)
       - name: Run workspace quality gate
         run: make ci
       - name: Check dependency policy

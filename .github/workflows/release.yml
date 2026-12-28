@@ -84,6 +84,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Ensure Ruby is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v ruby >/dev/null || (sudo apt-get update && sudo apt-get install -y ruby)
+
       - name: Run workspace CI gate
         run: make ci
 
@@ -134,6 +140,13 @@ jobs:
         with:
           key: release-${{ matrix.rust_target }}
 
+      - name: Ensure native C build tools are available
+        shell: bash
+        run: |
+          set -euo pipefail
+          (command -v cc >/dev/null && command -v make >/dev/null && command -v perl >/dev/null && command -v pkg-config >/dev/null) || \
+            (sudo apt-get update && sudo apt-get install -y build-essential perl pkg-config)
+
       - name: Compile workspace release binaries
         shell: bash
         env:
@@ -175,17 +188,18 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.97.1
 
-      - name: Ensure Ruby is available
+      - name: Ensure packaging tools are available
         shell: bash
         run: |
           set -euo pipefail
-          command -v ruby >/dev/null || (sudo apt-get update && sudo apt-get install -y ruby)
+          (command -v ruby >/dev/null && command -v file >/dev/null && command -v dpkg-deb >/dev/null && command -v openssl >/dev/null) || \
+            (sudo apt-get update && sudo apt-get install -y ruby file dpkg openssl)
 
       - name: Install Syft (SBOM generator)
         uses: anchore/sbom-action/download-syft@v0
 
       - name: Install Cosign (artifact signer)
-        uses: sigstore/cosign-installer@v4
+        uses: sigstore/cosign-installer@v4.1.4
 
       - name: Download prebuilt amd64 binaries
         uses: actions/download-artifact@v4
@@ -270,23 +284,23 @@ jobs:
             BUNDLE_SIGNING_KEY="${BUNDLE_KEY}" \
               ./scripts/release-artifacts.sh dist
 
+            FAULTKEEP_RELEASE_INVENTORY="${GITHUB_WORKSPACE}/packaging/runtime-binaries.list" \
+            FAULTKEEP_RELEASE_VERIFY_KEY="${COSIGN_PUB}" \
+              ./packaging/scripts/faultkeep-verify-release --bundle "${PWD}/dist"
+            openssl dgst -sha256 -verify dist/faultkeep-bundle.pub -signature dist/faultkeep-bundle.sig dist/faultkeep-bundle.tar
+
+            tar -C dist -czf "release-assets/faultkeep-${RELEASE_VERSION}-${rust_target}.tar.gz" .
+
             COSIGN_PASSWORD="${SIGNING_COSIGN_PASSWORD}" \
             SIGNING_KEY="${COSIGN_KEY}" \
               ./packaging/scripts/build-deb.sh "${RELEASE_VERSION}" "${deb_arch}" dist
 
-            FAULTKEEP_RELEASE_INVENTORY="${GITHUB_WORKSPACE}/packaging/runtime-binaries.list" \
-            FAULTKEEP_RELEASE_VERIFY_KEY="${COSIGN_PUB}" \
-              ./packaging/scripts/faultkeep-verify-release --bundle "${PWD}/dist"
-
             deb_file="dist/faultkeep_${RELEASE_VERSION}_${deb_arch}.deb"
             sha256sum --strict -c "${deb_file}.sha256"
             cosign verify-blob --key "${COSIGN_PUB}" --bundle "${deb_file}.sig" "${deb_file}"
-            openssl dgst -sha256 -verify dist/faultkeep-bundle.pub -signature dist/faultkeep-bundle.sig dist/faultkeep-bundle.tar
-
-            tar -C dist -czf "release-assets/faultkeep-${RELEASE_VERSION}-${rust_target}.tar.gz" .
             cp "${deb_file}" release-assets/
-            cp "${deb_file}.sha256" release-assets/
             cp "${deb_file}.sig" release-assets/
+            (cd release-assets && sha256sum "faultkeep_${RELEASE_VERSION}_${deb_arch}.deb" > "faultkeep_${RELEASE_VERSION}_${deb_arch}.deb.sha256")
             cp dist/sbom.cdx.json "release-assets/faultkeep-${RELEASE_VERSION}-${rust_target}.sbom.cdx.json"
             cp dist/provenance.json "release-assets/faultkeep-${RELEASE_VERSION}-${rust_target}.provenance.json"
             cp dist/SHA256SUMS "release-assets/faultkeep-${RELEASE_VERSION}-${rust_target}.SHA256SUMS"

@@ -273,12 +273,19 @@ fn completion_storm_preserves_mailbox_and_timer_progress() {
         .expect("budgeted readiness adapter");
     use std::io::Write;
     writer.write_all(b"ready").expect("make descriptor ready");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while dispatcher.metrics().pending < 202 {
+        assert!(
+            Instant::now() < deadline,
+            "timer or readiness adapter did not enter fair dispatcher before deadline"
+        );
+        thread::yield_now();
+    }
     let mut gate_state = gate.0.lock().expect("gate lock");
     gate_state.1 = true;
     gate.1.notify_all();
     drop(gate_state);
 
-    let deadline = Instant::now() + Duration::from_secs(2);
     let mut counts = progress.0.lock().expect("progress lock");
     while (counts.0, counts.1) != (1, 1) {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -294,7 +301,17 @@ fn completion_storm_preserves_mailbox_and_timer_progress() {
         "storm consumed more than one completion before another lane progressed"
     );
     drop(counts);
-    let metrics = dispatcher.metrics();
+    let metrics = loop {
+        let metrics = dispatcher.metrics();
+        if metrics.mailboxes == 1 && metrics.timers == 1 {
+            break metrics;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dispatcher metrics did not record mailbox and timer progress: {metrics:?}"
+        );
+        thread::yield_now();
+    };
     assert_eq!(metrics.mailboxes, 1);
     assert_eq!(metrics.timers, 1);
     assert!(metrics.completions < 200 || metrics.pending == 0);
