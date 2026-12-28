@@ -1867,7 +1867,11 @@ fn load_tls(
     }
     validate_secret_file(private_key)?;
     let key = PrivateKeyDer::from_pem_file(private_key).map_err(|_| DaemonError::InvalidTls)?;
-    let builder = ServerConfig::builder();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| DaemonError::InvalidTls)?;
     if let Some(client_ca) = client_ca {
         let mut roots = rustls::RootCertStore::empty();
         let authorities = CertificateDer::pem_file_iter(client_ca)
@@ -1880,9 +1884,10 @@ fn load_tls(
         for authority in authorities {
             roots.add(authority).map_err(|_| DaemonError::InvalidTls)?;
         }
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|_| DaemonError::InvalidTls)?;
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|_| DaemonError::InvalidTls)?;
         builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(certificates, key)

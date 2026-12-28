@@ -235,7 +235,7 @@ fn authenticated_sdk_stream_bridges_the_typed_operation_contract() {
         registration.payload_type = "faultkeep.registration.hmac-sha256".to_owned();
         registration.payload_bytes = hmac::sign(
             &hmac::Key::new(hmac::HMAC_SHA256, &secret_bytes),
-            b"placement-1\04",
+            b"placement-1\x004",
         )
         .as_ref()
         .to_vec();

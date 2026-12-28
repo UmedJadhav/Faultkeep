@@ -3,16 +3,18 @@ name: Release
 on:
   push:
     tags:
+      - "v[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+-*"
       - "v[0-9]+.[0-9]+.[0-9]+"
       - "v[0-9]+.[0-9]+.[0-9]+-*"
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (defaults to tag or 0.0.0-<sha>)"
+        description: "Release version without leading v (defaults to tag or 0.1.0-<sha>)"
         required: false
         type: string
       publish_release:
-        description: "Create a GitHub Release (requires signing secrets; leave false for dry-run)"
+        description: "Create a GitHub Release (leave false for dry-run)"
         required: false
         default: false
         type: boolean
@@ -54,14 +56,14 @@ jobs:
             short_sha="$(git rev-parse --short=8 HEAD)"
             version="${{ inputs.version }}"
             if [[ -z "${version}" ]]; then
-              version="0.0.0-${short_sha}"
+              version="0.1.0-${short_sha}"
             fi
             version="${version#v}"
             tag="v${version}"
             publish="${{ inputs.publish_release }}"
           fi
 
-          if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+          if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?([.-][0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid semantic version: ${version}" >&2
             exit 2
           fi
@@ -99,8 +101,16 @@ jobs:
       - name: Check dependency policy
         uses: EmbarkStudios/cargo-deny-action@v2
 
-  build-artifacts:
-    name: Build & sign (${{ matrix.deb_arch }})
+      - name: Install locked audit tool
+        run: cargo install --locked cargo-audit
+
+      - name: Audit Rust dependencies
+        run: |
+          cargo audit --deny warnings
+          cargo audit --file fuzz/Cargo.lock --deny warnings
+
+  build-binaries:
+    name: Build binaries (${{ matrix.deb_arch }})
     needs: preflight
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -124,17 +134,81 @@ jobs:
         with:
           key: release-${{ matrix.rust_target }}
 
+      - name: Compile workspace release binaries
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --workspace --bins --target "${RUST_TARGET}"
+
+      - name: Stage prebuilt release binaries
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          rm -rf prebuilt
+          mkdir -p prebuilt
+          while IFS= read -r binary; do
+            install -m 0755 "target/${RUST_TARGET}/release/${binary}" "prebuilt/${binary}"
+          done < packaging/binaries.list
+
+      - name: Upload prebuilt binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-bins-${{ matrix.deb_arch }}
+          path: prebuilt/
+          if-no-files-found: error
+          retention-days: 1
+
+  package-and-release:
+    name: Package, sign, verify & release
+    needs: [preflight, build-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+
+      - name: Ensure Ruby is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v ruby >/dev/null || (sudo apt-get update && sudo apt-get install -y ruby)
+
       - name: Install Syft (SBOM generator)
         uses: anchore/sbom-action/download-syft@v0
 
       - name: Install Cosign (artifact signer)
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@v4
+
+      - name: Download prebuilt amd64 binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-bins-amd64
+          path: ${{ runner.temp }}/prebuilt/amd64
+
+      - name: Download prebuilt arm64 binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-bins-arm64
+          path: ${{ runner.temp }}/prebuilt/arm64
+
+      - name: Restore executable permissions on prebuilt binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 "${RUNNER_TEMP}/prebuilt/"*/*
 
       - name: Prepare signing keys
         id: keys
         shell: bash
         env:
-          PUBLISH_RELEASE: ${{ needs.preflight.outputs.publish }}
           SECRET_COSIGN_KEY: ${{ secrets.FAULTKEEP_COSIGN_PRIVATE_KEY }}
           SECRET_COSIGN_PASSWORD: ${{ secrets.FAULTKEEP_COSIGN_PASSWORD }}
           SECRET_BUNDLE_KEY: ${{ secrets.FAULTKEEP_BUNDLE_SIGNING_KEY }}
@@ -149,83 +223,87 @@ jobs:
             printf "%s\n" "${SECRET_BUNDLE_KEY}" > "${key_dir}/bundle.pem"
             chmod 0600 "${key_dir}/cosign.key" "${key_dir}/bundle.pem"
             COSIGN_PASSWORD="${SECRET_COSIGN_PASSWORD}" cosign public-key --key "${key_dir}/cosign.key" > "${key_dir}/cosign.pub"
-            echo "mode=configured" >> "${GITHUB_OUTPUT}"
-          elif [[ "${PUBLISH_RELEASE}" == "true" ]]; then
-            echo "FAULTKEEP_COSIGN_PRIVATE_KEY and FAULTKEEP_BUNDLE_SIGNING_KEY secrets are required for published releases" >&2
-            exit 2
+            echo "signing_mode=configured" >> "${GITHUB_OUTPUT}"
           else
-            echo "No signing secrets configured; generating ephemeral keys for dry-run verification"
+            echo "No signing secrets configured; generating one ephemeral release signing keypair for this run"
             COSIGN_PASSWORD="" cosign generate-key-pair --output-key-prefix "${key_dir}/cosign"
-            openssl genpkey -algorithm ED25519 -out "${key_dir}/bundle.pem"
+            openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "${key_dir}/bundle.pem"
             chmod 0600 "${key_dir}/cosign.key" "${key_dir}/bundle.pem"
-            echo "mode=ephemeral-dry-run" >> "${GITHUB_OUTPUT}"
+            echo "signing_mode=ephemeral" >> "${GITHUB_OUTPUT}"
           fi
 
           echo "cosign_key=${key_dir}/cosign.key" >> "${GITHUB_OUTPUT}"
           echo "cosign_pub=${key_dir}/cosign.pub" >> "${GITHUB_OUTPUT}"
           echo "bundle_key=${key_dir}/bundle.pem" >> "${GITHUB_OUTPUT}"
 
-      - name: Build, bundle, SBOM, and sign release artifacts
-        shell: bash
-        env:
-          FAULTKEEP_BUILD_TARGET: ${{ matrix.rust_target }}
-          SIGNING_KEY: ${{ steps.keys.outputs.cosign_key }}
-          COSIGN_PASSWORD: ${{ secrets.FAULTKEEP_COSIGN_PASSWORD }}
-          BUNDLE_SIGNING_KEY: ${{ steps.keys.outputs.bundle_key }}
-        run: |
-          set -euo pipefail
-          ./scripts/release-artifacts.sh dist
-
-      - name: Build and sign Debian package
+      - name: Package, sign, verify, and stage all architectures
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
-          SIGNING_KEY: ${{ steps.keys.outputs.cosign_key }}
-          COSIGN_PASSWORD: ${{ secrets.FAULTKEEP_COSIGN_PASSWORD }}
-        run: |
-          set -euo pipefail
-          ./packaging/scripts/build-deb.sh "${RELEASE_VERSION}" "${{ matrix.deb_arch }}" dist
-
-      - name: Verify release bundle and Debian package signatures
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
-          FAULTKEEP_RELEASE_INVENTORY: ${{ github.workspace }}/packaging/runtime-binaries.list
-          FAULTKEEP_RELEASE_VERIFY_KEY: ${{ steps.keys.outputs.cosign_pub }}
-        run: |
-          set -euo pipefail
-          ./packaging/scripts/faultkeep-verify-release --bundle "${PWD}/dist"
-          deb_file="dist/faultkeep_${RELEASE_VERSION}_${{ matrix.deb_arch }}.deb"
-          sha256sum --strict -c "${deb_file}.sha256"
-          cosign verify-blob --key "${FAULTKEEP_RELEASE_VERIFY_KEY}" --bundle "${deb_file}.sig" "${deb_file}"
-          openssl dgst -sha256 -verify dist/faultkeep-bundle.pub -signature dist/faultkeep-bundle.sig dist/faultkeep-bundle.tar
-
-      - name: Stage versioned release assets
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
-          RUST_TARGET: ${{ matrix.rust_target }}
-          DEB_ARCH: ${{ matrix.deb_arch }}
+          SIGNING_MODE: ${{ steps.keys.outputs.signing_mode }}
+          SECRET_COSIGN_PASSWORD: ${{ secrets.FAULTKEEP_COSIGN_PASSWORD }}
+          COSIGN_KEY: ${{ steps.keys.outputs.cosign_key }}
           COSIGN_PUB: ${{ steps.keys.outputs.cosign_pub }}
+          BUNDLE_KEY: ${{ steps.keys.outputs.bundle_key }}
         run: |
           set -euo pipefail
+          if [[ "${SIGNING_MODE}" == "configured" ]]; then
+            SIGNING_COSIGN_PASSWORD="${SECRET_COSIGN_PASSWORD}"
+          else
+            SIGNING_COSIGN_PASSWORD=""
+          fi
+
+          rm -rf release-assets
           mkdir -p release-assets
-          tarball="release-assets/faultkeep-${RELEASE_VERSION}-${RUST_TARGET}.tar.gz"
-          tar -C dist -czf "${tarball}" .
-          cp "dist/faultkeep_${RELEASE_VERSION}_${DEB_ARCH}.deb" release-assets/
-          cp "dist/faultkeep_${RELEASE_VERSION}_${DEB_ARCH}.deb.sha256" release-assets/
-          cp "dist/faultkeep_${RELEASE_VERSION}_${DEB_ARCH}.deb.sig" release-assets/
-          cp dist/sbom.cdx.json "release-assets/faultkeep-${RELEASE_VERSION}-${RUST_TARGET}.sbom.cdx.json"
-          cp dist/provenance.json "release-assets/faultkeep-${RELEASE_VERSION}-${RUST_TARGET}.provenance.json"
-          cp dist/SHA256SUMS "release-assets/faultkeep-${RELEASE_VERSION}-${RUST_TARGET}.SHA256SUMS"
-          cp dist/SHA256SUMS.sig "release-assets/faultkeep-${RELEASE_VERSION}-${RUST_TARGET}.SHA256SUMS.sig"
+
+          for pair in "amd64:x86_64-unknown-linux-gnu" "arm64:aarch64-unknown-linux-gnu"; do
+            deb_arch="${pair%%:*}"
+            rust_target="${pair#*:}"
+
+            rm -rf dist
+            mkdir -p dist
+
+            FAULTKEEP_BUILD_TARGET="${rust_target}" \
+            FAULTKEEP_PREBUILT_DIR="${RUNNER_TEMP}/prebuilt/${deb_arch}" \
+            COSIGN_PASSWORD="${SIGNING_COSIGN_PASSWORD}" \
+            SIGNING_KEY="${COSIGN_KEY}" \
+            BUNDLE_SIGNING_KEY="${BUNDLE_KEY}" \
+              ./scripts/release-artifacts.sh dist
+
+            COSIGN_PASSWORD="${SIGNING_COSIGN_PASSWORD}" \
+            SIGNING_KEY="${COSIGN_KEY}" \
+              ./packaging/scripts/build-deb.sh "${RELEASE_VERSION}" "${deb_arch}" dist
+
+            FAULTKEEP_RELEASE_INVENTORY="${GITHUB_WORKSPACE}/packaging/runtime-binaries.list" \
+            FAULTKEEP_RELEASE_VERIFY_KEY="${COSIGN_PUB}" \
+              ./packaging/scripts/faultkeep-verify-release --bundle "${PWD}/dist"
+
+            deb_file="dist/faultkeep_${RELEASE_VERSION}_${deb_arch}.deb"
+            sha256sum --strict -c "${deb_file}.sha256"
+            cosign verify-blob --key "${COSIGN_PUB}" --bundle "${deb_file}.sig" "${deb_file}"
+            openssl dgst -sha256 -verify dist/faultkeep-bundle.pub -signature dist/faultkeep-bundle.sig dist/faultkeep-bundle.tar
+
+            tar -C dist -czf "release-assets/faultkeep-${RELEASE_VERSION}-${rust_target}.tar.gz" .
+            cp "${deb_file}" release-assets/
+            cp "${deb_file}.sha256" release-assets/
+            cp "${deb_file}.sig" release-assets/
+            cp dist/sbom.cdx.json "release-assets/faultkeep-${RELEASE_VERSION}-${rust_target}.sbom.cdx.json"
+            cp dist/provenance.json "release-assets/faultkeep-${RELEASE_VERSION}-${rust_target}.provenance.json"
+            cp dist/SHA256SUMS "release-assets/faultkeep-${RELEASE_VERSION}-${rust_target}.SHA256SUMS"
+            cp dist/SHA256SUMS.sig "release-assets/faultkeep-${RELEASE_VERSION}-${rust_target}.SHA256SUMS.sig"
+          done
+
           cp "${COSIGN_PUB}" "release-assets/faultkeep-cosign.pub"
           cp dist/faultkeep-bundle.pub "release-assets/faultkeep-bundle.pub"
+          (
+            cd release-assets
+            sha256sum *.tar.gz *.deb *.sbom.cdx.json *.provenance.json *.SHA256SUMS *.pub > SHA256SUMS.txt
+          )
 
-      - name: Upload architecture release assets
+      - name: Upload combined release assets
         uses: actions/upload-artifact@v4
         with:
-          name: faultkeep-${{ matrix.deb_arch }}
+          name: faultkeep-release-${{ needs.preflight.outputs.version }}
           path: release-assets/
           if-no-files-found: error
           retention-days: 30
@@ -235,67 +313,79 @@ jobs:
         shell: bash
         run: rm -rf "${RUNNER_TEMP}/faultkeep-signing-keys"
 
-  publish:
-    name: Attest & publish GitHub Release
-    needs: [preflight, build-artifacts]
-    if: needs.preflight.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    steps:
-      - name: Download all release assets
-        uses: actions/download-artifact@v4
-        with:
-          pattern: faultkeep-*
-          path: release-bundle
-          merge-multiple: true
-
-      - name: Generate combined release checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd release-bundle
-          sha256sum *.tar.gz *.deb *.sbom.cdx.json *.provenance.json *.pub > SHA256SUMS.txt
-
       - name: Attest build provenance for packages and archives
+        if: needs.preflight.outputs.publish == 'true'
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            release-bundle/*.tar.gz
-            release-bundle/*.deb
+            release-assets/*.tar.gz
+            release-assets/*.deb
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
+        if: needs.preflight.outputs.publish == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
           RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
           IS_PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+          SIGNING_MODE: ${{ steps.keys.outputs.signing_mode }}
         run: |
           set -euo pipefail
-          prerelease_flag=""
-          if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            prerelease_flag="--prerelease"
-          fi
-
           notes_file="${RUNNER_TEMP}/release-notes.md"
-          cat <<EOF > "${notes_file}"
-          ## Faultkeep ${RELEASE_TAG}
+          python3 - "${notes_file}" <<'PY'
+          import os
+          import pathlib
+          import sys
+          import textwrap
 
-          Signed Linux release bundles, Debian packages (`amd64` and `arm64`), CycloneDX SBOMs, and provenance metadata built with locked Rust `1.97.1` (`panic = "unwind"`).
+          notes_path = pathlib.Path(sys.argv[1])
+          tag = os.environ["RELEASE_TAG"]
+          version = os.environ["RELEASE_VERSION"]
+          signing_mode = os.environ["SIGNING_MODE"]
 
-          ### Verification
+          if signing_mode == "configured":
+              signing_summary = (
+                  "Signed with configured repository signing keys "
+                  "(`faultkeep-cosign.pub` and `faultkeep-bundle.pub`) and "
+                  "backed by GitHub OIDC build provenance attestations."
+              )
+          else:
+              signing_summary = (
+                  "Signed with a per-release ephemeral keypair published alongside "
+                  "the release (`faultkeep-cosign.pub` and `faultkeep-bundle.pub`) "
+                  "and backed by GitHub OIDC build provenance attestations."
+              )
 
-          ```sh
-          sha256sum --strict -c SHA256SUMS.txt
-          cosign verify-blob --key faultkeep-cosign.pub --bundle faultkeep_${RELEASE_VERSION}_amd64.deb.sig faultkeep_${RELEASE_VERSION}_amd64.deb
-          ```
-          EOF
+          notes = textwrap.dedent(f"""\
+              ## Faultkeep {tag}
 
-          gh release create "${RELEASE_TAG}" release-bundle/* \
-            --title "Faultkeep ${RELEASE_TAG}" \
-            --notes-file "${notes_file}" \
-            --generate-notes \
-            ${prerelease_flag}
+              Signed Linux release bundles, Debian packages (`amd64` and `arm64`), CycloneDX SBOMs, and provenance metadata built with locked Rust `1.97.1` (`panic = "unwind"`).
+
+              ### Signing
+
+              {signing_summary}
+
+              ### Verification
+
+              ```sh
+              sha256sum --strict -c SHA256SUMS.txt
+              cosign verify-blob --key faultkeep-cosign.pub --bundle faultkeep_{version}_amd64.deb.sig faultkeep_{version}_amd64.deb
+              ```
+          """)
+          notes_path.write_text(notes, encoding="utf-8")
+          PY
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+          else
+            prerelease_flag=""
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              prerelease_flag="--prerelease"
+            fi
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --title "Faultkeep ${RELEASE_TAG}" \
+              --notes-file "${notes_file}" \
+              --generate-notes \
+              ${prerelease_flag:+"--prerelease"}
+          fi

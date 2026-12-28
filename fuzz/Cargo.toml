@@ -1,6 +1,6 @@
 [package]
 name = "faultkeep-fuzz"
-version = "0.0.0"
+version = "0.1.0"
 publish = false
 edition = "2024"
 
@@ -8,11 +8,11 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
-faultkeep-agent = { path = "../crates/faultkeep-agent" }
-faultkeep-control = { path = "../crates/faultkeep-control" }
+faultkeep-agent = { version = "=0.1.0", path = "../crates/faultkeep-agent" }
+faultkeep-control = { version = "=0.1.0", path = "../crates/faultkeep-control" }
 libfuzzer-sys = "0.4"
 prost = "0.14.4"
-serde_json = "1.0.145"
+serde_json = "1.0.157"
 
 [[bin]]
 name = "manifest"

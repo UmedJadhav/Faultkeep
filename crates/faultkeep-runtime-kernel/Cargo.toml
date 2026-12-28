@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 crossbeam-channel.workspace = true
 crossbeam-deque.workspace = true
-faultkeep-core = { version = "=0.0.0", path = "../faultkeep-core" }
+faultkeep-core = { version = "=0.1.0", path = "../faultkeep-core" }
 rustix.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -17,7 +17,7 @@ faultkeep-io-uring.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
-faultkeep-testkit = { version = "=0.0.0", path = "../faultkeep-testkit" }
+faultkeep-testkit = { version = "=0.1.0", path = "../faultkeep-testkit" }
 loom.workspace = true
 proptest.workspace = true
 

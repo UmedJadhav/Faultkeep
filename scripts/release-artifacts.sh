@@ -5,6 +5,7 @@ output=${1:-dist}
 target=${CARGO_TARGET_DIR:-target}
 build_target=${FAULTKEEP_BUILD_TARGET:-}
 build_driver=${FAULTKEEP_CARGO_BUILD:-build}
+prebuilt_dir=${FAULTKEEP_PREBUILT_DIR:-}
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -30,21 +31,27 @@ test -s "$lab_inventory" || { echo "lab binary inventory is absent" >&2; exit 2;
 
 ruby "$repo_root/lab/scripts/validate_inventory.rb"
 
-case "$build_driver" in
-    build|zigbuild) ;;
-    *) echo "FAULTKEEP_CARGO_BUILD must be build or zigbuild" >&2; exit 2 ;;
-esac
-if test "$build_driver" = zigbuild; then
-    command -v cargo-zigbuild >/dev/null 2>&1 || { echo "cargo-zigbuild is required for cross-platform release builds" >&2; exit 2; }
-fi
-
-if test -n "$build_target"; then
-    cargo "$build_driver" --locked --release --workspace --bins --target "$build_target"
-    binary_root="$target/$build_target/release"
+if test -n "$prebuilt_dir"; then
+    test -n "$build_target" || { echo "FAULTKEEP_BUILD_TARGET is required when FAULTKEEP_PREBUILT_DIR is set" >&2; exit 2; }
+    test -d "$prebuilt_dir" || { echo "FAULTKEEP_PREBUILT_DIR does not exist: $prebuilt_dir" >&2; exit 2; }
+    binary_root="$prebuilt_dir"
 else
-    cargo "$build_driver" --locked --release --workspace --bins
-    binary_root="$target/release"
-    build_target=$(rustc -vV | sed -n 's/^host: //p')
+    case "$build_driver" in
+        build|zigbuild) ;;
+        *) echo "FAULTKEEP_CARGO_BUILD must be build or zigbuild" >&2; exit 2 ;;
+    esac
+    if test "$build_driver" = zigbuild; then
+        command -v cargo-zigbuild >/dev/null 2>&1 || { echo "cargo-zigbuild is required for cross-platform release builds" >&2; exit 2; }
+    fi
+
+    if test -n "$build_target"; then
+        cargo "$build_driver" --locked --release --workspace --bins --target "$build_target"
+        binary_root="$target/$build_target/release"
+    else
+        cargo "$build_driver" --locked --release --workspace --bins
+        binary_root="$target/release"
+        build_target=$(rustc -vV | sed -n 's/^host: //p')
+    fi
 fi
 test -n "$build_target" || { echo "release build target could not be determined" >&2; exit 2; }
 

@@ -152,7 +152,7 @@ fn state_path(label: &str) -> PathBuf {
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&root);
-    root.join("assignments.json")
+    root.join("controller/assignments.json")
 }
 
 fn session(transport: FakeTransport, state_path: PathBuf) -> ControllerSession<FakeTransport> {

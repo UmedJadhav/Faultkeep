@@ -9,9 +9,9 @@ publish = false
 [dependencies]
 crossbeam-channel.workspace = true
 faultkeep-acceptance.workspace = true
-faultkeep-agent = { path = "../faultkeep-agent", version = "=0.0.0" }
+faultkeep-agent = { path = "../faultkeep-agent", version = "=0.1.0" }
 faultkeep-runtime-kernel.workspace = true
-rustls = { version = "0.23.32", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

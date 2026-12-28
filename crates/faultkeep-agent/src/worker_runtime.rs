@@ -221,16 +221,21 @@ impl WorkerListenerConfig {
         if roots.add_parsable_certificates(authorities).0 == 0 {
             return Err(WorkerRuntimeError::InvalidConfiguration);
         }
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|_| WorkerRuntimeError::InvalidConfiguration)?;
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                .build()
+                .map_err(|_| WorkerRuntimeError::InvalidConfiguration)?;
         let certificates = CertificateDer::pem_file_iter(&self.tls_certificate)
             .map_err(|_| WorkerRuntimeError::InvalidConfiguration)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| WorkerRuntimeError::InvalidConfiguration)?;
         let key = PrivateKeyDer::from_pem_file(&self.tls_private_key)
             .map_err(|_| WorkerRuntimeError::InvalidConfiguration)?;
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| WorkerRuntimeError::InvalidConfiguration)?
             .with_client_cert_verifier(verifier)
             .with_single_cert(certificates, key)
             .map(Arc::new)

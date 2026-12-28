@@ -915,7 +915,11 @@ fn load_tls(options: &ConnectionOptions) -> Result<ClientConfig, TransportError>
     }
     let key = PrivateKeyDer::from_pem_file(&options.client_private_key)
         .map_err(|_| TransportError::Tls)?;
-    ClientConfig::builder()
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| TransportError::Tls)?
         .with_root_certificates(roots)
         .with_client_auth_cert(certificates, key)
         .map_err(|_| TransportError::Tls)

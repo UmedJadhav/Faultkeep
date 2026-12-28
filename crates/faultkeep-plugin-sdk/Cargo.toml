@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-faultkeep-agent = { version = "=0.0.0", path = "../faultkeep-agent" }
+faultkeep-agent = { version = "=0.1.0", path = "../faultkeep-agent" }
 
 [lints]
 workspace = true

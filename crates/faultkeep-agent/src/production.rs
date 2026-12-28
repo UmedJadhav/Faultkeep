@@ -593,10 +593,10 @@ fn close_unexpected_descriptors(target: &Path) -> io::Result<()> {
         .filter(|descriptor| *descriptor > 2 && *descriptor != target_fd)
         .collect::<Vec<_>>();
     for descriptor in descriptors {
-        if let Err(error) = nix::unistd::close(descriptor) {
-            if error != nix::errno::Errno::EBADF {
-                return Err(io::Error::from_raw_os_error(error as i32));
-            }
+        if let Err(error) = nix::unistd::close(descriptor)
+            && error != nix::errno::Errno::EBADF
+        {
+            return Err(io::Error::from_raw_os_error(error as i32));
         }
     }
     Ok(())

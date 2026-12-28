@@ -539,7 +539,11 @@ fn load_tls(files: &TlsFiles) -> Result<ClientConfig, EdgeFeedError> {
         return Err(EdgeFeedError::Tls);
     }
     let key = PrivateKeyDer::from_pem_file(&files.private_key).map_err(|_| EdgeFeedError::Tls)?;
-    ClientConfig::builder()
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| EdgeFeedError::Tls)?
         .with_root_certificates(roots)
         .with_client_auth_cert(certificates, key)
         .map_err(|_| EdgeFeedError::Tls)

@@ -800,7 +800,7 @@ fn retained_terminal(
     match state {
         "succeeded" => {
             let result = archived_result
-                .and_then(|value| value.get("result"))
+                .and_then(|value| value.get("result").or(Some(value)))
                 .cloned()
                 .ok_or(PgError::Domain(DeliveryError::InvalidResult))?;
             let payload: PayloadReference = serde_json::from_value(result)

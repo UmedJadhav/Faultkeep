@@ -7,8 +7,8 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-faultkeep-agent = { version = "=0.0.0", path = "../../crates/faultkeep-agent" }
-faultkeep-plugin-sdk = { version = "=0.0.0", path = "../../crates/faultkeep-plugin-sdk" }
+faultkeep-agent = { version = "=0.1.0", path = "../../crates/faultkeep-agent" }
+faultkeep-plugin-sdk = { version = "=0.1.0", path = "../../crates/faultkeep-plugin-sdk" }
 faultkeep-runtime-kernel = { version = "=0.1.0", path = "../../crates/faultkeep-runtime-kernel" }
 
 [lints]

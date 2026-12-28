@@ -471,10 +471,17 @@ impl TlsFiles {
         if accepted == 0 {
             return Err(ProductionError::TlsConfiguration);
         }
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(store))
-            .build()
-            .map_err(|_| ProductionError::TlsConfiguration)?;
-        let config = ServerConfig::builder()
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(store),
+            Arc::clone(&provider),
+        )
+        .build()
+        .map_err(|_| ProductionError::TlsConfiguration)?;
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ProductionError::TlsConfiguration)?
             .with_client_cert_verifier(verifier)
             .with_single_cert(certificates, key)
             .map_err(|_| ProductionError::TlsConfiguration)?;
@@ -503,7 +510,11 @@ impl TlsFiles {
         }
         let key = PrivateKeyDer::from_pem_file(&self.private_key)
             .map_err(|_| ProductionError::TlsConfiguration)?;
-        let config = ClientConfig::builder()
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ProductionError::TlsConfiguration)?
             .with_root_certificates(roots)
             .with_client_auth_cert(certificates, key)
             .map_err(|_| ProductionError::TlsConfiguration)?;

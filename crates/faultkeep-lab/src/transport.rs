@@ -343,16 +343,21 @@ fn load_tls(options: &TlsServiceOptions) -> Result<ServerConfig, TransportError>
     if accepted == 0 {
         return Err(TransportError::Tls);
     }
-    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-        .build()
-        .map_err(|_| TransportError::Tls)?;
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .build()
+            .map_err(|_| TransportError::Tls)?;
     let certificates = CertificateDer::pem_file_iter(&options.tls_certificate)
         .map_err(|_| TransportError::Tls)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| TransportError::Tls)?;
     let key =
         PrivateKeyDer::from_pem_file(&options.tls_private_key).map_err(|_| TransportError::Tls)?;
-    ServerConfig::builder()
+    ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| TransportError::Tls)?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certificates, key)
         .map_err(|_| TransportError::Tls)

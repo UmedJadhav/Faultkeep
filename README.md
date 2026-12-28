@@ -232,9 +232,9 @@ GitHub Actions workflows under [.github/workflows](.github/workflows) automate c
 
 - **[.github/workflows/ci.yml](.github/workflows/ci.yml):** Runs `make ci`, `cargo-deny`, Linux runtime/agent suites, live PostgreSQL contracts, release `panic = "unwind"` supervision checks, Miri, Loom, AddressSanitizer, and libFuzzer targets.
 - **[.github/workflows/security.yml](.github/workflows/security.yml):** Scheduled and per-PR dependency audit, secret scan, fuzz build, and memory/concurrency verification.
-- **[.github/workflows/release.yml](.github/workflows/release.yml):** Triggered on `v*.*.*` tags (or manually via `workflow_dispatch` for dry-run builds). It runs preflight gates, builds signed `x86_64` (`amd64`) and `aarch64` (`arm64`) Linux release bundles, CycloneDX SBOMs, provenance manifests, and Debian packages via [scripts/release-artifacts.sh](scripts/release-artifacts.sh) and [packaging/scripts/build-deb.sh](packaging/scripts/build-deb.sh), verifies every bundle with [packaging/scripts/faultkeep-verify-release](packaging/scripts/faultkeep-verify-release), attaches GitHub build provenance attestations, and publishes the GitHub Release.
+- **[.github/workflows/release.yml](.github/workflows/release.yml):** Triggered on `v*.*` and `v*.*.*` tags (or manually via `workflow_dispatch` for dry-run builds). It runs preflight gates, builds `x86_64` (`amd64`) and `aarch64` (`arm64`) Linux binaries natively, packages and signs release bundles, CycloneDX SBOMs, provenance manifests, and Debian packages via [scripts/release-artifacts.sh](scripts/release-artifacts.sh) and [packaging/scripts/build-deb.sh](packaging/scripts/build-deb.sh), verifies every bundle with [packaging/scripts/faultkeep-verify-release](packaging/scripts/faultkeep-verify-release), attaches GitHub OIDC build provenance attestations, and publishes the GitHub Release.
 
-Published releases require the following repository secrets:
+Optional repository signing secrets for published releases:
 
 | Secret | Purpose |
 | --- | --- |
@@ -242,7 +242,7 @@ Published releases require the following repository secrets:
 | `FAULTKEEP_COSIGN_PASSWORD` | Passphrase for `FAULTKEEP_COSIGN_PRIVATE_KEY` (optional if key is unencrypted) |
 | `FAULTKEEP_BUNDLE_SIGNING_KEY` | OpenSSL private key used to sign `faultkeep-bundle.tar` |
 
-Manual `workflow_dispatch` runs with `publish_release: false` fall back to ephemeral keys so the full build, packaging, and signature-verification pipeline can be tested without production signing secrets.
+If these repository signing secrets are not configured (for either tagged releases or `workflow_dispatch` dry-runs), `release.yml` generates a single ephemeral release signing keypair for the run and publishes `faultkeep-cosign.pub` and `faultkeep-bundle.pub` with the release alongside GitHub OIDC build provenance attestations.
 
 ---
 

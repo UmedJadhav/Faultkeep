@@ -9,16 +9,23 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   dependency-and-secret-policy:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
       - name: Install locked audit tool
         run: cargo install --locked cargo-audit
       - name: Audit Rust dependencies
-        run: cargo audit --deny warnings
+        run: |
+          cargo audit --deny warnings
+          cargo audit --file fuzz/Cargo.lock --deny warnings
       - name: Scan committed content for credential shapes
         run: ./scripts/secret-scan.sh
       - name: Enforce dependency source and license policy
@@ -29,18 +36,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> fuzz/target
       - name: Install locked fuzz driver
         run: cargo install --locked cargo-fuzz
       - name: Compile every fuzz target
-        run: cargo fuzz build --fuzz-dir fuzz
+        run: make fuzz-build
 
   synchronization-models:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
       - name: Explore custom synchronization schedules
-        run: cargo test -p faultkeep-runtime-kernel --test multi_executor_loom
+        run: cargo test --locked -p faultkeep-runtime-kernel --test multi_executor_loom
 
   unsafe-interpreter:
     runs-on: ubuntu-latest
@@ -48,16 +61,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
-          components: miri
+          components: miri,rust-src
+      - uses: Swatinem/rust-cache@v2
       - name: Interpret owned unsafe library tests
-        run: cargo miri test -p faultkeep-io-uring --lib
+        run: make miri-verify
 
   address-sanitizer:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
       - name: Run memory safety instrumentation
-        env:
-          RUSTFLAGS: -Zsanitizer=address
-        run: cargo test --target x86_64-unknown-linux-gnu -p faultkeep-agent -p faultkeep-control -p faultkeep-services
+        run: make sanitizer-verify

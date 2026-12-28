@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-faultkeep-core = { version = "=0.0.0", path = "../faultkeep-core" }
+faultkeep-core = { version = "=0.1.0", path = "../faultkeep-core" }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

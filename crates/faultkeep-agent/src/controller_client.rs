@@ -212,7 +212,11 @@ impl MtlsControllerTransport {
             .map_err(|_| ControllerError::Tls)?;
         let key = PrivateKeyDer::from_pem_file(&identity.tls_private_key)
             .map_err(|_| ControllerError::Tls)?;
-        let tls = ClientConfig::builder()
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ControllerError::Tls)?
             .with_root_certificates(roots)
             .with_client_auth_cert(certificates, key)
             .map_err(|_| ControllerError::Tls)?;

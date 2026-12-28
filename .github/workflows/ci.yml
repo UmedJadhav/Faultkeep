@@ -90,6 +90,7 @@ jobs:
         run: |
           ./scripts/secret-scan.sh
           cargo audit --deny warnings
+          cargo audit --file fuzz/Cargo.lock --deny warnings
 
   concurrency-safety:
     runs-on: ubuntu-latest

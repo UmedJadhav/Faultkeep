@@ -146,7 +146,7 @@ pub trait SystemManagerTransport: Send + Sync {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 pub struct ZbusSystemManager {
-    connection: zbus::blocking::Connection,
+    connection: zbus::Connection,
 }
 
 #[cfg(target_os = "linux")]
@@ -158,18 +158,18 @@ impl ZbusSystemManager {
     /// Returns [`IsolationError::ServiceManager`] when the system bus is not
     /// available or authentication fails.
     pub fn connect_system() -> Result<Self, IsolationError> {
-        zbus::blocking::Connection::system()
+        zbus::block_on(zbus::Connection::system())
             .map(|connection| Self { connection })
             .map_err(|_| IsolationError::ServiceManager)
     }
 
-    fn manager(&self) -> Result<zbus::blocking::Proxy<'_>, IsolationError> {
-        zbus::blocking::Proxy::new(
+    fn manager(&self) -> Result<zbus::Proxy<'_>, IsolationError> {
+        zbus::block_on(zbus::Proxy::new(
             &self.connection,
             "org.freedesktop.systemd1",
             "/org/freedesktop/systemd1",
             "org.freedesktop.systemd1.Manager",
-        )
+        ))
         .map_err(|_| IsolationError::ServiceManager)
     }
 }
@@ -177,52 +177,51 @@ impl ZbusSystemManager {
 #[cfg(target_os = "linux")]
 impl SystemManagerTransport for ZbusSystemManager {
     fn start_transient_scope(&self, request: &TransientScopeRequest) -> Result<(), IsolationError> {
-        use zbus::zvariant::{Array, OwnedObjectPath, OwnedValue, Str, Value};
+        use zbus::{Array, OwnedObjectPath, OwnedVariant, Str, Variant};
 
-        let mut properties = Vec::<(&str, OwnedValue)>::with_capacity(request.properties.len());
+        let mut properties = Vec::<(&str, OwnedVariant)>::with_capacity(request.properties.len());
         for property in &request.properties {
             let (name, value) = match property {
-                ScopeProperty::MemoryMax(value) => ("MemoryMax", OwnedValue::from(*value)),
-                ScopeProperty::TasksMax(value) => ("TasksMax", OwnedValue::from(*value)),
-                ScopeProperty::CpuWeight(value) => ("CPUWeight", OwnedValue::from(*value)),
+                ScopeProperty::MemoryMax(value) => ("MemoryMax", OwnedVariant::from(*value)),
+                ScopeProperty::TasksMax(value) => ("TasksMax", OwnedVariant::from(*value)),
+                ScopeProperty::CpuWeight(value) => ("CPUWeight", OwnedVariant::from(*value)),
                 ScopeProperty::CpuQuotaPerSecUsec(value) => {
-                    ("CPUQuotaPerSecUSec", OwnedValue::from(*value))
+                    ("CPUQuotaPerSecUSec", OwnedVariant::from(*value))
                 }
                 ScopeProperty::Pids(pids) => {
                     let array = Array::from(pids.clone());
-                    let value = OwnedValue::try_from(Value::from(array))
+                    let value = OwnedVariant::try_from(Variant::from(array))
                         .map_err(|_| IsolationError::ServiceManager)?;
                     ("PIDs", value)
                 }
                 ScopeProperty::CollectMode(mode) => {
-                    ("CollectMode", OwnedValue::from(Str::from(*mode)))
+                    ("CollectMode", OwnedVariant::from(Str::from(*mode)))
                 }
             };
             properties.push((name, value));
         }
-        let auxiliary = Vec::<(&str, Vec<(&str, OwnedValue)>)>::new();
-        let _: OwnedObjectPath = self
-            .manager()?
-            .call(
-                "StartTransientUnit",
-                &(request.name.as_str(), request.mode, properties, auxiliary),
-            )
-            .map_err(|_| IsolationError::ServiceManager)?;
+        let auxiliary = Vec::<(&str, Vec<(&str, OwnedVariant)>)>::new();
+        let proxy = self.manager()?;
+        let _: OwnedObjectPath = zbus::block_on(proxy.call(
+            "StartTransientUnit",
+            &(request.name.as_str(), request.mode, properties, auxiliary),
+        ))
+        .map_err(|_| IsolationError::ServiceManager)?;
         Ok(())
     }
 
     fn stop_unit(&self, name: &ScopeName) -> Result<(), IsolationError> {
-        use zbus::zvariant::OwnedObjectPath;
+        use zbus::OwnedObjectPath;
 
-        let _: OwnedObjectPath = self
-            .manager()?
-            .call("StopUnit", &(name.as_str(), "replace"))
-            .map_err(|_| IsolationError::ServiceManager)?;
+        let proxy = self.manager()?;
+        let _: OwnedObjectPath =
+            zbus::block_on(proxy.call("StopUnit", &(name.as_str(), "replace")))
+                .map_err(|_| IsolationError::ServiceManager)?;
         Ok(())
     }
 
     fn list_plugin_scopes(&self) -> Result<Vec<ScopeName>, IsolationError> {
-        use zbus::zvariant::OwnedObjectPath;
+        use zbus::OwnedObjectPath;
 
         type UnitRow = (
             String,
@@ -236,16 +235,15 @@ impl SystemManagerTransport for ZbusSystemManager {
             String,
             OwnedObjectPath,
         );
-        let rows: Vec<UnitRow> = self
-            .manager()?
-            .call(
-                "ListUnitsByPatterns",
-                &(
-                    Vec::<String>::new(),
-                    vec![String::from("faultkeep-plugin-*.scope")],
-                ),
-            )
-            .map_err(|_| IsolationError::ServiceManager)?;
+        let proxy = self.manager()?;
+        let rows: Vec<UnitRow> = zbus::block_on(proxy.call(
+            "ListUnitsByPatterns",
+            &(
+                Vec::<String>::new(),
+                vec![String::from("faultkeep-plugin-*.scope")],
+            ),
+        ))
+        .map_err(|_| IsolationError::ServiceManager)?;
         rows.into_iter()
             .map(|row| ScopeName::parse(row.0))
             .collect()
