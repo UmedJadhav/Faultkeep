@@ -26,7 +26,7 @@ jobs:
           set -euo pipefail
           command -v ruby >/dev/null || (sudo apt-get update && sudo apt-get install -y ruby)
       - name: Run workspace quality gate
-        run: make ci
+        run: ./scripts/ci-run-with-annotations.sh "quality (make ci)" make ci
       - name: Check dependency policy
         uses: EmbarkStudios/cargo-deny-action@v2
 
@@ -47,8 +47,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run Linux runtime and agent verification suites
         run: |
-          make linux-runtime-verify
-          make linux-agent-verify
+          ./scripts/ci-run-with-annotations.sh "linux-native (make linux-runtime-verify)" make linux-runtime-verify
+          ./scripts/ci-run-with-annotations.sh "linux-native (make linux-agent-verify)" make linux-agent-verify
 
   postgres-contract:
     runs-on: ubuntu-latest
