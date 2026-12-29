@@ -10,7 +10,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 fn config(workers: usize, maximum_backlog: usize) -> WorkStealingConfig {
     WorkStealingConfig {
@@ -110,8 +111,16 @@ fn panic_is_contained_and_metrics_report_scheduler_activity() {
     let executor = WorkStealingExecutor::new(config(2, 16)).unwrap();
     let failed = executor.spawn(async { panic!("failure") }).unwrap();
     assert_eq!(failed.join(), Err(StealingJoinError::Panicked));
+    assert_eq!(executor.metrics().panics, 1);
     assert_eq!(executor.spawn(async { 42 }).unwrap().join().unwrap(), 42);
-    let metrics = executor.metrics();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let metrics = loop {
+        let metrics = executor.metrics();
+        if metrics.park_nanos > 0 || Instant::now() >= deadline {
+            break metrics;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
     assert_eq!(metrics.panics, 1);
     assert!(metrics.park_nanos > 0);
     executor.shutdown().unwrap();

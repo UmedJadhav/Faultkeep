@@ -601,9 +601,9 @@ fn poll_task(scheduler: &Scheduler, worker_id: usize, task: Arc<Task>) {
         Ok(Poll::Pending) => {}
         Err(_) => {
             lock(&task.future).take();
-            task.completion.panic();
-            scheduler.metrics.panics.fetch_add(1, Ordering::Relaxed);
+            scheduler.metrics.panics.fetch_add(1, Ordering::AcqRel);
             scheduler.complete(task.id);
+            task.completion.panic();
         }
     }
 }
@@ -631,7 +631,7 @@ impl Metrics {
                 .map(|depth| depth.load(Ordering::Relaxed))
                 .sum::<usize>()
                 + scheduler.local_txs.iter().map(Sender::len).sum::<usize>(),
-            panics: self.panics.load(Ordering::Relaxed),
+            panics: self.panics.load(Ordering::Acquire),
             cross_node_steals: self.cross_node_steals.load(Ordering::Relaxed),
             migrations: self.migrations.load(Ordering::Relaxed),
             placement_fallbacks: lock(&scheduler.placement_status)
