@@ -10,7 +10,13 @@ command -v cosign >/dev/null 2>&1 || { echo "cosign is required" >&2; exit 2; }
 test -n "${SIGNING_KEY:-}" || { echo "SIGNING_KEY is required" >&2; exit 2; }
 
 stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT HUP INT TERM
+cleanup() {
+    status=$?
+    chmod -R u+w "$stage" 2>/dev/null || true
+    rm -rf "$stage"
+    exit "$status"
+}
+trap cleanup EXIT HUP INT TERM
 packaging/scripts/install.sh "$stage"
 install -d -m 0755 "$stage/DEBIAN"
 sed -e "s/@VERSION@/$version/" -e "s/@ARCH@/$architecture/" packaging/deb/control.in > "$stage/DEBIAN/control"

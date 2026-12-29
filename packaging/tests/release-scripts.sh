@@ -22,13 +22,14 @@ printf '%s\n' trusted-release-key > "$fixture/verify-key"
 cat > "$fixture/bin/cosign" <<'SCRIPT'
 #!/bin/sh
 set -eu
-test "$1" = verify-blob
+cmd=$1
 shift
 key=
 bundle=
 input=
 while test "$#" -gt 0; do
     case "$1" in
+        --yes) shift ;;
         --key) key=$2; shift 2 ;;
         --bundle) bundle=$2; shift 2 ;;
         *) input=$1; shift ;;
@@ -37,7 +38,31 @@ done
 key_value=$(sed -n '1p' "$key")
 digest_output=$(sha256sum "$input")
 digest=${digest_output%% *}
-grep -Fqx "$key_value:$digest" "$bundle"
+case "$cmd" in
+    verify-blob)
+        grep -Fqx "$key_value:$digest" "$bundle"
+        ;;
+    sign-blob)
+        printf '%s:%s\n' "$key_value" "$digest" > "$bundle"
+        ;;
+    *)
+        echo "unexpected cosign subcommand: $cmd" >&2
+        exit 2
+        ;;
+esac
+SCRIPT
+
+cat > "$fixture/bin/dpkg-deb" <<'SCRIPT'
+#!/bin/sh
+set -eu
+test "$#" -eq 4
+test "$1" = --root-owner-group
+test "$2" = --build
+stage=$3
+package=$4
+test -f "$stage/DEBIAN/control"
+test -L "$stage/usr/lib/faultkeep/current"
+cat "$stage/DEBIAN/control" > "$package"
 SCRIPT
 
 cat > "$fixture/bin/fsync" <<'SCRIPT'
@@ -97,7 +122,7 @@ cat > "$fixture/bin/faultkeepctl" <<'SCRIPT'
 set -eu
 printf '%s\n' "$*" >> "$FAKE_CONTROL_LOG"
 SCRIPT
-chmod 0700 "$fixture/bin/cosign" "$fixture/bin/fsync" "$fixture/bin/preflight" \
+chmod 0700 "$fixture/bin/cosign" "$fixture/bin/dpkg-deb" "$fixture/bin/fsync" "$fixture/bin/preflight" \
     "$fixture/bin/migrate" "$fixture/bin/service" "$fixture/bin/health" "$fixture/bin/faultkeepctl"
 
 build_bundle() {
@@ -251,6 +276,21 @@ test -L "$install_fixture/stage/usr/bin/faultkeep-controller"
 package_release=$(basename "$(readlink "$install_fixture/stage/usr/lib/faultkeep/current")")
 common_env "$root/packaging/scripts/faultkeep-verify-release" --installed \
     "$install_fixture/stage/usr/lib/faultkeep/releases/$package_release" >/dev/null
+printf '{"bomFormat":"CycloneDX","version":1}\n' > "$install_fixture/dist/sbom.cdx.json"
+printf '{"builder":"test","version":"0.1.0"}\n' > "$install_fixture/dist/provenance.json"
+(
+    cd "$install_fixture"
+    env PATH="$fixture/bin:$PATH" \
+        SIGNING_KEY="$fixture/verify-key" \
+        "$root/packaging/scripts/build-deb.sh" 0.1.0 amd64 dist
+    test -f dist/faultkeep_0.1.0_amd64.deb
+    test -f dist/faultkeep_0.1.0_amd64.deb.sha256
+    test -f dist/faultkeep_0.1.0_amd64.deb.sig
+    "$fixture/bin/cosign" verify-blob \
+        --key "$fixture/verify-key" \
+        --bundle dist/faultkeep_0.1.0_amd64.deb.sig \
+        dist/faultkeep_0.1.0_amd64.deb
+)
 
 printf '%s\n' schema_version=1 > "$fixture/operator-connection.toml"
 env PATH="$fixture/bin:$PATH" \

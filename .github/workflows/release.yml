@@ -294,7 +294,7 @@ jobs:
             COSIGN_PASSWORD="${SIGNING_COSIGN_PASSWORD}" \
             SIGNING_KEY="${COSIGN_KEY}" \
             BUNDLE_SIGNING_KEY="${BUNDLE_KEY}" \
-              ./scripts/release-artifacts.sh dist
+              ./scripts/ci-run-with-annotations.sh "release-artifacts (${deb_arch})" ./scripts/release-artifacts.sh dist
 
             FAULTKEEP_RELEASE_INVENTORY="${GITHUB_WORKSPACE}/packaging/runtime-binaries.list" \
             FAULTKEEP_RELEASE_VERIFY_KEY="${COSIGN_PUB}" \
@@ -305,7 +305,7 @@ jobs:
 
             COSIGN_PASSWORD="${SIGNING_COSIGN_PASSWORD}" \
             SIGNING_KEY="${COSIGN_KEY}" \
-              ./packaging/scripts/build-deb.sh "${RELEASE_VERSION}" "${deb_arch}" dist
+              ./scripts/ci-run-with-annotations.sh "build-deb (${deb_arch})" ./packaging/scripts/build-deb.sh "${RELEASE_VERSION}" "${deb_arch}" dist
 
             deb_file="dist/faultkeep_${RELEASE_VERSION}_${deb_arch}.deb"
             sha256sum --strict -c "${deb_file}.sha256"
