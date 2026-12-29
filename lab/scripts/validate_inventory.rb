@@ -35,9 +35,9 @@ abort "release binary inventory does not match the required set" unless release.
 abort "lab binary inventory does not match the required set" unless lab.sort == required_lab.sort
 abort "lab binary inventory is not a release subset" unless (lab - release).empty?
 
-output, status = Open3.capture2e("cargo", "metadata", "--no-deps", "--format-version", "1", chdir: repo_root)
-abort "cargo metadata failed: #{output}" unless status.success?
-metadata = JSON.parse(output)
+stdout, stderr, status = Open3.capture3("cargo", "metadata", "--no-deps", "--format-version", "1", chdir: repo_root)
+abort "cargo metadata failed: #{stderr.empty? ? stdout : stderr}" unless status.success?
+metadata = JSON.parse(stdout)
 available = metadata.fetch("packages").flat_map do |package|
   package.fetch("targets").each_with_object([]) do |target, binaries|
     binaries << target.fetch("name") if target.fetch("kind").include?("bin")

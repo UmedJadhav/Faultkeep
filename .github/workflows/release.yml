@@ -135,6 +135,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           targets: ${{ matrix.rust_target }}
+          components: clippy,rustfmt
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -187,6 +188,8 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy,rustfmt
 
       - name: Ensure packaging tools are available
         shell: bash
