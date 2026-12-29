@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs::File;
+use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
@@ -149,7 +150,10 @@ fn accept_returns_one_owned_descriptor_that_closes_on_drop() {
         })
         .unwrap();
     driver.flush().unwrap();
-    let client = TcpStream::connect(address).unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     driver.wait().unwrap();
     driver.drain_completions();
     let completion = driver.pop_completion().unwrap();
@@ -157,9 +161,21 @@ fn accept_returns_one_owned_descriptor_that_closes_on_drop() {
     assert!(!completion.more);
     let accepted = completion.accepted_descriptor.unwrap();
     let accepted_raw = accepted.as_raw_fd();
-    assert!(std::path::Path::new(&format!("/proc/self/fd/{accepted_raw}")).exists());
+    let accepted_fd_path = format!("/proc/self/fd/{accepted_raw}");
+    let accepted_target = std::fs::read_link(&accepted_fd_path).unwrap();
+    client.set_nonblocking(true).unwrap();
+    assert_eq!(
+        client.read(&mut [0_u8; 1]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    client.set_nonblocking(false).unwrap();
     drop(accepted);
-    assert!(!std::path::Path::new(&format!("/proc/self/fd/{accepted_raw}")).exists());
+    assert_ne!(
+        std::fs::read_link(&accepted_fd_path).ok().as_ref(),
+        Some(&accepted_target)
+    );
+    let mut eof = [0_u8; 1];
+    assert_eq!(client.read(&mut eof).unwrap(), 0);
     drop(client);
 }
 
