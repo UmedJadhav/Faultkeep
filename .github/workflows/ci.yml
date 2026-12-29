@@ -11,6 +11,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  NIGHTLY_TOOLCHAIN: nightly-2026-12-28
+
 jobs:
   quality:
     runs-on: ubuntu-latest
@@ -103,6 +106,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
+          toolchain: nightly-2026-12-28
           components: miri,rust-src
       - uses: Swatinem/rust-cache@v2
       - name: Check unsafe I/O helpers under Miri
@@ -115,13 +119,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-12-28
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> fuzz/target
       - name: Install fuzz runner
         run: cargo install --locked cargo-fuzz
       - name: Execute every parser and wire target
         env:
           FUZZ_SECONDS: 30
-        run: make fuzz-verify
+        run: ./scripts/ci-run-with-annotations.sh "fuzz (make fuzz-verify)" make fuzz-verify
 
   sanitizer:
     runs-on: ubuntu-latest
@@ -129,6 +139,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
+          toolchain: nightly-2026-12-28
           components: rust-src
       - uses: Swatinem/rust-cache@v2
       - name: Run runtime tests under AddressSanitizer

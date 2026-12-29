@@ -1,6 +1,7 @@
 SHELL := /bin/sh
 CARGO ?= cargo
-NIGHTLY_CARGO ?= cargo +nightly
+NIGHTLY_TOOLCHAIN ?= nightly
+NIGHTLY_CARGO ?= cargo +$(NIGHTLY_TOOLCHAIN)
 
 .DEFAULT_GOAL := build
 
